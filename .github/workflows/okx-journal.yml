@@ -1,9 +1,6 @@
 name: OKX into Journal crypto
 
 on:
-  schedule:
-    # Les bonus dépôt OKX arrivent vers 13h07 UTC : passage quotidien en fin d'après-midi
-    - cron: "30 15 * * *"
   workflow_dispatch:
     inputs:
       dry_run:
