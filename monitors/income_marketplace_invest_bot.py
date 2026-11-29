@@ -92,6 +92,7 @@ INVESTMENT_CREATE_URL = f"{API_BASE}/investment-create"
 RATE_FILTER_ID = 7
 RATE_FILTER_MAX = 100
 INVESTABLE_STATUSES = {"current"}
+NO_INVESTABLE_AMOUNT_CODE = "noInvestableAmount"
 
 STORAGE_STATE_FILE = Path(__file__).parent / "income_marketplace_invest_storage_state.json"
 STATE_FILE = Path(__file__).parent / "income_marketplace_invest_state.json"
@@ -566,8 +567,13 @@ def run() -> None:
                             shortfall = True
                             excluded.add(loan["loan_ref"])
                     else:
-                        stats["failures"] += 1
-                        stats["failed_attempts"].append({"label": loan_name, "amount": amount, "reason": reason})
+                        if NO_INVESTABLE_AMOUNT_CODE in (reason or ""):
+                            # Loan filled by other investors since the listing was read: not a failure.
+                            log.info("Loan %s already fully funded - skipped.", loan["loan_ref"])
+                            stats["attempts"] -= 1
+                        else:
+                            stats["failures"] += 1
+                            stats["failed_attempts"].append({"label": loan_name, "amount": amount, "reason": reason})
                         shortfall = True
                         excluded.add(loan["loan_ref"])
                     stats["balance_after"] = balance_after
