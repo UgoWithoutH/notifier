@@ -32,10 +32,10 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
           cache: pip
@@ -55,7 +55,7 @@ jobs:
       # here that could ever read it back. Restored here (if a previous run
       # left one) purely so the file keeps accumulating history across runs.
       - name: Restore diagnostics log (owner-only, not a public artifact)
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: monitors/peerberry_invest_bot_diagnostics.log
           key: peerberry-invest-bot-diagnostics-${{ github.run_id }}
@@ -63,7 +63,7 @@ jobs:
             peerberry-invest-bot-diagnostics-
 
       - name: Restore persisted session
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: monitors/peerberry_invest_session_state.json
           key: peerberry-invest-session-${{ github.run_id }}
@@ -90,14 +90,14 @@ jobs:
 
       - name: Save persisted session for the next run
         if: always()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: monitors/peerberry_invest_session_state.json
           key: peerberry-invest-session-${{ github.run_id }}
 
       - name: Save diagnostics log for next run (owner-only, not a public artifact)
         if: always()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: monitors/peerberry_invest_bot_diagnostics.log
           key: peerberry-invest-bot-diagnostics-${{ github.run_id }}

@@ -15,10 +15,10 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
           cache: pip
@@ -33,7 +33,7 @@ jobs:
       # `requests`/`pyotp`, already in requirements.txt. The session (bearer
       # token) is persisted too and reused until it expires, then refreshed.
       - name: Restore persisted state (last notified balance + cron schedule + session)
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: |
             monitors/peerberry_cron_schedule_state.json
@@ -60,7 +60,7 @@ jobs:
 
       - name: Save persisted state (last notified balance + cron schedule + session) for the next run
         if: always()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: |
             monitors/peerberry_cron_schedule_state.json

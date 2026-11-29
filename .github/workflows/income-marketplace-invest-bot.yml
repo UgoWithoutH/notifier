@@ -24,10 +24,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
           cache: pip
@@ -37,7 +37,7 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Cache Playwright browsers
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         id: playwright-cache
         with:
           path: ~/.cache/ms-playwright
@@ -54,7 +54,7 @@ jobs:
           playwright install-deps chromium
 
       - name: Restore persisted state (session + cron schedule + missing-loans state)
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: |
             monitors/income_marketplace_invest_state.json
@@ -84,7 +84,7 @@ jobs:
 
       - name: Save persisted state (session + cron schedule + missing-loans state) for the next run
         if: always()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: |
             monitors/income_marketplace_invest_state.json

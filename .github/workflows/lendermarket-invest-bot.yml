@@ -23,10 +23,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
           cache: pip
@@ -36,7 +36,7 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Restore persisted state (already-notified loan IDs + cron schedule + session)
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: |
             monitors/lendermarket_state.json
@@ -66,7 +66,7 @@ jobs:
 
       - name: Save persisted state (already-notified loan IDs + cron schedule + session) for the next run
         if: always()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: |
             monitors/lendermarket_state.json

@@ -20,10 +20,10 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
           cache: pip
@@ -33,7 +33,7 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Restore known site novelties
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: scripts/plateformes_site_drift_state.json
           key: plateformes-site-drift-${{ github.run_id }}
@@ -54,8 +54,8 @@ jobs:
         run: python -m scripts.sync_plateformes
 
       - name: Save known site novelties
-        if: always()
-        uses: actions/cache/save@v4
+        if: always() && hashFiles('scripts/plateformes_site_drift_state.json') != ''
+        uses: actions/cache/save@v6
         with:
           path: scripts/plateformes_site_drift_state.json
           key: plateformes-site-drift-${{ github.run_id }}
