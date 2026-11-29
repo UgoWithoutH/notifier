@@ -49,7 +49,7 @@ def _identity(novelty: str) -> str:
     return novelty.split(" (exemple :")[0]  # l'exemple de valeur peut varier d'un lancement à l'autre
 
 
-def notify_novelties(site: str, novelties: list[str], state_file: Path) -> None:
+def notify_novelties(site: str, novelties: list[str], state_file: Path, domain: str | None = None) -> None:
     """Envoie un email pour les seules nouveautés jamais signalées. Elles sont mémorisées dans
     `state_file` seulement si l'email est parti : sinon elles seront de nouveau signalées."""
     state = load_state(state_file, {"notified": []})
@@ -58,6 +58,7 @@ def notify_novelties(site: str, novelties: list[str], state_file: Path) -> None:
     if not fresh:
         log.info("Aucune nouvelle nouveauté du site à signaler (%d déjà signalée(s)).", len(novelties))
         return
-    if send_site_novelties_email(site, fresh):
+    sent = send_site_novelties_email(site, fresh, domain) if domain else send_site_novelties_email(site, fresh)
+    if sent:
         state["notified"] = sorted(notified | {_identity(n) for n in fresh})
         save_state(state_file, state)

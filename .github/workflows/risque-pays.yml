@@ -1,0 +1,61 @@
+name: Risque pays
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Simulation : n'écrit rien dans le Google Sheet"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: risque-pays
+  cancel-in-progress: false
+
+jobs:
+  risque-pays:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Restore known site novelties
+        uses: actions/cache/restore@v4
+        with:
+          path: scripts/risque_pays_site_drift_state.json
+          key: risque-pays-site-drift-${{ github.run_id }}
+          restore-keys: |
+            risque-pays-site-drift-
+
+      - name: Sync risque pays into Google Sheet
+        env:
+          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+          GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
+        run: python -m scripts.sync_risque_pays
+
+      - name: Save known site novelties
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: scripts/risque_pays_site_drift_state.json
+          key: risque-pays-site-drift-${{ github.run_id }}

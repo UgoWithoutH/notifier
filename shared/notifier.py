@@ -892,11 +892,11 @@ def send_swaper_login_failure_email(details: str, screenshot_png: bytes | None =
         return False
 
 
-def send_site_novelties_email(site: str, novelties: list) -> bool:
-    """Sent by the liberte-financiere.net sync scripts (site = "Bilans" / "Plateformes") once per
+def send_site_novelties_email(site: str, novelties: list, domain: str = "liberte-financiere.net") -> bool:
+    """Sent by the site sync scripts (site = "Bilans" / "Plateformes" / "Risque pays") once per
     novelty the script doesn't integrate. True if the email was sent."""
     subject = f"[{site}][NOUVEAUTÉ] {len(novelties)} nouveauté(s) du site non intégrée(s)"
-    body = "\n".join(["Nouveautés détectées sur liberte-financiere.net, absentes du script de synchronisation "
+    body = "\n".join([f"Nouveautés détectées sur {domain}, absentes du script de synchronisation "
                       "(signalées une seule fois) :", "", *[f"- {n}" for n in novelties]])
     return _send_plain_email(subject, body, f"{site} novelties")
 
@@ -940,6 +940,45 @@ def send_plateformes_sync_issues_email(issues: list, error: str | None = None) -
         body_lines.append("Anomalies relevées sur liberte-financiere.net :")
         body_lines += [f"- {i}" for i in issues]
     _send_plain_email(subject, "\n".join(body_lines), "Plateformes sync issues")
+
+
+def send_risque_pays_changes_email(added: list, removed: list, modified: list) -> None:
+    """Sent by scripts/sync_risque_pays.py when the "risque pays" sheet content changed.
+    added / removed: country names. modified: dicts with name and changes (list of (column, old, new))."""
+    subject = (f"[Risque pays] {len(added)} ajout(s), {len(modified)} modification(s), "
+               f"{len(removed)} suppression(s)")
+    body_lines = ["Changements détectés dans l'onglet \"risque pays\" (p2pempire.com) :", ""]
+    if added:
+        body_lines.append(f"Ajouts ({len(added)}) :")
+        body_lines += [f"  - {name}" for name in added]
+        body_lines.append("")
+    if removed:
+        body_lines.append(f"Suppressions ({len(removed)}) :")
+        body_lines += [f"  - {name}" for name in removed]
+        body_lines.append("")
+    if modified:
+        body_lines.append(f"Modifications ({len(modified)}) :")
+        for item in modified:
+            body_lines.append(f"  {item['name']} :")
+            for column, old, new in item["changes"]:
+                body_lines.append(f"    - {column} : {old or '(vide)'} -> {new or '(vide)'}")
+        body_lines.append("")
+    _send_plain_email(subject, "\n".join(body_lines), "Risque pays changes")
+
+
+def send_risque_pays_sync_issues_email(issues: list, error: str | None = None) -> None:
+    """Sent by scripts/sync_risque_pays.py when the site data is inconsistent or when the sync crashes."""
+    if error:
+        subject = "[Risque pays][ERREUR] Échec de la synchronisation du risque pays"
+    else:
+        subject = f"[Risque pays][ALERTE] {len(issues)} anomalie(s) dans les données du site"
+    body_lines = []
+    if error:
+        body_lines += ["La synchronisation a échoué :", error, ""]
+    if issues:
+        body_lines.append("Anomalies relevées sur p2pempire.com :")
+        body_lines += [f"- {i}" for i in issues]
+    _send_plain_email(subject, "\n".join(body_lines), "Risque pays sync issues")
 
 
 def send_geo_country_columns_added_email(added_columns: list, platform: str = "") -> bool:
