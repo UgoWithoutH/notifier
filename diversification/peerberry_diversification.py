@@ -1512,6 +1512,13 @@ def run() -> None:
         breakdown=bonus_breakdown,
     )
 
+    unknown_countries = []
+    for o in originators:
+        iso2 = (o.get("iso2") or "").upper()
+        if iso2 and iso2 not in ISO2_TO_FRENCH_COUNTRY:
+            log.warning("Code pays Peerberry inconnu '%s' (%s) : à ajouter à ISO2_TO_FRENCH_COUNTRY.", iso2, o["originator"])
+            unknown_countries.append(f"Code pays Peerberry inconnu '{iso2}' ({o['originator']}) : montant non reporté par pays, à ajouter à ISO2_TO_FRENCH_COUNTRY.")
+
     loan_originators = [
         {
             "name": o["originator"],
@@ -1522,6 +1529,12 @@ def run() -> None:
     ]
 
     if current_month:
+        if unknown_countries:
+            try:
+                from shared.notifier import send_geo_issues_email
+                send_geo_issues_email(unknown_countries, "Peerberry")
+            except Exception:
+                log.exception("Failed to send the unknown-country email.")
         fill_geographic_repartition_amounts(loan_originators, platform="Peerberry")
 
         if available_money is not None:

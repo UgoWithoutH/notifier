@@ -908,6 +908,43 @@ def send_plateformes_sync_issues_email(issues: list, error: str | None = None) -
     _send_plain_email(subject, "\n".join(body_lines), "Plateformes sync issues")
 
 
+def send_geo_country_columns_added_email(added_columns: list, platform: str = "") -> bool:
+    """Sent by shared/google_sheet.py when the bot creates new country columns in the
+    "répartition géographique" sheet. added_columns: (country, column letter) tuples."""
+    subject = f"[Répartition géographique] {len(added_columns)} colonne(s) pays ajoutée(s)"
+    origin = f" par le bot {platform}" if platform else ""
+    body_lines = [
+        f"Pays absent(s) de l'onglet \"répartition géographique\", colonne(s) créée(s) automatiquement{origin} "
+        "(ordre alphabétique conservé, formules d'agrégat recopiées depuis la colonne voisine) :",
+        "",
+        *(f"  - {country} : colonne {letter}" for country, letter in added_columns),
+        "",
+        "À vérifier : les renvois propres à une plateforme (lignes de section, répartitions en pourcentage "
+        "saisies à la main) ne sont posés que pour les montants que le bot connaît.",
+    ]
+    return _send_plain_email(subject, "\n".join(body_lines), "Geo country columns added")
+
+
+def send_geo_issues_email(issues: list, platform: str = "", error: str | None = None, notices: list | None = None) -> bool:
+    """Sent by shared/google_sheet.py after updating the "répartition géographique" sheet when something went
+    wrong (issues = short descriptions, error = blocking error) or when a company row was added (notices)."""
+    label = f" {platform}" if platform else ""
+    if error:
+        subject = f"[Répartition géographique{label}][ERREUR] Échec de la mise à jour"
+    elif issues:
+        subject = f"[Répartition géographique{label}][ALERTE] {len(issues)} anomalie(s)"
+    else:
+        subject = f"[Répartition géographique{label}] {len(notices or [])} société(s) ajoutée(s)"
+    body_lines = []
+    if error:
+        body_lines += ["La mise à jour de l'onglet \"répartition géographique\" a échoué :", error, ""]
+    if issues:
+        body_lines += ["Anomalies rencontrées (les autres montants ont été écrits normalement) :", *[f"- {i}" for i in issues], ""]
+    if notices:
+        body_lines += ["Ajouts automatiques :", *[f"- {n}" for n in notices]]
+    return _send_plain_email(subject, "\n".join(body_lines), "Geo issues")
+
+
 def send_missing_loans_email(platform: str, names: list, detail: str | None = None) -> None:
     """Sent by the invest bots (Lendermarket, Swaper, Afranga) when a company
     flagged active in the "config robots" sheet is never found on the platform
