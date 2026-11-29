@@ -95,9 +95,9 @@ class OkxClient:
                 return rows
             params["after"] = page[-1][cursor]
 
-    def daily_closes_eur(self, ccy: str, since_ms: int) -> dict:
-        """Cours de clôture quotidiens (UTC) de `ccy`-EUR depuis `since_ms`, indexés par "AAAA-MM-JJ"."""
-        params = {"instId": f"{ccy}-EUR", "bar": "1D", "limit": str(PAGE_SIZE)}
+    def daily_closes(self, inst_id: str, since_ms: int) -> dict:
+        """Cours de clôture quotidiens (UTC) de `inst_id` depuis `since_ms`, indexés par "AAAA-MM-JJ"."""
+        params = {"instId": inst_id, "bar": "1D", "limit": str(PAGE_SIZE)}
         closes: dict = {}
 
         while True:
@@ -108,3 +108,6 @@ class OkxClient:
             if len(page) < PAGE_SIZE or int(page[-1][0]) <= since_ms:
                 return closes
             params["after"] = page[-1][0]
+
+    def daily_closes_eur(self, ccy: str, since_ms: int) -> dict:
+        return self.daily_closes(f"{ccy}-EUR", since_ms)
