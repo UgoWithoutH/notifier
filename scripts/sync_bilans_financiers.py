@@ -108,8 +108,8 @@ KNOWN_RATIO_KEYS = {"dettes_sur_cp", "fiabilite", "fonds_propres", "impayes", "m
 KNOWN_SCORE_KEYS = set(CRITERIA_LABELS)
 KNOWN_PLATFORM_KEYS = {
     "id", "indicateurs_performance_last_check", "logo_media_id", "logo_url", "nom", "note_externe", "note_interne",
-    "pays_siege", "plateforme_cloturee_le", "plateforme_themes", "societe_proprietaire_id", "tx_parrain_as_bonus",
-    "url_indicateurs_performance"}
+    "pays_siege", "plateforme_cloturee_le", "plateforme_seuil_liquidites", "plateforme_themes",
+    "societe_proprietaire_id", "tx_parrain_as_bonus", "url_indicateurs_performance"}
 KNOWN_COMPANY_KEYS = {"id", "nom", "note_externe", "note_interne", "pays_siege", "societe_mere_id"}
 KNOWN_LINK_KEYS = {"plateforme_id", "societe_pret_id"}
 
@@ -120,9 +120,9 @@ COUNTRY_NAMES_FR = {
     "AU": "Australie", "BG": "Bulgarie", "BW": "Botswana", "CA": "Canada", "CH": "Suisse",
     "CO": "Colombie", "CY": "Chypre", "CZ": "République tchèque", "EE": "Estonie", "ES": "Espagne",
     "FI": "Finlande", "FR": "France", "GB": "Royaume-Uni", "GE": "Géorgie", "HR": "Croatie",
-    "ID": "Indonésie", "IE": "Irlande", "IS": "Islande", "IT": "Italie", "KE": "Kenya",
+    "ID": "Indonésie", "IE": "Irlande", "IS": "Islande", "IT": "Italie", "KE": "Kenya", "KY": "Îles Caïmans",
     "KZ": "Kazakhstan", "LT": "Lituanie", "LU": "Luxembourg", "LV": "Lettonie", "MD": "Moldavie",
-    "MK": "Macédoine du Nord", "MT": "Malte", "MX": "Mexique", "MY": "Malaisie", "NA": "Namibie",
+    "MK": "Macédoine du Nord", "MT": "Malte", "MU": "Maurice", "MX": "Mexique", "MY": "Malaisie", "NA": "Namibie",
     "NG": "Nigeria", "PE": "Pérou", "PH": "Philippines", "PL": "Pologne", "PT": "Portugal",
     "RO": "Roumanie", "SE": "Suède", "SG": "Singapour", "SK": "Slovaquie", "UG": "Ouganda",
     "US": "États-Unis", "UZ": "Ouzbékistan", "VN": "Vietnam", "XK": "Kosovo", "ZA": "Afrique du Sud",
