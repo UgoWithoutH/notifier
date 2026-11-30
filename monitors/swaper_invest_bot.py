@@ -626,10 +626,8 @@ def _login_attempt(page) -> None:
     submit = page.locator("div.button.clickable", has_text="Log In")
     try:
         log.info(
-            "Submitting login form (submit classes=%r, email len=%d, password len=%d).",
+            "Submitting login form (submit classes=%r).",
             submit.first.get_attribute("class", timeout=2000),
-            len(page.locator("input[name='email']").input_value(timeout=2000)),
-            len(page.locator("input[name='password']").input_value(timeout=2000)),
         )
     except Exception:
         pass
