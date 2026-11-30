@@ -254,21 +254,29 @@ def login(session: requests.Session) -> str:
     candidates = [totp.at(now), totp.at(now - 30), totp.at(now + 30)]
 
     last_response = None
+    last_error = None
     for attempt, code in enumerate(candidates, start=1):
         log.info("Submitting credentials + TOTP code (attempt %d/%d)...", attempt, len(candidates))
-        r = session.post(
-            OAUTH_TOKEN_URL,
-            data={
-                "username": DEBITUM_EMAIL,
-                "password": DEBITUM_PASSWORD,
-                "grant_type": "password",
-                "client_id": OAUTH_CLIENT_ID,
-                "client_secret": OAUTH_CLIENT_SECRET,
-                "verification_code": code,
-            },
-            headers=_BASE_HEADERS,
-            timeout=20,
-        )
+        try:
+            r = session.post(
+                OAUTH_TOKEN_URL,
+                data={
+                    "username": DEBITUM_EMAIL,
+                    "password": DEBITUM_PASSWORD,
+                    "grant_type": "password",
+                    "client_id": OAUTH_CLIENT_ID,
+                    "client_secret": OAUTH_CLIENT_SECRET,
+                    "verification_code": code,
+                },
+                headers=_BASE_HEADERS,
+                timeout=45,
+            )
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            # Debitum's login endpoint occasionally hangs from GitHub runners - retry instead of failing the whole job.
+            last_error = exc
+            log.warning("Login attempt %d/%d failed with a network error (%s) - retrying.", attempt, len(candidates), exc)
+            time.sleep(3)
+            continue
         last_response = r
         if r.ok:
             data = r.json()
@@ -307,7 +315,7 @@ def login(session: requests.Session) -> str:
     raise RuntimeError(
         f"Debitum rejected the login (all {len(candidates)} TOTP candidates) - "
         f"last status={last_response.status_code if last_response is not None else 'N/A'}."
-    )
+    ) from last_error
 
 
 def fetch_balances(session: requests.Session, headers: dict) -> dict:

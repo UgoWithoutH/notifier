@@ -14,8 +14,10 @@ Pour chaque plateforme listée dans l'onglet (sections "Crowdlending", ...) :
   la ligne de la société, en français) est lu dans les données de la page.
 
 Les pondérations de la note sont lues dans la page du site (valeurs de secours sinon).
-Données : API publique /api/public/bilans-financiers (+ /{id}/ia-analyse pour le texte de
-l'analyse de chaque bilan) + liens plateforme/société embarqués dans la page (payload Next.js). Aucun login, pas de navigateur.
+Données : bilans, plateformes, sociétés et liens embarqués dans la page publique (payload Next.js) ;
+l'API /api/public/bilans-financiers exige désormais une connexion, de même que /{id}/ia-analyse
+(texte de l'analyse) : sans connexion, les analyses déjà présentes dans le Sheet sont conservées.
+Pas de navigateur.
 
 Lancement : python -m scripts.sync_bilans_financiers   (DRY_RUN=1 pour ne rien écrire)
 """
@@ -45,7 +47,6 @@ SHEET_NAME = "notes bilans"
 PAGE_URL = "https://liberte-financiere.net/bilans-financiers-p2p"
 API_URL = "https://liberte-financiere.net/api/public/bilans-financiers"
 HEADERS_HTTP = {"User-Agent": "Mozilla/5.0"}
-PAGE_SIZE = 20
 ANALYSIS_WORKERS = 5
 ANALYSIS_RETRIES = 3
 DRY_RUN = os.environ.get("DRY_RUN", "").strip().lower() in ("1", "true", "yes")
@@ -135,30 +136,38 @@ def norm(text: str) -> str:
     return re.sub(r"[^a-z0-9]", "", text.casefold())
 
 
-def fetch_rows() -> list[dict]:
-    rows, offset, total = [], 0, None
-    while total is None or offset < total:
-        r = requests.get(API_URL, params={"offset": offset, "limit": PAGE_SIZE},
-                         headers=HEADERS_HTTP, timeout=30)
-        r.raise_for_status()
-        data = r.json()
-        total = data["total"]
-        if not data["rows"]:
-            break
-        rows += data["rows"]
-        offset += PAGE_SIZE
-    log.info("%d bilans récupérés (total annoncé : %s).", len(rows), total)
-    fetch_analyses(rows)
+class AnalysisUnavailable(Exception):
+    """L'API d'analyse exige une connexion (401/403) : inutile d'insister."""
+
+
+def page_payload(page: str) -> str:
+    chunks = re.findall(r'self\.__next_f\.push\(\[1,"(.*?)"\]\)</script>', page, flags=re.S)
+    return "".join(json.loads('"' + c + '"') for c in chunks)
+
+
+def extract_rows(page: str) -> list[dict]:
+    """Bilans embarqués dans la page publique (l'API liste, elle, exige désormais une connexion)."""
+    payload = page_payload(page)
+    idx = payload.find('"rows":[{"id"')
+    if idx < 0:
+        raise RuntimeError("Bilans introuvables dans la page des bilans.")
+    rows, _ = json.JSONDecoder().raw_decode(payload[idx + len('"rows":'):])
+    total = re.search(r'"publicDeferredLoad":\{"totalCount":(\d+)', payload)
+    log.info("%d bilans récupérés (total annoncé : %s).", len(rows), total.group(1) if total else "?")
+    if total and len(rows) < int(total.group(1)):
+        raise RuntimeError(f"Page des bilans incomplète : {len(rows)} bilans sur {total.group(1)}.")
     return rows
 
 
 def fetch_analysis(bilan_id: int) -> str:
-    """Analyse du bilan : la liste renvoie toujours `ia_analyse: null`, le texte est servi par un
-    appel dédié (celui du clic sur un bilan, public lui aussi)."""
+    """Analyse du bilan : la page renvoie toujours `ia_analyse: null`, le texte est servi par un
+    appel dédié (celui du clic sur un bilan)."""
     last_error = None
     for attempt in range(ANALYSIS_RETRIES):
         try:
             r = requests.get(f"{API_URL}/{bilan_id}/ia-analyse", headers=HEADERS_HTTP, timeout=30)
+            if r.status_code in (401, 403):
+                raise AnalysisUnavailable(f"HTTP {r.status_code}")
             r.raise_for_status()
             return (r.json().get("ia_analyse") or "").strip()
         except (requests.RequestException, ValueError) as exc:
@@ -167,14 +176,50 @@ def fetch_analysis(bilan_id: int) -> str:
     raise RuntimeError(f"Analyse du bilan {bilan_id} illisible : {last_error}")
 
 
-def fetch_analyses(rows: list[dict]) -> None:
-    """Renseigne `ia_analyse` de chaque bilan. Une erreur annule la synchronisation plutôt
-    que d'effacer des analyses déjà présentes dans le Sheet."""
-    with ThreadPoolExecutor(max_workers=ANALYSIS_WORKERS) as pool:
-        analyses = list(pool.map(lambda r: fetch_analysis(r["id"]), rows))
+def fetch_analyses(rows: list[dict]) -> bool:
+    """Renseigne `ia_analyse` de chaque bilan et renvoie True si l'API les a servies. Une erreur
+    annule la synchronisation plutôt que d'effacer des analyses déjà présentes dans le Sheet ;
+    si l'API exige une connexion, les analyses ne sont pas touchées (voir restore_analyses)."""
+    try:
+        with ThreadPoolExecutor(max_workers=ANALYSIS_WORKERS) as pool:
+            analyses = list(pool.map(lambda r: fetch_analysis(r["id"]), rows))
+    except AnalysisUnavailable as exc:
+        log.warning("Analyses IA indisponibles (%s : connexion requise) : analyses du Sheet conservées.", exc)
+        return False
     for row, analysis in zip(rows, analyses):
         row["ia_analyse"] = analysis
     log.info("%d analyses sur %d bilans.", sum(1 for a in analyses if a), len(rows))
+    return True
+
+
+def restore_analyses(rows: list[dict], existing: list[list[str]]) -> None:
+    """Reprend l'« Analyse IA » déjà présente dans le Sheet, repérée par l'identifiant du bilan
+    (lien PDF) ou, à défaut, par (propriétaire, exercice)."""
+    idx = {c: 1 + i for i, c in enumerate(COLUMNS)}
+    by_id, by_owner = {}, {}
+    for owner, exercice, raw in bilan_entries(existing):
+        analysis = str(raw[idx["Analyse IA"]]).strip() if len(raw) > idx["Analyse IA"] else ""
+        if not analysis:
+            continue
+        for col in ("PDF 1", "PDF 2", "PDF 3"):
+            m = re.search(r"/fichier/(\d+)/", str(raw[idx[col]]) if len(raw) > idx[col] else "")
+            if m:
+                by_id[int(m.group(1))] = analysis
+        by_owner.setdefault((norm(owner), exercice), analysis)
+    restored = 0
+    for row in rows:
+        if row.get("ia_analyse"):
+            continue
+        analysis = by_id.get(row["id"])
+        if analysis is None:
+            for name in (row.get("plateforme_nom"), row.get("societe_pret_nom")):
+                analysis = by_owner.get((norm(name or ""), row.get("exercice_label") or ""))
+                if analysis:
+                    break
+        if analysis:
+            row["ia_analyse"] = analysis
+            restored += 1
+    log.info("%d analyses reprises du Sheet sur %d bilans.", restored, len(rows))
 
 
 def fetch_page() -> str:
@@ -185,8 +230,7 @@ def fetch_page() -> str:
 
 def fetch_reference_data(page: str) -> tuple[list[dict], list[dict], list[dict]]:
     """Plateformes, sociétés de prêts et liens plateforme/société (payload RSC)."""
-    chunks = re.findall(r'self\.__next_f\.push\(\[1,"(.*?)"\]\)</script>', page, flags=re.S)
-    payload = "".join(json.loads('"' + c + '"') for c in chunks)
+    payload = page_payload(page)
     payload_bytes = payload.encode("utf-8")
     decoder = json.JSONDecoder()
 
@@ -535,8 +579,9 @@ def run() -> None:
 
 
 def _run() -> None:
-    rows = fetch_rows()
     page = fetch_page()
+    rows = extract_rows(page)
+    analyses_fetched = fetch_analyses(rows)
     plateformes, societes, links = fetch_reference_data(page)
     log.info("Site : %d plateformes, %d sociétés, %d liens.", len(plateformes), len(societes), len(links))
 
@@ -552,6 +597,8 @@ def _run() -> None:
 
     ws = get_worksheet_by_name(SHEET_NAME)
     existing = _call_with_retry(ws.get_all_values)
+    if not analyses_fetched:
+        restore_analyses(rows, existing)
     platform_names = {norm(p["nom"]) for p in plateformes}
     items = parse_sheet(existing, platform_names)
     header_name = (existing[0][0] if existing and existing[0] else "") or "Nom"
