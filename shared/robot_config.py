@@ -706,7 +706,8 @@ def _level_budget(loans: list, budget: float, country_room) -> dict:
     return {name: round(amount, 2) for name, amount in amounts.items() if amount > 0}
 
 
-def plan_allocations(candidates: list, tracker: CapTracker, budget: float, default_min_amount: float) -> dict:
+def plan_allocations(candidates: list, tracker: CapTracker, budget: float, default_min_amount: float,
+                     min_remaining: float = 0.0) -> dict:
     """Répartit `budget` entre les prêts candidats (dans l'ordre du listing)
     et retourne {id: montant}.
 
@@ -725,8 +726,14 @@ def plan_allocations(candidates: list, tracker: CapTracker, budget: float, defau
     égales si "répartition équivalente", sinon séquentiellement). Les loans
     sans plafond sont servis après avec le solde restant : "répartition
     équivalente" d'abord à parts égales, puis les autres séquentiellement
-    (le premier prêt prend le maximum possible, puis le suivant, etc.)."""
+    (le premier prêt prend le maximum possible, puis le suivant, etc.).
+
+    `min_remaining` > 0 (ex. Swaper) : la plateforme refuse un achat qui laisse
+    sur le prêt un reliquat non nul inférieur à ce montant. Un achat qui le
+    ferait est porté à tout le prêt si budget, plafonds et montant max le
+    permettent, sinon réduit pour laisser `min_remaining`, sinon abandonné."""
     config = tracker.config
+    available_by_id = {candidate.id: candidate.available for candidate in candidates}
     equal_items, greedy_items = [], []
     capped_items: dict = {}
     for candidate in candidates:
@@ -760,6 +767,15 @@ def plan_allocations(candidates: list, tracker: CapTracker, budget: float, defau
             tracker.country_room(country, spent_country.get(country, 0.0)),
         )
         amount = _floor2(amount)
+        available = available_by_id[loan_id]
+        if min_remaining > 0 and amount > 0 and 0 < available - amount < min_remaining - 1e-9:
+            max_amount = config.loans[loan_name].max_amount or inf
+            ceiling = min(
+                remaining, max_amount,
+                tracker.loan_room(loan_name, spent_loan.get(loan_name, 0.0)),
+                tracker.country_room(country, spent_country.get(country, 0.0)),
+            )
+            amount = _floor2(available) if available <= ceiling + 1e-9 else _floor2(available - min_remaining)
         if amount <= 0 or amount < min_amount:
             return
         plan[loan_id] = amount

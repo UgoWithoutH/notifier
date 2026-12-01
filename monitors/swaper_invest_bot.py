@@ -1487,7 +1487,10 @@ def run(headless: bool = True) -> None:
                             # One allocation across ALL candidate loans: per-originator
                             # rate bounds, min/max amount, caps and the "Répartition
                             # équivalente" flag (see shared/robot_config.py).
-                            plan = plan_allocations(candidates, tracker, budget_now, MIN_INVESTMENT_AMOUNT)
+                            plan = plan_allocations(
+                                candidates, tracker, budget_now, MIN_INVESTMENT_AMOUNT,
+                                min_remaining=MIN_INVESTMENT_AMOUNT,
+                            )
                             log.info("Investment plan (loan id -> EUR): %s", plan)
                             shares_by_name = {}
                             for candidate in candidates:
