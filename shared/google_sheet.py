@@ -1624,13 +1624,20 @@ _DURATION_STATUS_LABELS = ("normaux", "retards", "défauts", "buyback")  # même
 _DURATION_STATUS_DISPLAY_ORDER = ("défauts", "buyback", "retards", "normaux")
 _DURATION_STATUS_BY_CLASS = {"default": "défauts", "buyback": "buyback", "late": "retards", "normal": "normaux"}
 _DURATION_SECTION_LABELS = ("crowdlending", "crowdlending savings", "crowdlending agricole", "crowdfunding immobilier")
-# Colonnes (index 0-based) : A = société de prêt / statut / projet, B = durée, C = rendement (%),
-# D = montant, E... = mois (mois courant à gauche, les mois passés sont à droite).
+# Colonnes (index 0-based) de l'onglet "durée" : A = société de prêt / statut / projet, B = durée restante,
+# C = durée restante avant le buyback anticipé (early buyback, vide si la plateforme ne l'indique pas), D = rendement (%),
+# E = montant, F... = mois (mois courant à gauche, les mois passés sont à droite).
+# L'onglet "taux" (shared.rate_sheet) n'a pas la colonne C : il garde ses propres index (voir _TAUX_*).
 _DURATION_LABEL_COL = 1
-_DURATION_RATE_COL = 2
-_DURATION_AMOUNT_COL = 3
-_DURATION_FIRST_MONTH_COL = 4
+_DURATION_BUYBACK_TERM_COL = 2
+_DURATION_RATE_COL = 3
+_DURATION_AMOUNT_COL = 4
+_DURATION_FIRST_MONTH_COL = 5
+_TAUX_RATE_COL = 2
+_TAUX_AMOUNT_COL = 3
+_TAUX_FIRST_MONTH_COL = 4
 _DURATION_RATE_HEADER = "Rendement"
+_DURATION_BUYBACK_TERM_HEADER = "Durée avant buyback"
 _DURATION_PERCENT_FORMAT = {"numberFormat": {"type": "PERCENT", "pattern": "0.0%"}}
 _DURATION_RATE_FORMAT = {
     **_DURATION_ROW_FORMAT,
@@ -1646,13 +1653,13 @@ _DURATION_HEADER_FORMAT = {
 }
 
 
-def _duration_sections(grid: list) -> list:
+def _duration_sections(grid: list, amount_col: int = _DURATION_AMOUNT_COL) -> list:
     """Secteurs de l'onglet (lignes "Crowdlending", "Crowdlending savings", "Crowdlending agricole",
-    "Crowdfunding immobilier") : [(ligne 1-based, texte de l'horizon en colonne D, horizon en mois ou None)]."""
+    "Crowdfunding immobilier") : [(ligne 1-based, texte de l'horizon en colonne des montants, horizon en mois ou None)]."""
     sections = []
     for row_idx, row in enumerate(grid, 1):
         if row and row[0].strip().casefold() in _DURATION_SECTION_LABELS:
-            text = row[_DURATION_AMOUNT_COL].strip() if len(row) > _DURATION_AMOUNT_COL else ""
+            text = row[amount_col].strip() if len(row) > amount_col else ""
             sections.append((row_idx, text, status_history.parse_horizon_months(text)))
     return sections
 
@@ -1670,22 +1677,32 @@ def _duration_layout_is_legacy(grid: list) -> bool:
 
 
 def _duration_layout_lacks_rate_column(grid: list) -> bool:
-    """True si l'onglet n'a pas encore la colonne C des rendements (horizon des secteurs en C, mois à partir de D),
+    """True si l'onglet n'a pas encore la colonne des rendements (horizon des secteurs en C, mois à partir de D),
     c'est-à-dire avant son insertion entre les durées et les montants."""
     for row in grid:
         if row and row[0].strip().casefold() in _DURATION_SECTION_LABELS:
-            if len(row) > _DURATION_RATE_COL and status_history.parse_horizon_months(row[_DURATION_RATE_COL]):
+            if len(row) > _TAUX_RATE_COL and status_history.parse_horizon_months(row[_TAUX_RATE_COL]):
                 return True
-            if len(row) > _DURATION_AMOUNT_COL and status_history.parse_month_label(row[_DURATION_AMOUNT_COL]):
+            if len(row) > _TAUX_AMOUNT_COL and status_history.parse_month_label(row[_TAUX_AMOUNT_COL]):
                 return True
     return False
 
 
-def _duration_month_columns(grid: list, sections: list) -> list:
-    """Mois (année, mois) des colonnes existantes à partir de la colonne E, lus dans les lignes de secteur
+def _duration_layout_lacks_buyback_term_column(grid: list) -> bool:
+    """True si l'onglet n'a pas encore la colonne C des durées avant buyback (l'en-tête "Rendement" des secteurs est
+    encore en colonne C), c'est-à-dire avant son insertion entre les durées et les rendements."""
+    for row in grid:
+        if row and row[0].strip().casefold() in _DURATION_SECTION_LABELS:
+            if len(row) > _TAUX_RATE_COL and row[_TAUX_RATE_COL].strip().casefold() == _DURATION_RATE_HEADER.casefold():
+                return True
+    return False
+
+
+def _duration_month_columns(grid: list, sections: list, first_month_col: int = _DURATION_FIRST_MONTH_COL) -> list:
+    """Mois (année, mois) des colonnes existantes à partir de la première colonne de mois, lus dans les lignes de secteur
     (mois courant à gauche) ; s'arrête à la première colonne sans en-tête de mois."""
     months = []
-    col = _DURATION_FIRST_MONTH_COL
+    col = first_month_col
     while True:
         month = next((
             parsed for row_idx, _, _ in sections
@@ -1703,26 +1720,26 @@ def _duration_own_section(sections: list, platform_row: int):
 
 
 def _duration_horizon_months(sections: list, platform_row: int, log_problem: bool = False) -> int:
-    """Horizon (en mois) du secteur de la plateforme, lu en colonne D de la ligne du secteur ("1 an",
+    """Horizon (en mois) du secteur de la plateforme, lu dans la colonne des montants de la ligne du secteur ("1 an",
     "1 an 6 mois", "18 mois"...) ; 12 mois par défaut quand il est vide ou illisible."""
     section = _duration_own_section(sections, platform_row)
     if section and section[2]:
         return section[2]
     if log_problem and section and section[1]:
         logger.warning(
-            "Horizon illisible dans '%s'!D%s (%r) - %s mois utilisés. Attendu : '1 an', '1 an 6 mois', '18 mois'...",
-            DURATION_SHEET_NAME, section[0], section[1], status_history.DEFAULT_HORIZON_MONTHS,
+            "Horizon illisible dans '%s'!%s%s (%r) - %s mois utilisés. Attendu : '1 an', '1 an 6 mois', '18 mois'...",
+            DURATION_SHEET_NAME, _col_letter(_DURATION_AMOUNT_COL + 1), section[0], section[1], status_history.DEFAULT_HORIZON_MONTHS,
         )
     return status_history.DEFAULT_HORIZON_MONTHS
 
 
 # Délai de buyback d'une société de prêt = nombre de jours de retard à partir duquel un de ses prêts passe de
-# "retard" à "buyback" (le prêteur ou la plateforme rachète alors le prêt). Il est saisi en colonne D de la ligne de
+# "retard" à "buyback" (le prêteur ou la plateforme rachète alors le prêt). Il est saisi dans la colonne des montants (E) de la ligne de
 # la société dans l'onglet "durée" ("2 mois", "8 mois", "2 mois 15 jours" ; vide = pas de buyback) et modifiable depuis la vue "Durées" de la
 # page CarteDetailPage. Aucune valeur par défaut dans le code : sans délai dans l'onglet (cellule vide, société ou
 # onglet absents/illisibles), il n'y a pas de buyback.
 _DURATION_BUYBACK_COL = _DURATION_AMOUNT_COL
-# Plateformes dont l'API indique elle-même le buyback : pas de délai configurable (colonne D laissée vide, ignorée si remplie).
+# Plateformes dont l'API indique elle-même le buyback : pas de délai configurable (colonne E laissée vide, ignorée si remplie).
 # Income Marketplace : statut de prêt "Buyback initiated" (prêt toujours en encours). Nectaro : statut "BUYBACK" de chaque prêt
 # Income Marketplace : statut de prêt "Buyback initiated" (prêt toujours en encours). Nectaro : statut "BUYBACK" de chaque prêt
 # sous-jacent, qui sort alors de l'encours (jamais de montant en buyback à afficher).
@@ -1747,7 +1764,7 @@ def _duration_block_bounds(grid: list, platform: str):
 
 
 def _duration_originator_buyback_texts(grid: list, platform_row: int, end_row: int) -> dict:
-    """{société (casse ignorée): texte de la colonne D de sa ligne} des lignes de société du bloc de la plateforme
+    """{société (casse ignorée): texte de la colonne E de sa ligne} des lignes de société du bloc de la plateforme
     (les lignes de statut et de durée sont ignorées)."""
     texts = {}
     for row in grid[platform_row:end_row - 1]:
@@ -1885,7 +1902,7 @@ def _duration_status_requests(worksheet, grid, platform, platform_row, end_row, 
     for row_idx, text, _ in sections:
         final_row = row_idx + row_shift if row_idx > platform_row else row_idx
         if own_section and row_idx == own_section[0] and not text:
-            logger.info("Horizon absent de '%s'!D%s - '1 an' par défaut écrit.", DURATION_SHEET_NAME, row_idx)
+            logger.info("Horizon absent de '%s'!%s%s - '1 an' par défaut écrit.", DURATION_SHEET_NAME, _col_letter(_DURATION_AMOUNT_COL + 1), row_idx)
             requests.append({"updateCells": {
                 "range": row_range(final_row, final_row, _DURATION_AMOUNT_COL, _DURATION_AMOUNT_COL + 1),
                 "rows": [{"values": [{"userEnteredValue": {"stringValue": "1 an"}}]}],
@@ -1929,24 +1946,26 @@ def _duration_status_requests(worksheet, grid, platform, platform_row, end_row, 
 def fill_remaining_duration_amounts(
     platform: str, durations_by_originator: dict, platform_level: bool = False, projects: bool = False, rates=None,
     target_totals: dict | None = None, reclassify_buyback: bool = True, bought_back: dict | None = None,
+    buyback_terms: dict | None = None,
 ):
     """Synchronise le bloc de la plateforme `platform` (ligne dont la
     colonne A vaut exactement son nom) dans l'onglet "durée" :
 
-    - une ligne par société de prêt (nom en colonne A, délai de buyback en colonne D - "2 mois", vide = pas de buyback,
+    - une ligne par société de prêt (nom en colonne A, délai de buyback en colonne E - "2 mois", vide = pas de buyback,
       conservé tel quel ; vide à la création), créée
       si absente et supprimée seulement quand elle n'a plus de prêt ET plus aucune donnée
       dans l'historique de l'horizon (une société sans prêt en cours garde sa ligne et ses lignes de statut) ;
     - sous chacune, les lignes "défauts", "buyback", "retards", "normaux" (dans cet ordre ; "buyback" seulement pour une
       société ayant un délai de buyback, voir ci-dessous) portant, à
-      partir de la colonne E, la moyenne mensuelle (un mois par colonne, le mois
-      courant à gauche, sur l'horizon du secteur de la plateforme lu en colonne D de la ligne du
+      partir de la colonne F, la moyenne mensuelle (un mois par colonne, le mois
+      courant à gauche, sur l'horizon du secteur de la plateforme lu en colonne E de la ligne du
       secteur, voir shared.duration_status_history) de la part de chaque statut dans
       l'encours de la société ;
     - sous chacune de ces lignes de statut, ses lignes de durée restante ("32 mois 29 jours", "5
       jours"...) par durée (triées par durée croissante, créée/supprimée de
-      la même façon), la durée en colonne B, le rendement (%) en colonne C et le montant correspondant en
-      colonne D. La colonne A de ces lignes reste vide pour une société de prêt, et porte le nom du projet pour
+      la même façon), la durée en colonne B, la durée avant buyback anticipé en colonne C (voir `buyback_terms`),
+      le rendement (%) en colonne D et le montant correspondant en
+      colonne E. La colonne A de ces lignes reste vide pour une société de prêt, et porte le nom du projet pour
       une plateforme de projets (`platform_level`).
 
     `rates` : `shared.remaining_duration.RateWeights` des taux de rendement (%) des prêts, rangés sous les
@@ -1975,6 +1994,11 @@ def fill_remaining_duration_amounts(
     l'encours (ex. Loanch rachète et clôture le prêt dès le délai atteint) ; ils comptent comme "buyback" dans les
     parts (%) du jour enregistrées dans l'historique, sans ajouter de ligne de durée (voir
     shared.duration_status_history.with_bought_back).
+    `buyback_terms` : {société de prêt: {terme: {terme avant buyback: montant}}} pour les plateformes dont l'API
+    donne la date du buyback anticipé (early buyback), les montants d'un terme sommant au plus à son montant
+    dans `durations_by_originator`. Le terme avant buyback ((mois, jours), calculé comme la durée restante) est écrit
+    en colonne C ; une ligne de durée existe alors par couple (durée restante, durée avant buyback), la part sans
+    durée avant buyback connue gardant la colonne C vide. Sans `buyback_terms`, la colonne C reste vide.
         Le bloc s'arrête à la prochaine plateforme/section ou à la fin de la feuille.
     """
     bought_back = {name.strip().casefold(): float(amount) for name, amount in (bought_back or {}).items()}
@@ -1989,18 +2013,18 @@ def fill_remaining_duration_amounts(
         }}]})
         grid = _call_with_retry(worksheet.get_all_values)
     if _duration_layout_lacks_rate_column(grid):
-        # Colonne C des rendements à insérer avant les montants (les références des formules suivent automatiquement).
-        logger.info("Colonne C des rendements absente de '%s' - insertion.", DURATION_SHEET_NAME)
-        section_rows = [row_idx for row_idx, _, _ in _duration_sections(grid)]
+        # Colonne des rendements à insérer avant les montants (les références des formules suivent automatiquement).
+        logger.info("Colonne des rendements absente de '%s' - insertion.", DURATION_SHEET_NAME)
+        section_rows = [row_idx for row_idx, _, _ in _duration_sections(grid, _TAUX_AMOUNT_COL)]
         rate_column_requests = [{"insertDimension": {
-            "range": {"sheetId": worksheet.id, "dimension": "COLUMNS", "startIndex": _DURATION_RATE_COL, "endIndex": _DURATION_RATE_COL + 1},
+            "range": {"sheetId": worksheet.id, "dimension": "COLUMNS", "startIndex": _TAUX_RATE_COL, "endIndex": _TAUX_RATE_COL + 1},
             "inheritFromBefore": True,
         }}]
         for row_idx in section_rows:
             rate_column_requests.append({"updateCells": {
                 "range": {
                     "sheetId": worksheet.id, "startRowIndex": row_idx - 1, "endRowIndex": row_idx,
-                    "startColumnIndex": _DURATION_RATE_COL, "endColumnIndex": _DURATION_RATE_COL + 1,
+                    "startColumnIndex": _TAUX_RATE_COL, "endColumnIndex": _TAUX_RATE_COL + 1,
                 },
                 "rows": [{"values": [{
                     "userEnteredValue": {"stringValue": _DURATION_RATE_HEADER}, "userEnteredFormat": _DURATION_HEADER_FORMAT,
@@ -2008,6 +2032,29 @@ def fill_remaining_duration_amounts(
                 "fields": "userEnteredValue,userEnteredFormat(horizontalAlignment,textFormat)",
             }})
         _call_with_retry(worksheet.client.batch_update, worksheet.spreadsheet_id, {"requests": rate_column_requests})
+        grid = _call_with_retry(worksheet.get_all_values)
+    if _duration_layout_lacks_buyback_term_column(grid):
+        # Colonne C des durées avant buyback à insérer avant les rendements (les références des formules suivent automatiquement).
+        logger.info("Colonne C des durées avant buyback absente de '%s' - insertion.", DURATION_SHEET_NAME)
+        buyback_column_requests = [{"insertDimension": {
+            "range": {
+                "sheetId": worksheet.id, "dimension": "COLUMNS",
+                "startIndex": _DURATION_BUYBACK_TERM_COL, "endIndex": _DURATION_BUYBACK_TERM_COL + 1,
+            },
+            "inheritFromBefore": True,
+        }}]
+        for row_idx, _, _ in _duration_sections(grid, _TAUX_AMOUNT_COL):
+            buyback_column_requests.append({"updateCells": {
+                "range": {
+                    "sheetId": worksheet.id, "startRowIndex": row_idx - 1, "endRowIndex": row_idx,
+                    "startColumnIndex": _DURATION_BUYBACK_TERM_COL, "endColumnIndex": _DURATION_BUYBACK_TERM_COL + 1,
+                },
+                "rows": [{"values": [{
+                    "userEnteredValue": {"stringValue": _DURATION_BUYBACK_TERM_HEADER}, "userEnteredFormat": _DURATION_HEADER_FORMAT,
+                }]}],
+                "fields": "userEnteredValue,userEnteredFormat(horizontalAlignment,textFormat)",
+            }})
+        _call_with_retry(worksheet.client.batch_update, worksheet.spreadsheet_id, {"requests": buyback_column_requests})
         grid = _call_with_retry(worksheet.get_all_values)
 
     def cell(row_idx: int, col: int = 0) -> str:
@@ -2039,8 +2086,13 @@ def fill_remaining_duration_amounts(
     def originator_key(name: str) -> str:
         return name.strip().casefold()
 
+    def buyback_row_key(label: str) -> str:
+        """Clé "projet" des lignes d'une société de prêt réparties par durée avant buyback (la colonne A reste vide)."""
+        return "buyback|" + label.strip().casefold()
+
     # Chaque ligne du bloc = (type, clé société, libellé) ; "dur" a pour libellé (clé projet, durée) - clé projet
-    # vide pour une société de prêt. Une durée encore en colonne A (ancien format) donne une ligne périmée.
+    # vide pour une société de prêt sans durée avant buyback, "buyback|<durée>" sinon. Une durée encore en colonne A
+    # (ancien format) donne une ligne périmée.
     existing = []
     current_originator = None
     for row_idx in range(platform_row + 1, end_row):
@@ -2048,7 +2100,9 @@ def fill_remaining_duration_amounts(
         term = _parse_duration_label(cell(row_idx, _DURATION_LABEL_COL))
         if term is not None:
             # Libellé brut de la cellule : un ancien format ("33 mois 18 jours") devient périmé et est réécrit.
-            existing.append(("dur", current_originator, (originator_key(name), cell(row_idx, _DURATION_LABEL_COL).strip()), name))
+            buyback_label = cell(row_idx, _DURATION_BUYBACK_TERM_COL)
+            project_key = originator_key(name) or (buyback_row_key(buyback_label) if buyback_label else "")
+            existing.append(("dur", current_originator, (project_key, cell(row_idx, _DURATION_LABEL_COL).strip()), name))
         elif name.casefold() in _DURATION_STATUS_LABELS:
             existing.append(("status", current_originator, name.casefold(), name))
         elif _parse_duration_label(name) is not None:
@@ -2057,12 +2111,14 @@ def fill_remaining_duration_amounts(
             current_originator = originator_key(name)
             existing.append(("orig", current_originator, current_originator, name))
 
-    # {clé société: {terme: {clé projet: montant}}} ; la clé projet est vide pour une société de prêt.
+    # {clé société: {terme: {clé projet: montant}}} ; la clé projet est vide pour une société de prêt (ou la part de ses
+    # prêts sans durée avant buyback) et "buyback|<durée avant buyback>" pour une ligne répartie par durée avant buyback.
     project_names = {"": ""}
+    buyback_labels = {}  # clé projet "buyback|..." -> (libellé de la colonne C, terme avant buyback)
     amounts_by_term = {}
     rate_entries = {}  # (clé société, terme, clé projet) -> [RateWeights.entry(), ...]
     buyback_days_by_key = {}  # clé société -> délai de buyback en jours (None = pas de buyback)
-    buyback_texts = {}  # clé société -> texte écrit en colonne D de sa ligne
+    buyback_texts = {}  # clé société -> texte écrit en colonne E de sa ligne
     rate_terms = {}  # (clé société, terme reclassé en buyback) -> terme d'origine, sous lequel `rates` a rangé son taux
     history_days = {}  # historique des parts journalières (voir shared.duration_status_history.load_history)
     if platform_level:
@@ -2126,11 +2182,28 @@ def fill_remaining_duration_amounts(
                 if new_term != term:
                     rate_terms[(key, new_term)] = term
             new_data[key] = (name, converted)
+        # Durées avant buyback (early buyback) : un terme réparti sur plusieurs durées avant buyback donne une ligne par
+        # durée (colonne C) ; la part sans durée avant buyback connue garde la clé projet vide (colonne C vide).
+        buyback_by_key = {originator_key(name): terms for name, terms in (buyback_terms or {}).items()}
         for key, (_, durations) in new_data.items():
-            amounts_by_term[key] = {term: {"": amount} for term, amount in durations.items()}
+            amounts_by_term[key] = {}
+            for term, amount in durations.items():
+                parts = buyback_by_key.get(key, {}).get(term) or {}
+                by_project = {}
+                for buyback_term, part in parts.items():
+                    label = _duration_label(buyback_term)
+                    project_key = buyback_row_key(label)
+                    project_names.setdefault(project_key, "")
+                    buyback_labels[project_key] = (label, buyback_term)
+                    by_project[project_key] = by_project.get(project_key, 0.0) + float(part)
+                rest = float(amount) - sum(by_project.values())
+                if rest > 0.005 or not by_project:
+                    by_project[""] = max(rest, 0.0) if by_project else float(amount)
+                amounts_by_term[key][term] = by_project
             if rates is not None:
-                for term in durations:
-                    rate_entries[(key, term, "")] = [rates.entry(key, rate_terms.get((key, term), term))]
+                for term, by_project in amounts_by_term[key].items():
+                    for project_key in by_project:
+                        rate_entries[(key, term, project_key)] = [rates.entry(key, rate_terms.get((key, term), term))]
     # Trace des durées non normales (retard / buyback / défaut) telles qu'écrites dans l'onglet : la date de départ
     # du compteur se déduit de la date du rapport moins la durée.
     log_date = get_report_date()
@@ -2166,14 +2239,14 @@ def fill_remaining_duration_amounts(
     ordered_keys = problem_keys + [key for key in existing_order + new_keys if key not in problem_keys]
 
     desired = []
-    desired_texts = {}  # item -> (texte colonne A, texte colonne B)
+    desired_texts = {}  # item -> (texte colonne A, texte colonne B, texte colonne C)
     amounts_by_item = {}
     rates_by_item = {}
     for key in ordered_keys:
         name, durations = new_data[key]
         if not platform_level:
             desired.append(("orig", key, key))
-            desired_texts[("orig", key, key)] = (name, "")
+            desired_texts[("orig", key, key)] = (name, "", "")
         # Pour chaque statut (défauts, buyback, retards, normaux) : sa ligne de part (%) puis ses lignes de durée.
         # La ligne "buyback" n'existe que pour une société ayant un délai de buyback, un prêt en buyback ou du buyback
         # dans son historique (pour que son % des mois passés ne disparaisse pas dès que ses prêts en buyback sont remboursés).
@@ -2187,15 +2260,17 @@ def fill_remaining_duration_amounts(
             if status_label == "buyback" and not has_buyback:
                 continue
             desired.append(("status", key, status_label))
-            desired_texts[("status", key, status_label)] = (status_label, "")
+            desired_texts[("status", key, status_label)] = (status_label, "", "")
             for term in sorted(durations, key=_duration_sort_key):
                 if _DURATION_STATUS_BY_CLASS[status_history.classify_term(term)] != status_label:
                     continue
                 label = _duration_label(term)
-                for project_key in sorted(amounts_by_term[key][term], key=lambda project_key: project_names[project_key].casefold()):
+                for project_key in sorted(amounts_by_term[key][term], key=lambda project_key: (
+                    project_names[project_key].casefold(), buyback_labels.get(project_key, ("", (-1, -1)))[1][:2],
+                )):
                     item = ("dur", key, (project_key, label))
                     desired.append(item)
-                    desired_texts[item] = (project_names[project_key], label)
+                    desired_texts[item] = (project_names[project_key], label, buyback_labels.get(project_key, ("",))[0])
                     amounts_by_item[item] = amounts_by_term[key][term][project_key]
                     rate_percent = weighted_rate(rate_entries.get((key, term, project_key), []))
                     if rate_percent is not None:
@@ -2254,7 +2329,7 @@ def fill_remaining_duration_amounts(
             "inheritFromBefore": False,
         }})
         requests.append({"updateCells": {
-            "range": row_range(insert_at, insert_at + len(pending) - 1, 0, 2),
+            "range": row_range(insert_at, insert_at + len(pending) - 1, 0, 3),
             "rows": [
                 {"values": [{"userEnteredValue": {"stringValue": text}} if text else {} for text in desired_texts[item]]}
                 for item in pending
@@ -2287,6 +2362,7 @@ def fill_remaining_duration_amounts(
         for col, cell_format in (
             (0, _DURATION_ORIGINATOR_FORMAT if kind == "orig" else _DURATION_ROW_FORMAT),
             (_DURATION_LABEL_COL, _DURATION_ROW_FORMAT),
+            (_DURATION_BUYBACK_TERM_COL, _DURATION_ROW_FORMAT),
             (_DURATION_RATE_COL, _DURATION_RATE_FORMAT),
             (_DURATION_AMOUNT_COL, _DURATION_AMOUNT_FORMAT),
         ):
@@ -2314,7 +2390,7 @@ def fill_remaining_duration_amounts(
             }
             amount_rows.append({"values": [rate_cell, amount_cell]})
         else:
-            # Ligne de société : le délai de buyback est écrit en colonne D (les autres lignes de statut restent vides).
+            # Ligne de société : le délai de buyback est écrit en colonne E (les autres lignes de statut restent vides).
             text = buyback_texts.get(item[1], "") if item[0] == "orig" else ""
             amount_rows.append({"values": [{}, {"userEnteredValue": {"stringValue": text}} if text else {}]})
     if amount_rows:

@@ -467,7 +467,8 @@ def fetch_investments(page, token: str) -> list:
     i18n also defines "60+d"/"buybackInitiated" ("Buyback initiated": more
     than 60 days late, buyback obligation triggered; observed live 2026-10-31),
     "forcedBuyback" and "paidBack" - never observed on the account, so only
-    inferred. `buyback_guarantee` is `loan_buyback_guarantee == 1`. `base_term` is the loan's original term
+    inferred. `buyback_guarantee` is `loan_buyback_guarantee == 1`. `buyback_date` is the loan's early-buyback date
+    (`loan_buyback_date`, only for a guaranteed loan, None otherwise or if unparseable). `base_term` is the loan's original term
     (see _base_term), None if unknown."""
     data = _fetch_json(page, f"{INVESTMENTS_URL}?page_size={INVESTMENTS_DEFAULT_PAGE_SIZE}", token)
     items = data.get("items") or []
@@ -493,6 +494,10 @@ def fetch_investments(page, token: str) -> list:
             rate = float(item.get("loan_investor_interest_rate"))
         except (TypeError, ValueError):
             rate = None
+        try:
+            buyback_date = date.fromisoformat(str(item.get("loan_buyback_date"))[:10]) if item.get("loan_buyback_guarantee") == 1 else None
+        except ValueError:
+            buyback_date = None
         investments.append(
             {
                 "rate": rate,
@@ -500,6 +505,7 @@ def fetch_investments(page, token: str) -> list:
                 "originator": (item.get("loan_originator_name") or "Unknown").strip(),
                 "outstanding": float(item.get("investment_outstanding_principal") or 0.0),
                 "maturity": maturity,
+                "buyback_date": buyback_date,
                 "status": str(item.get("loan_status") or "").strip(),
                 "overdue_since": overdue_since,
                 "buyback_guarantee": item.get("loan_buyback_guarantee") == 1,
@@ -606,7 +612,9 @@ def _overdue_term(inv: dict, today: date):
     return term
 
 
-def aggregate_remaining_durations(investments: list, today: date, rates: RateWeights | None = None) -> dict:
+def aggregate_remaining_durations(
+    investments: list, today: date, rates: RateWeights | None = None, buyback_terms: dict | None = None,
+) -> dict:
     """Group investments by loan originator (same key as the geographic
     repartition), then by remaining term as of `today` (months, days):
     {originator: {(months, days): outstanding}}. Late loans (status "1-15d"/
@@ -614,7 +622,9 @@ def aggregate_remaining_durations(investments: list, today: date, rates: RateWei
     payment date; "Buyback initiated" (60+ days, verified live 2026-10-31) ones
     get the "buyback" key variant while the loan has a buyback guarantee, otherwise a "default"
     marker (see _overdue_term). Fully repaid investments are ignored;
-    non-late ones without a maturity date are skipped (with a warning)."""
+    non-late ones without a maturity date are skipped (with a warning).
+    `buyback_terms` (filled in place when given): {originator: {term: {(months, days) to the early-buyback date:
+    outstanding}}} for the non-late loans that have a buyback date not in the past."""
     result = {}
     for inv in investments:
         if inv["outstanding"] <= 0:
@@ -627,6 +637,11 @@ def aggregate_remaining_durations(investments: list, today: date, rates: RateWei
             term = remaining_months_and_days(today, inv["maturity"])
         durations = result.setdefault(inv["originator"], {})
         durations[term] = durations.get(term, 0.0) + inv["outstanding"]
+        buyback_date = inv.get("buyback_date")
+        if buyback_terms is not None and buyback_date is not None and buyback_date >= today and len(term) == 2 and term[0] >= 0 and term[1] >= 0:
+            by_buyback = buyback_terms.setdefault(inv["originator"], {}).setdefault(term, {})
+            buyback_term = remaining_months_and_days(today, buyback_date)
+            by_buyback[buyback_term] = by_buyback.get(buyback_term, 0.0) + inv["outstanding"]
         if rates is not None:
             if inv.get("base_term") is None:
                 log.warning("No base term found for an investment of %s (%.2f EUR) - excluded from the 'taux' sheet.", inv["originator"], inv["outstanding"])
@@ -791,12 +806,13 @@ def run() -> None:
             remaining_durations = None
             investments_companies = None
             duration_rates = RateWeights()
+            buyback_terms = {}
             if current_month:
                 # Own try/except: the "durée" tab is a secondary view, its failure must not fail the whole run.
                 try:
                     investments = fetch_investments(page, token)
                     investments_companies = companies_from_investments(investments)
-                    remaining_durations = aggregate_remaining_durations(investments, today_date, duration_rates)
+                    remaining_durations = aggregate_remaining_durations(investments, today_date, duration_rates, buyback_terms)
                     durations_total = sum(a for terms in remaining_durations.values() for a in terms.values())
                     if abs(durations_total - overview["invested_total"]) > 0.01:
                         log.warning(
@@ -1126,7 +1142,9 @@ def run() -> None:
 
         if remaining_durations is not None:
             try:
-                fill_remaining_duration_amounts("Income Marketplace", remaining_durations, rates=duration_rates, reclassify_buyback=False)
+                fill_remaining_duration_amounts(
+                    "Income Marketplace", remaining_durations, rates=duration_rates, reclassify_buyback=False, buyback_terms=buyback_terms,
+                )
             except Exception:
                 log.exception("Failed to update the 'durée' sheet for Income Marketplace.")
             else:

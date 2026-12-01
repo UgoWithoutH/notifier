@@ -333,10 +333,12 @@ def _add_months(day: date, months: float) -> date:
     return date(year, month, min(day.day, monthrange(year, month)[1]))
 
 
-def _term_end(loan: dict) -> date | None:
-    """The site's "Remaining Term" filter follows the buyback date (the listing shows e.g.
-    "1y 11m" remaining but "5m 28d" to buyback and the filter 0-6m accepts it), else the due date."""
-    raw = loan.get("loan_buyback_date") if loan.get("loan_buyback_guarantee") else None
+def _term_end(loan: dict, early_buyback: bool = False) -> date | None:
+    """End date the "Durée restante" bounds apply to: the real due date, or with the sheet's
+    "Early buyback" option the early-buyback date (what the site's "Remaining Term" filter follows:
+    a listing showing "1y 11m" remaining but "5m 28d" to buyback passes the 0-6m filter).
+    Falls back to the due date when there is no buyback date."""
+    raw = loan.get("loan_buyback_date") if early_buyback and loan.get("loan_buyback_guarantee") else None
     for value in (raw, loan.get("loan_due_date")):
         try:
             return date.fromisoformat(str(value)[:10])
@@ -350,7 +352,7 @@ def _term_matches(loan: dict, config_loan, today: date) -> bool:
     low, high = config_loan.min_months, config_loan.max_months
     if low is None and high is None:
         return True
-    end = _term_end(loan)
+    end = _term_end(loan, config_loan.early_buyback)
     if end is None:
         return False
     return (low is None or end >= _add_months(today, low)) and (high is None or end <= _add_months(today, high))

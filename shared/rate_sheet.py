@@ -21,16 +21,16 @@ from shared import rate_history as history
 from shared.amount_rounding import round_to_total
 from shared.google_sheet import (
     GEO_SECTION_BOUNDARY_LABELS,
-    _DURATION_AMOUNT_COL,
     _DURATION_AMOUNT_FORMAT,
-    _DURATION_FIRST_MONTH_COL,
     _DURATION_MONTH_CELL_FORMAT,
     _DURATION_ORIGINATOR_FORMAT,
-    _DURATION_RATE_COL,
     _DURATION_RATE_FORMAT,
     _DURATION_RATE_HEADER,
     _DURATION_ROW_FORMAT,
     _DURATION_SECTION_LABELS,
+    _TAUX_AMOUNT_COL as _DURATION_AMOUNT_COL,
+    _TAUX_FIRST_MONTH_COL as _DURATION_FIRST_MONTH_COL,
+    _TAUX_RATE_COL as _DURATION_RATE_COL,
     _call_with_retry,
     _col_letter,
     _duration_month_columns,
@@ -106,7 +106,7 @@ def _grid_size(worksheet) -> tuple:
 
 
 def _layout_is_ready(grid: list, column_count: int) -> bool:
-    sections = _duration_sections(grid)
+    sections = _duration_sections(grid, _DURATION_AMOUNT_COL)
     if column_count <= _DURATION_FIRST_MONTH_COL - 1 or not sections:
         return False
     for row_idx, text, _ in sections:
@@ -143,7 +143,7 @@ def _ensure_layout(worksheet, grid: list) -> list:
                 "fields": "userEnteredFormat" + (",userEnteredValue" if col in values else ""),
             }})
 
-    for row_idx, text, _ in _duration_sections(grid):
+    for row_idx, text, _ in _duration_sections(grid, _DURATION_AMOUNT_COL):
         values = {_DURATION_RATE_COL: _DURATION_RATE_HEADER}
         if not text:
             values[_DURATION_AMOUNT_COL] = _DEFAULT_HORIZON
@@ -208,7 +208,7 @@ def fill_rate_amounts(
     current_rows = end_row - platform_row - 1
 
     today = get_report_date()
-    sections = _duration_sections(grid)
+    sections = _duration_sections(grid, _DURATION_AMOUNT_COL)
     horizon_months = _horizon_months(sections, platform_row)
 
     # Regroupement des prêts : par société (ou une seule clé None au niveau plateforme), puis par durée de base
@@ -306,7 +306,7 @@ def fill_rate_amounts(
     in_any_window = set(own_window)
     for _, _, section_months in sections:
         in_any_window.update(history.window_months(today, section_months or history.DEFAULT_HORIZON_MONTHS))
-    existing_months = _duration_month_columns(grid, sections)
+    existing_months = _duration_month_columns(grid, sections, _DURATION_FIRST_MONTH_COL)
     final_months = sorted({month for month in existing_months if month in in_any_window} | needed, reverse=True)
     grid_rows, grid_columns = _grid_size(worksheet)
 

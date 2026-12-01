@@ -23,7 +23,8 @@ suivante) :
   Si aucun loan de la plateforme n'est actif (primaire ou secondaire), le
   robot s'arrête dès le début du run, avant le jitter.
 - Durée restante min / max : durée restante du prêt, en mois (Income Marketplace :
-  mois avant la date de rachat, comme le filtre "Remaining Term" du site).
+  mois avant l'échéance réelle du prêt, sans compter la période de rachat
+  anticipé, sauf si l'option "Early buyback" du loan est cochée).
 - décote / prime min / max : en % du principal, négatif = décote, positif = prime.
 - Temps planification solde insuffisant / suffisant (colonnes facultatives,
   lues sur la LIGNE DE LA PLATEFORME uniquement) : intervalle entre deux
@@ -48,6 +49,10 @@ suivante) :
   lue sur la ligne de chaque loan) : "x" = le robot accepte les prêts dont
   l'échéancier est prolongeable ; vide = il les ignore (option "Exclude
   extendable loans" du site). Colonne absente = ces prêts sont acceptés.
+- Early buyback (colonne facultative, propre à Income Marketplace, lue sur la
+  ligne de chaque loan) : "x" = la durée restante min / max se compte jusqu'à
+  la date de rachat anticipé du prêt (comme le filtre "Remaining Term" du
+  site) ; vide = jusqu'à l'échéance réelle. Colonne absente = échéance réelle.
 """
 
 import logging
@@ -97,6 +102,7 @@ _OPTIONAL_COLUMN_PREFIXES = {
     "max_premium": "decote / prime max",
     "keep_uninvested": "garder non investi",
     "include_extendable": "inclure prets extensibles",
+    "early_buyback": "early buyback",
 }
 
 
@@ -172,6 +178,7 @@ class LoanConfig:
     min_premium: float | None = None
     max_premium: float | None = None
     include_extendable: bool = True
+    early_buyback: bool = False
 
     def secondary_rejection_reason(self, rate, premium, months) -> str | None:
         """None si un prêt du marché secondaire (taux, prime en % -
@@ -377,6 +384,7 @@ def get_platform_config(platform: str) -> PlatformConfig:
             include_extendable=(
                 "include_extendable" not in columns or cell(row, "include_extendable").lower() == "x"
             ),
+                            early_buyback=cell(row, "early_buyback").lower() == "x",
         )
 
     log.info(
