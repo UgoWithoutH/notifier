@@ -1576,6 +1576,13 @@ def _duration_label(term: tuple) -> str:
     return " ".join(parts)
 
 
+def _buyback_term_label(term: tuple) -> str:
+    """Libellé de la colonne "Durée avant buyback" : "2 mois 5 jours", ou "-1 jour" quand la date de buyback est dépassée."""
+    if term[0] < 0 or term[1] < 0:
+        return "-" + _duration_label((-term[0], -term[1]))
+    return _duration_label(term)
+
+
 def _parse_duration_label(label: str):
     """Inverse of _duration_label(); None if `label` isn't a duration."""
     match = _DURATION_LABEL_RE.match(label.strip())
@@ -2189,9 +2196,14 @@ def fill_remaining_duration_amounts(
             amounts_by_term[key] = {}
             for term, amount in durations.items():
                 parts = buyback_by_key.get(key, {}).get(term) or {}
+                if not parts:
+                    # Prêt en retard, en buyback ou en défaut : durée avant buyback = délai de la société - retard (négative si dépassé).
+                    left = remaining_duration.buyback_countdown_term(report_date, term, buyback_days_by_key.get(key))
+                    if left is not None:
+                        parts = {left: float(amount)}
                 by_project = {}
                 for buyback_term, part in parts.items():
-                    label = _duration_label(buyback_term)
+                    label = _buyback_term_label(buyback_term)
                     project_key = buyback_row_key(label)
                     project_names.setdefault(project_key, "")
                     buyback_labels[project_key] = (label, buyback_term)

@@ -9,6 +9,7 @@ from datetime import date, timedelta
 BUYBACK_TRIGGER_DAYS = 60
 BUYBACK_GRACE_DAYS = 30
 DEFAULT_AFTER_LATE_DAYS = BUYBACK_TRIGGER_DAYS + BUYBACK_GRACE_DAYS
+MAX_OVERDUE_DAYS = 3650  # plus grand retard (jours) pris en compte pour retrouver la date d'échéance manquée d'un terme
 
 
 def _add_months(start: date, months: int) -> date:
@@ -154,6 +155,26 @@ def to_buyback_term(today: date, term: tuple, buyback_days: int | None) -> tuple
         return term
     threshold = _months_and_days_between(today - timedelta(days=buyback_days), today)
     return (-term[0], -term[1], "buyback") if (-term[0], -term[1]) >= threshold else term
+
+
+def buyback_countdown_term(today: date, term: tuple, buyback_days: int | None) -> tuple | None:
+    """Durée restante avant le buyback (mois, jours) d'un prêt en retard, en buyback ou en défaut (terme depuis
+    l'échéance manquée) : `buyback_days` moins les jours de retard. Négative (mois/jours négatifs) une fois le délai dépassé.
+    None pour un terme normal ou sans délai de buyback."""
+    if not buyback_days or buyback_days <= 0:
+        return None
+    if len(term) > 2:
+        if term[2] not in ("buyback", "default"):
+            return None
+        overdue = (term[0], term[1])
+    elif term[0] < 0 or term[1] < 0:
+        overdue = (-term[0], -term[1])
+    else:
+        return None
+    for overdue_days in range(1, MAX_OVERDUE_DAYS + 1):
+        if _months_and_days_between(today - timedelta(days=overdue_days), today) == overdue:
+            return remaining_months_and_days(today, today + timedelta(days=buyback_days - overdue_days))
+    return None
 
 
 def overdue_months_and_days(today: date, due: date, default: bool = False):

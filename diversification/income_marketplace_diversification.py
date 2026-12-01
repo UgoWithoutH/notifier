@@ -624,7 +624,7 @@ def aggregate_remaining_durations(
     marker (see _overdue_term). Fully repaid investments are ignored;
     non-late ones without a maturity date are skipped (with a warning).
     `buyback_terms` (filled in place when given): {originator: {term: {(months, days) to the early-buyback date:
-    outstanding}}} for the non-late loans that have a buyback date not in the past."""
+    outstanding}}} for every loan that has a buyback date, late or not; negative once the date is past."""
     result = {}
     for inv in investments:
         if inv["outstanding"] <= 0:
@@ -638,7 +638,7 @@ def aggregate_remaining_durations(
         durations = result.setdefault(inv["originator"], {})
         durations[term] = durations.get(term, 0.0) + inv["outstanding"]
         buyback_date = inv.get("buyback_date")
-        if buyback_terms is not None and buyback_date is not None and buyback_date >= today and len(term) == 2 and term[0] >= 0 and term[1] >= 0:
+        if buyback_terms is not None and buyback_date is not None:
             by_buyback = buyback_terms.setdefault(inv["originator"], {}).setdefault(term, {})
             buyback_term = remaining_months_and_days(today, buyback_date)
             by_buyback[buyback_term] = by_buyback.get(buyback_term, 0.0) + inv["outstanding"]
