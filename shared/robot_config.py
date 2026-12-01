@@ -585,14 +585,33 @@ def _split_equally(budget: float, items: list) -> dict:
     """items: [(id, cap, min_amount)] dans l'ordre du listing. Parts égales ;
     un prêt dont le plafond est inférieur à la part est plafonné et l'excédent
     redistribué ; si une part est sous le minimum d'un prêt, le dernier prêt
-    de la liste est abandonné."""
+    de la liste est abandonné.
+
+    Si cette répartition laisse une partie du budget inutilisée (les prêts
+    gardés ont un plafond trop bas), on réessaie en abandonnant plutôt le prêt
+    au plus petit plafond, et on garde le résultat qui place le plus : le
+    résultat reste identique dès que le premier place déjà tout le budget."""
+    shares = _split_equally_dropping(budget, items, drop_smallest=False)
+    if sum(shares.values()) >= budget - 0.005:
+        return shares
+    alternative = _split_equally_dropping(budget, items, drop_smallest=True)
+    if sum(alternative.values()) > sum(shares.values()) + 0.005:
+        return alternative
+    return shares
+
+
+def _split_equally_dropping(budget: float, items: list, drop_smallest: bool) -> dict:
     active = [item for item in items if item[1] > 0 and item[1] >= item[2]]
     shares = {}
     remaining = budget
     while active and remaining > 0:
         equal = remaining / len(active)
         if any(min_amount > equal + 1e-9 for _id, _cap, min_amount in active):
-            active = active[:-1]
+            if drop_smallest:
+                smallest = min(range(len(active)), key=lambda i: (active[i][1], -i))
+                active = active[:smallest] + active[smallest + 1:]
+            else:
+                active = active[:-1]
             continue
         capped = [item for item in active if item[1] <= equal]
         if capped:

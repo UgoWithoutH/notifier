@@ -1468,8 +1468,14 @@ def run(headless: bool = True) -> None:
                                     loan_id = loan.get("id")
                                     if loan_id is None:
                                         continue
+                                    # "amount" is the whole loan (e.g. 1000 EUR); the part
+                                    # actually still buyable is "totalSellSharesAmount" -
+                                    # Swaper silently truncates a bigger buy to it.
+                                    shares_for_sale = loan.get("totalSellSharesAmount")
                                     try:
-                                        available = float(loan.get("amount") or 0)
+                                        available = float(
+                                            shares_for_sale if shares_for_sale is not None else loan.get("amount") or 0
+                                        )
                                     except (TypeError, ValueError):
                                         available = 0.0
                                     try:
