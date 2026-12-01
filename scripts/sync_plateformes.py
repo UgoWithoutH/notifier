@@ -14,8 +14,9 @@ Sources (pages publiques, aucun login, pas de navigateur ; payload Next.js des p
 - /reglementation-p2p : pays d'agrément et modèle économique de chaque plateforme.
 
 L'onglet est entièrement réécrit à chaque lancement : une section par catégorie, une ligne
-par plateforme et, dessous, une ligne par société de prêts rattachée. Les commentaires
-internes du site ne sont pas lus.
+par plateforme et, dessous, une ligne par société de prêts rattachée. Les plateformes masquées du
+comparateur public (`affichage: false`) sont ignorées, avec les sociétés qui ne dépendent que d'elles.
+Les commentaires internes du site ne sont pas lus.
 
 Lancement : python -m scripts.sync_plateformes   (DRY_RUN=1 pour ne rien écrire)
 """
@@ -262,6 +263,23 @@ def parse_comparator(page: str) -> tuple[dict[int, dict[str, str]], list[str]]:
         fields["Autres commentaires comparateur"] = "\n".join(others)
         out[broker["plateformeId"]] = fields
     return out, problems
+
+
+def hidden_platform_ids(page: str) -> set[int]:
+    """Plateformes masquées du comparateur public (`affichage: false`)."""
+    brokers = extract_list(rsc_payload(page), "brokers")
+    return {b["plateformeId"] for b in brokers if b.get("affichage") is False}
+
+
+def drop_hidden(plateformes: list[dict], societes: list[dict], hidden: set[int]) -> tuple[list[dict], list[dict]]:
+    """Retire les plateformes masquées et les sociétés de prêts qui n'étaient rattachées qu'à elles
+    (les sociétés sans aucune plateforme restent, elles ne dépendent pas du comparateur)."""
+    kept_societes = []
+    for s in societes:
+        if s["plateformeIds"] and s["plateformeIds"] <= hidden:
+            continue
+        kept_societes.append({**s, "plateformeIds": s["plateformeIds"] - hidden})
+    return [p for p in plateformes if p["id"] not in hidden], kept_societes
 
 
 def regulation_key(name: str) -> str:
@@ -550,7 +568,9 @@ def sync() -> None:
     map_payload = rsc_payload(fetch_page(MAP_URL))
     map_plateformes, map_societes = extract_list(map_payload, "plateformes"), extract_list(map_payload, "societes")
     bilans_plateformes, bilans_societes, bilans_links = fetch_reference_data(fetch_page(BILANS_URL))
-    comparator, problems = parse_comparator(fetch_page(COMPARATOR_URL))
+    comparator_page = fetch_page(COMPARATOR_URL)
+    comparator, problems = parse_comparator(comparator_page)
+    hidden = hidden_platform_ids(comparator_page)
     try:
         regulation, regulation_problems = parse_regulation(fetch_page(REGULATION_URL))
     except Exception as exc:
@@ -569,8 +589,13 @@ def sync() -> None:
     codes += [c for s in societes for c in [s.get("siege"), s.get("siege_groupe"), *(s.get("pays") or [])]]
     problems += new_values("code pays (affiché tel quel dans le sheet)",
                            (c.strip().upper() for c in codes if c and c.strip()), COUNTRY_NAMES)
-    log.info("Site : %d plateformes, %d sociétés, %d plateformes au comparateur, %d agréments.",
-             len(plateformes), len(societes), len(comparator), len(regulation["agrement"]))
+    hidden_keys = {regulation_key(p["nom"]) for p in plateformes if p["id"] in hidden}
+    plateformes, societes = drop_hidden(plateformes, societes, hidden)
+    regulation = {table: {k: v for k, v in rows.items() if k not in hidden_keys}
+                  for table, rows in regulation.items()}
+    log.info("Site : %d plateformes (%d masquées du comparateur, ignorées), %d sociétés, "
+             "%d plateformes au comparateur, %d agréments.",
+             len(plateformes), len(hidden), len(societes), len(comparator), len(regulation["agrement"]))
     if not plateformes or not societes or not comparator:
         raise RuntimeError("Données du site vides : écriture annulée.")
 
