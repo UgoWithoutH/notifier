@@ -11,7 +11,8 @@ Sources (pages publiques, aucun login, pas de navigateur ; payload Next.js des p
   MiFID II, ...), adresse du siège, autorité de surveillance, indemnisation, fonds séparés,
   sanctions, nature du contrat, fiscalité (WHT, IFU, 3916...), ticket minimal, AutoInvest,
   Trustpilot, avantages / inconvénients, notes ;
-- /reglementation-p2p : pays d'agrément et modèle économique de chaque plateforme.
+- /reglementation-p2p : pays d'agrément et modèle économique de chaque plateforme, entité qui
+  gère le compte (formulaire 3916) et avis de changement d'entité / d'adresse.
 
 L'onglet est entièrement réécrit à chaque lancement : une section par catégorie, une ligne
 par plateforme et, dessous, une ligne par société de prêts rattachée. Les plateformes masquées du
@@ -112,7 +113,8 @@ OWN_COMMENT_COLUMNS = {"Cadre réglementaire": "Commentaire cadre", "Sanctions d
 
 COLUMNS = [
     "Catégorie", "Cadre réglementaire", "Pays du siège",
-    "Pays d'agrément", "Adresse Cerfa 3916", "Autorité de surveillance", "Indemnisation plafond",
+    "Pays d'agrément", "Adresse Cerfa 3916", "Entité gestionnaire 3916", "Avis de changement 3916",
+    "Autorité de surveillance", "Indemnisation plafond",
     "Fonds séparés", "Sanctions du régulateur", "Nature du contrat", "Modèle économique",
     *NOTE_COLUMNS.values(), "Base de la note globale", "Détail des points",
     "WHT", "IFU", "Tax report", "Compte étranger 3916", "Impôts", "Ticket minimal", "AutoInvest",
@@ -291,11 +293,45 @@ REGULATION_TABLES = {
     "agrement": ("« Plateforme / Pays d'agrément »", "Pays d'agrément"),
     "modele": ("« Plateforme / Pays / Modèle »", "Modèle économique"),
 }
+# Colonnes alimentées par la page réglementation : table -> colonne. Les deux dernières viennent de la
+# liste des adresses du formulaire 3916 (`platforms3916`), pas d'un tableau HTML.
+REGULATION_COLUMNS = {**{key: column for key, (_, column) in REGULATION_TABLES.items()},
+                      "entite3916": "Entité gestionnaire 3916", "avis3916": "Avis de changement 3916"}
+KNOWN_3916_KEYS = {"name", "accountManagerDesignation", "country", "street", "postalLine", "addressNotice"}
+KNOWN_3916_NOTICE_KEYS = {"message", "accountManagerDesignation", "country", "street", "postalLine"}
+
+
+def parse_3916(payload: str) -> tuple[dict[str, dict[str, str]], list[str]]:
+    """Liste des adresses du formulaire 3916 : entité qui gère le compte et avis de changement
+    (nouvelle entité / adresse), par nom de plateforme normalisé. Contient aussi des courtiers et
+    des plateformes crypto absents du Sheet : ils sont simplement sans correspondance."""
+    try:
+        entries = extract_list(payload, "platforms3916")
+    except RuntimeError:
+        return {"entite3916": {}, "avis3916": {}}, [
+            "Page réglementation : liste des adresses 3916 introuvable (la structure de la page a changé) ; "
+            "les colonnes « Entité gestionnaire 3916 » et « Avis de changement 3916 » sont vides."]
+    problems = new_keys("réglementation, adresse 3916", entries, KNOWN_3916_KEYS)
+    problems += new_keys("réglementation, avis de changement 3916",
+                         [e["addressNotice"] for e in entries if isinstance(e.get("addressNotice"), dict)],
+                         KNOWN_3916_NOTICE_KEYS)
+    entities, notices = {}, {}
+    for entry in entries:
+        key = regulation_key(entry.get("name") or "")
+        entities[key] = (entry.get("accountManagerDesignation") or "").strip()
+        notice = entry.get("addressNotice")
+        if isinstance(notice, dict):
+            address = ", ".join(str(notice[k]).strip() for k in
+                                ("accountManagerDesignation", "street", "postalLine", "country") if notice.get(k))
+            message = (notice.get("message") or "").strip()
+            notices[key] = f"{message} Nouvelle entité : {address}." if address else message
+    return {"entite3916": entities, "avis3916": notices}, problems
 
 
 def parse_regulation(page: str) -> tuple[dict[str, dict[str, str]], list[str]]:
-    """Tableaux de la page réglementation, indexés par nom de plateforme normalisé :
-    {"agrement": {plateforme: pays}, "modele": {plateforme: modèle}},
+    """Données de la page réglementation, indexées par nom de plateforme normalisé :
+    {"agrement": {plateforme: pays}, "modele": {plateforme: modèle},
+    "entite3916": {plateforme: entité}, "avis3916": {plateforme: avis}},
     et la liste des tableaux attendus qui n'ont pas été trouvés (colonnes alors vides)."""
     payload = rsc_payload(page)
     out = {"agrement": {}, "modele": {}}
@@ -320,7 +356,8 @@ def parse_regulation(page: str) -> tuple[dict[str, dict[str, str]], list[str]]:
                 f"la colonne « {column} » est vide pour toutes les plateformes."
                 for key, (label, column) in REGULATION_TABLES.items() if not out[key]]
     problems += [f"{PREFIX} : tableau « {name} » de la page réglementation" for name in unknown_tables]
-    return out, problems
+    out_3916, problems_3916 = parse_3916(payload)
+    return {**out, **out_3916}, problems + problems_3916
 
 
 def merge_sources(map_plateformes: list[dict], map_societes: list[dict], bilans_plateformes: list[dict],
@@ -422,8 +459,8 @@ def build_grid(plateformes: list[dict], societes: list[dict], comparator: dict[i
                         "Adresse Cerfa 3916": ", ".join(part.strip() for part in
                                                         info["Adresse Cerfa 3916"].splitlines() if part.strip())}
                 values.update(info)
-            for table, column in (("agrement", "Pays d'agrément"), ("modele", "Modèle économique")):
-                if key in regulation[table]:
+            for table, column in REGULATION_COLUMNS.items():
+                if key in regulation.get(table, {}):
                     values[column] = strip_decorations(regulation[table][key])
                     used_regulation.add((table, key))
             grid.append(line(p["nom"], **values))
