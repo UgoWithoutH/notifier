@@ -1306,6 +1306,13 @@ def _insert_missing_geo_rows(worksheet, grid, geo_row, geo_col, target_col, plat
                     "pasteType": "PASTE_FORMULA",
                 }})
             _call_with_retry(worksheet.client.batch_update, worksheet.spreadsheet_id, {"requests": copy_requests})
+        else:
+            # Bloc sans société à copier : la ligne insérée a hérité du gras de la plateforme suivante.
+            _call_with_retry(
+                worksheet.format,
+                f"{rowcol_to_a1(insert_row, geo_col + 1)}:{rowcol_to_a1(insert_row, max(len(grid[geo_row - 1]), geo_col + 1))}",
+                {"textFormat": {"bold": False}},
+            )
         if notices is not None:
             notices.append(f"Nouvelle société '{name}' ({platform}) ajoutée en ligne {insert_row}, montant {amount}.")
         name_cells_to_restyle.append(rowcol_to_a1(insert_row, geo_col))
@@ -2877,7 +2884,12 @@ def fill_bienpreter_borrower_geo_amounts(borrowers: dict):
             "Insertion d'une nouvelle ligne emprunteur '%s' à la ligne %s (colonnes pays=%s)",
             name, insert_row, resolved_country_cols,
         )
-        _call_with_retry(worksheet.insert_rows, [row_values], insert_row, value_input_option="USER_ENTERED")
+        # Hérite du format de la ligne au-dessus (un emprunteur), jamais de la plateforme suivante (gras) : sinon le total
+        # et les cellules pays de la nouvelle ligne seraient en gras.
+        _call_with_retry(
+            worksheet.insert_rows, [row_values], insert_row,
+            value_input_option="USER_ENTERED", inherit_from_before=True,
+        )
         name_cells_to_restyle.append(rowcol_to_a1(insert_row, geo_col))
         insert_row += 1
 
