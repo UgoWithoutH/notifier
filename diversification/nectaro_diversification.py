@@ -139,6 +139,7 @@ from shared.google_sheet import (
     fill_current_month_amounts,
     fill_current_month_bonus_breakdown,
     fill_geographic_repartition_amounts,
+    french_country_name,
     fill_geographic_repartition_uninvested_amount,
     fill_remaining_duration_amounts,
     default_after_late_days,
@@ -415,6 +416,45 @@ def fetch_current_loans(session: requests.Session, headers: dict) -> list:
         if not payload or seen >= data.get("meta", {}).get("total", 0):
             break
     return loans
+
+
+def fetch_originator_countries(session: requests.Session, headers: dict) -> dict:
+    """{lendingCompany: country (French name)} from the `borrowerCountry` of the current loans of /api/investment/portfolio
+    (most frequent country of each company's loans). Best effort: {} if it cannot be read, the geographic sheet then
+    reports the missing countries by email instead."""
+    counts = {}
+    seen = 0
+    page = 0
+    try:
+        while True:
+            page += 1
+            r = session.post(
+                PORTFOLIO_URL,
+                json={
+                    "meta": [{"limit": STATEMENT_PAGE_SIZE, "page": page}],
+                    "filters": [{"name": "portfolioType", "value": "Current", "type": "single"}],
+                },
+                headers=headers,
+                timeout=20,
+            )
+            r.raise_for_status()
+            data = r.json()["data"]
+            payload = data.get("payload", [])
+            seen += len(payload)
+            for loan in payload:
+                company, raw_country = loan.get("lendingCompany"), loan.get("borrowerCountry")
+                country = french_country_name(raw_country)
+                if company and country:
+                    by_country = counts.setdefault(company, {})
+                    by_country[country] = by_country.get(country, 0) + 1
+                elif company:
+                    log.warning("Unusable borrowerCountry %r for %s.", raw_country, company)
+            if not payload or seen >= data.get("meta", {}).get("total", 0):
+                break
+    except Exception:
+        log.exception("Nectaro borrower countries not read.")
+        return {}
+    return {company: max(by_country, key=by_country.get) for company, by_country in counts.items()}
 
 
 def _assign_to_groups(amounts_cents: list, group_totals_cents: list):
@@ -1018,7 +1058,11 @@ def run() -> None:
     )
 
     if current_month:
-        fill_geographic_repartition_amounts(companies, platform="Nectaro")
+        countries = fetch_originator_countries(session, headers)
+        fill_geographic_repartition_amounts(
+            [{**c, "country": countries[c["name"]]} if c["name"] in countries else c for c in companies],
+            platform="Nectaro",
+        )
         fill_geographic_repartition_uninvested_amount("Nectaro", overview["cash_balance"])
 
         # Own try/except: the "durée" tab is a secondary view, its failure

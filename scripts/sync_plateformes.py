@@ -85,8 +85,6 @@ COMPARATOR_CRITERIA = {
     "Autorité de surveillance": "Autorité de surveillance",
     "Indemnisation plafond": "Indemnisation plafond",
     "Fonds séparés": "Fonds séparés",
-    "Année lancement": "Année lancement",
-    "Défauts investisseurs": "Défauts investisseurs",
     "Sanctions du régulateur": "Sanctions du régulateur",
     "Nature du contrat": "Nature du contrat",
     "WHT Tax": "WHT",
@@ -119,7 +117,7 @@ COLUMNS = [
     *NOTE_COLUMNS.values(), "Base de la note globale", "Détail des points",
     "WHT", "IFU", "Tax report", "Compte étranger 3916", "Impôts", "Ticket minimal", "AutoInvest",
     "Trustpilot note", "Trustpilot nb avis", "Bonus", "Avantages", "Inconvénients",
-    "Indicateurs de performance", "Clôturée le", "Année lancement", "Défauts investisseurs", "Seuil de liquidités",
+    "Indicateurs de performance", "Clôturée le", "Seuil de liquidités",
     "Groupe", "Pays du siège du groupe", "Pays d'activité",
     "Commentaire cadre", "Commentaire sanctions", "Autres commentaires comparateur", "Commentaire du site",
 ]

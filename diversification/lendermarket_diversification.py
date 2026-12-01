@@ -152,7 +152,9 @@ Optional:
 """
 
 import calendar
+import html
 import logging
+import re
 import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -170,6 +172,9 @@ from shared.google_sheet import (
     fill_remaining_duration_amounts,
     buyback_days_for,
     default_after_late_days,
+    country_name_key,
+    french_country_name,
+    with_countries,
 )
 from shared.rate_sheet import fill_rate_amounts
 from shared.remaining_duration import (
@@ -308,6 +313,40 @@ def bought_back_amounts(finished: list, today: date) -> dict:
         if buyback_days and (closed - maturity).days >= buyback_days:
             result[lender] = result.get(lender, 0.0) + amount
     return result
+
+
+LOAN_ORIGINATORS_PAGE_URL = "https://lendermarket.com/loan-originators"
+# The page lists each originator twice with the flag before the name (first block) or after it (parent group
+# block, "Creditstar Spain"...), both are read.
+_FLAG_THEN_NAME_RE = re.compile(
+    r'data-country-code="\w+" alt="([^"]+)"[^>]*/></div><div class="loc-td"><span[^>]*></span>'
+    r'<div data-loc-bind="name" class="loc-company-name">([^<]+)</div>'
+)
+_NAME_THEN_FLAG_RE = re.compile(
+    r'class="loc-(?:company|sub)-name">([^<]+)</div></div><div class="loc-td loc-nowrap">'
+    r'<img data-country-code="\w+" alt="([^"]+)"'
+)
+
+
+def fetch_originator_countries() -> dict:
+    """{country_name_key(originator): country (French name)} from Lendermarket's public "Loan originators" page (no
+    login; verified live 2026-12-01, e.g. Dineo -> Spain, Creditstar Sweden -> Sweden). Best effort: {} on any error."""
+    try:
+        r = requests.get(LOAN_ORIGINATORS_PAGE_URL, headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
+        r.raise_for_status()
+        page = r.text
+    except Exception:
+        log.exception("Could not fetch Lendermarket's public originators page.")
+        return {}
+    pairs = [(name, country) for country, name in _FLAG_THEN_NAME_RE.findall(page)] + _NAME_THEN_FLAG_RE.findall(page)
+    countries = {}
+    for name, raw_country in pairs:
+        country = french_country_name(html.unescape(raw_country).strip())
+        if country:
+            countries[country_name_key(html.unescape(name))] = country
+        else:
+            log.warning("Unknown Lendermarket country %r for %s.", raw_country, name)
+    return countries
 
 
 def aggregate_by_lender(investments: list) -> list:
@@ -1166,7 +1205,7 @@ def run() -> None:
     ]
 
     if current_month:
-        fill_geographic_repartition_amounts(loan_originators, platform="Lendermarket")
+        fill_geographic_repartition_amounts(with_countries(loan_originators, fetch_originator_countries()), platform="Lendermarket")
 
         # "non investi" row (added 2026-08-10): reuses
         # lendermarket_monitor.fetch_account_balance() (investorAvailableBalanceAmount),

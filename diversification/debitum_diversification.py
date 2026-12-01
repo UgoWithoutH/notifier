@@ -173,6 +173,9 @@ from shared.google_sheet import (
     fill_geographic_repartition_amounts,
     fill_geographic_repartition_uninvested_amount,
     fill_remaining_duration_amounts,
+    country_name_key,
+    french_country_name,
+    with_countries,
 )
 from shared.rate_sheet import fill_rate_amounts
 from shared.remaining_duration import (
@@ -343,6 +346,30 @@ def fetch_portfolio_by_lending_company(session: requests.Session, headers: dict)
     companies = [{"name": e["originatorName"], "amount": e.get("amount", 0.0)} for e in entries]
     companies.sort(key=lambda c: c["amount"], reverse=True)
     return companies
+
+
+ORIGINATORS_URL = f"{API_BASE}/loans/api/originators"
+
+
+def fetch_originator_countries() -> dict:
+    """{country_name_key(originator): country (French name)} from `GET /gtw/loans/api/originators` (public, no
+    token; verified live 2026-12-01: `name` + `country` = the originator's ISO2 home country, e.g. AFORTI -> PL).
+    Best effort: {} on any error."""
+    try:
+        r = requests.get(ORIGINATORS_URL, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
+        r.raise_for_status()
+        originators = r.json()
+    except Exception:
+        log.exception("Could not fetch Debitum's originators list.")
+        return {}
+    countries = {}
+    for originator in originators:
+        country = french_country_name(originator.get("country"))
+        if country:
+            countries[country_name_key(originator.get("name"))] = country
+        else:
+            log.warning("Unknown Debitum country %r for %s.", originator.get("country"), originator.get("name"))
+    return countries
 
 
 def _fetch_investment_entries(session: requests.Session, headers: dict, body: dict) -> list:
@@ -1010,7 +1037,7 @@ def run() -> None:
     )
 
     if current_month:
-        fill_geographic_repartition_amounts(companies, platform="Debitum")
+        fill_geographic_repartition_amounts(with_countries(companies, fetch_originator_countries()), platform="Debitum")
         fill_geographic_repartition_uninvested_amount("Debitum", balances["cash_balance"])
 
         # Own try/except: the "durée" tab is a secondary view, its failure

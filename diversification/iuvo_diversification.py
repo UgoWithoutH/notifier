@@ -201,6 +201,35 @@ except ModuleNotFoundError:
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("iuvo_diversification")
 
+from shared.google_sheet import country_name_key, french_country_name, with_countries
+
+ORIGINATORS_PAGE_URL = "https://iuvo-group.com/en/originators/"
+_ORIGINATOR_ROW_RE = re.compile(
+    r'<div class="td td_originators">.*?<strong>([^<]+)</strong>.*?data-th="Country">\s*<img[^>]*title="([^"]*)"', re.S
+)
+# One flag title is typed with a Cyrillic "а" ("Bulgariа").
+_CYRILLIC_LOOKALIKES = str.maketrans("аеорсх", "aeopcx")
+
+
+def fetch_originator_countries() -> dict:
+    """{country_name_key(originator): country (French name)} from Iuvo's public originators page (no login; verified
+    live 2026-12-01: each row has the originator in <strong> and its country as the flag's `title`). Best effort: {} on
+    any error."""
+    try:
+        r = requests.get(ORIGINATORS_PAGE_URL, headers={"User-Agent": "Mozilla/5.0", "Accept-Language": "en"}, timeout=30)
+        r.raise_for_status()
+    except Exception:
+        log.exception("Could not fetch Iuvo's public originators page.")
+        return {}
+    countries = {}
+    for name, title in _ORIGINATOR_ROW_RE.findall(r.text):
+        country = french_country_name(title.translate(_CYRILLIC_LOOKALIKES).strip())
+        if country:
+            countries[country_name_key(name)] = country
+        else:
+            log.warning("Unknown Iuvo country %r for %s.", title, name)
+    return countries
+
 # FIXED 2026-09-11 (live-verified via a read-only Sheet dump): the real
 # Sheet rows under Iuvo are actually labelled "solde moyen pondéré
 # investi"/"solde moyen pondéré non investi" - the SAME shared labels
@@ -1205,7 +1234,7 @@ def run() -> None:
         fill_current_month_bonus_breakdown(platform="Iuvo", breakdown=bonus_breakdown)
 
     if current_month:
-        fill_geographic_repartition_amounts(balance_data["originators"], platform="Iuvo")
+        fill_geographic_repartition_amounts(with_countries(balance_data["originators"], fetch_originator_countries()), platform="Iuvo")
         fill_geographic_repartition_uninvested_amount("Iuvo", balance_data["available_funds"])
 
         # Own try/except: the "durée" tab is a secondary view, its failure

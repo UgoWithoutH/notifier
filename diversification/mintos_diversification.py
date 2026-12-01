@@ -289,6 +289,9 @@ from shared.google_sheet import (
     fill_geographic_repartition_uninvested_amount,
     fill_remaining_duration_amounts,
     default_after_late_days,
+    country_name_key,
+    french_country_name,
+    with_countries,
 )
 from shared.rate_sheet import fill_rate_amounts
 from shared.remaining_duration import RateWeights, base_term_between, overdue_months_and_days, remaining_months_and_days
@@ -517,6 +520,58 @@ def _percent(value):
         return None
 
 
+def fetch_originator_countries(session: requests.Session, loan_investments: list | None = None, bond_issuers=()) -> dict:
+    """{country_name_key(originator): country (French name)} from `GET .../v1/lenders` (public, verified live 2026-12-01:
+    each lending company has `country.iso` and a `groupId`). The Sheet's rows are per lender GROUP (the name of
+    portfolio-distributions), so a group whose companies all sit in ONE country gets that country. For a multi-country
+    group (Mogo, Creditstar, ID Finance...) the country of the companies actually held is used (`loan_investments`,
+    see fetch_loan_investments()), when they are all in one country; otherwise the group is left out so that it is
+    reported instead of being given a wrong country. Groups that also hold bonds (`bond_issuers`) only use the
+    group-wide rule, a bond's issuing company being unknown. Best effort: {} on any error."""
+    try:
+        r = session.get(PORTFOLIO_DISTRIBUTIONS_URL, timeout=20)
+        distribution = ((r.json() or {}).get("loanOriginators") or {}).get("distribution") or [] if r.ok else []
+        group_names = {str(item.get("id")): item.get("name") for item in distribution}
+        r = session.get(LENDERS_URL, timeout=20)
+        if not r.ok:
+            raise RuntimeError(f"status {r.status_code}")
+        lenders = (r.json() or {}).get("items") or []
+    except Exception:
+        log.exception("Could not fetch Mintos' lender countries.")
+        return {}
+
+    countries_by_group = {}
+    identifiers = {}
+    country_by_company = {}
+    for lender in lenders:
+        group_id = str(lender.get("groupId"))
+        iso = ((lender.get("country") or {}).get("iso") or "").upper()
+        country = french_country_name(iso) if iso else None
+        countries_by_group.setdefault(group_id, set()).add(country)
+        identifiers[group_id] = lender.get("lenderGroupIdentifier")
+        country_by_company[str(lender.get("id"))] = country
+
+    result = {}
+    for group_id, countries in countries_by_group.items():
+        if len(countries) != 1 or None in countries:
+            continue
+        country = next(iter(countries))
+        for name in (group_names.get(group_id), identifiers.get(group_id)):
+            if name:
+                result[country_name_key(name)] = country
+
+    bond_keys = {country_name_key(name) for name in bond_issuers}
+    held = {}
+    for investment in loan_investments or []:
+        key = country_name_key(investment.get("originator"))
+        if key and key not in bond_keys and investment.get("amount", 0) > 0 and investment.get("company_id"):
+            held.setdefault(key, set()).add(country_by_company.get(investment["company_id"]))
+    for key, countries in held.items():
+        if len(countries) == 1 and None not in countries:
+            result[key] = next(iter(countries))
+    return result
+
+
 def _loan_originator_names_by_company(session: requests.Session) -> dict:
     """{lenderCompanyId: originator name as shown by the portfolio
     distribution}. An investment only carries its lender company id (and a
@@ -573,6 +628,7 @@ def fetch_loan_investments(session: requests.Session) -> list:
                     "next_payment": _parse_maturity_date(item.get("nextPaymentDate")),
                     "rate": _percent(item.get("interestRate")),
                     "isin": item.get("isin"),
+                    "company_id": str(item.get("lenderCompanyId")),
                 }
             )
         if not (data.get("pagination") or {}).get("hasNextPage"):
@@ -1808,7 +1864,16 @@ def run(session: requests.Session | None = None) -> None:
     # rows below it, same pattern as Swaper. Per-issuer amounts are also
     # only the CURRENT balance, so only written for the real current month.
     if current_month:
-        geo_entries = [{"name": name, "amount": round(amount, 2)} for name, amount in combined_originators.items()]
+        # Fetched once for the country detection below and the "durée" tab.
+        try:
+            loan_investments = fetch_loan_investments(session)
+        except Exception:
+            log.exception("Failed to fetch Mintos' loan investments.")
+            loan_investments = None
+        geo_entries = with_countries(
+            [{"name": name, "amount": round(amount, 2)} for name, amount in combined_originators.items()],
+            fetch_originator_countries(session, loan_investments, [o["originator"] for o in bond_issuers]),
+        )
         fill_geographic_repartition_amounts(geo_entries, platform="Mintos")
         fill_geographic_repartition_uninvested_amount("Mintos", account_summary["available"])
 
@@ -1816,7 +1881,9 @@ def run(session: requests.Session | None = None) -> None:
         # must not fail the whole run.
         rates = RateWeights()
         try:
-            investments = fetch_loan_investments(session) + fetch_bond_investments(session)
+            if loan_investments is None:
+                loan_investments = fetch_loan_investments(session)
+            investments = loan_investments + fetch_bond_investments(session)
             base_terms = fetch_note_series_base_terms(session, investments)
             fetch_late_loans(session, investments, today_date)
             fill_remaining_duration_amounts(

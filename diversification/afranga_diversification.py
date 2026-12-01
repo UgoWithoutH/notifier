@@ -132,6 +132,7 @@ Optional:
 
 import os
 import re
+import html
 import sys
 import logging
 import time
@@ -152,6 +153,9 @@ from shared.google_sheet import (
     fill_geographic_repartition_amounts,
     fill_geographic_repartition_uninvested_amount,
     fill_remaining_duration_amounts,
+    country_name_key,
+    french_country_name,
+    with_countries,
 )
 from shared.rate_sheet import fill_rate_amounts
 from shared.html_forms import extract_hidden_inputs
@@ -454,6 +458,32 @@ def fetch_uninvested_balance(session: requests.Session) -> float:
 
 def _clean_originator_name(name: str) -> str:
     return re.sub(r"\s*logo$", "", name or "Unknown", flags=re.IGNORECASE).strip()
+
+
+ORIGINATORS_PAGE_URL = "https://go.afranga.com/loan-originators?lang=en"
+ORIGINATOR_COUNTRY_RE = re.compile(
+    r'alt="([^"]+?) logo"[^>]*>\s*</div><div class="mp-td mp-td-muted is--col-country">([^<]+)<'
+)
+
+
+def fetch_originator_countries() -> dict:
+    """{country_name_key(originator): country (French name)} from Afranga's public "Loan originators" page (no login;
+    verified live 2026-12-01: the logo's alt text is "<originator> logo", followed by a "Country" cell, e.g.
+    Credirect -> Bulgaria). Best effort: {} on any error."""
+    try:
+        r = requests.get(ORIGINATORS_PAGE_URL, headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
+        r.raise_for_status()
+    except Exception:
+        log.exception("Could not fetch Afranga's public originators page.")
+        return {}
+    countries = {}
+    for name, raw_country in ORIGINATOR_COUNTRY_RE.findall(r.text):
+        country = french_country_name(html.unescape(raw_country).strip())
+        if country:
+            countries[country_name_key(html.unescape(name))] = country
+        else:
+            log.warning("Unknown Afranga country %r for %s.", raw_country, name)
+    return countries
 
 
 def aggregate_remaining_durations(session: requests.Session, investments: list, today: date, rates=None) -> dict:
@@ -1759,7 +1789,7 @@ def run() -> None:
     ]
 
     if current_month:
-        fill_geographic_repartition_amounts(loan_originators, platform="Afranga")
+        fill_geographic_repartition_amounts(with_countries(loan_originators, fetch_originator_countries()), platform="Afranga")
         if uninvested_balance is not None:
             fill_geographic_repartition_uninvested_amount("Afranga", uninvested_balance)
 

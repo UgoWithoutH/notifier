@@ -695,6 +695,26 @@ GEO_SECTION_BOUNDARY_LABELS = [
 ]
 
 
+def _section_reference_updates(grid, geo_col: int, geo_row: int, platform_row: int, platform: str, country_cols) -> list:
+    """Si la ligne juste au-dessus de la plateforme est une ligne de section ("Crowdlending savings", "Crowdlending
+    agricole"...), renvoi vers la ligne de la plateforme (=D124) dans chaque colonne de `country_cols` encore vide
+    de cette ligne de section : sans lui, le "Total" du pays omettrait la plateforme."""
+    section_row = platform_row - 1
+    section_cells = grid[section_row - 1] if section_row > geo_row else []
+    section_name = section_cells[geo_col - 1].strip().casefold() if geo_col - 1 < len(section_cells) else ""
+    if not (section_name.startswith("crowd") and section_name in {label.casefold() for label in GEO_SECTION_BOUNDARY_LABELS}):
+        return []
+    updates = []
+    for country_col in sorted(country_cols):
+        if country_col > len(section_cells) or not section_cells[country_col - 1].strip():
+            updates.append({
+                "range": rowcol_to_a1(section_row, country_col),
+                "values": [[f"={_col_letter(country_col)}{platform_row}"]],
+            })
+            logger.info("Ligne de section '%s' : renvoi vers '%s' ajouté en colonne %s.", section_name, platform, _col_letter(country_col))
+    return updates
+
+
 def _find_geo_block_end_row(grid, geo_row: int, geo_col: int, platform_row: int, platform: str) -> int:
     """Retourne la ligne (1-based) qui marque la fin du bloc de sociétés de
     prêt du `platform` donné (première ligne strictement en dessous de
@@ -906,8 +926,61 @@ ISO2_TO_FRENCH_COUNTRY = {
     "RU": "Russie", "SA": "Arabie saoudite", "SG": "Singapour", "SI": "Slovénie",
     "SK": "Slovaquie", "TN": "Tunisie", "TR": "Turquie", "UA": "Ukraine",
     "UY": "Uruguay", "UZ": "Ouzbékistan", "VN": "Vietnam", "XK": "Kosovo",
-    "AE": "Émirats arabes unis",
 }
+
+# Noms de pays anglais (pages et API des plateformes) -> code ISO2 ; voir french_country_name().
+ENGLISH_COUNTRY_TO_ISO2 = {
+    "south africa": "ZA", "germany": "DE", "argentina": "AR", "australia": "AU", "brazil": "BR", "bulgaria": "BG",
+    "canada": "CA", "china": "CN", "cyprus": "CY", "colombia": "CO", "south korea": "KR", "croatia": "HR",
+    "denmark": "DK", "spain": "ES", "estonia": "EE", "united states": "US", "usa": "US", "finland": "FI",
+    "france": "FR", "india": "IN", "indonesia": "ID", "italy": "IT", "japan": "JP", "kazakhstan": "KZ",
+    "latvia": "LV", "lithuania": "LT", "malaysia": "MY", "mexico": "MX", "netherlands": "NL", "poland": "PL",
+    "peru": "PE", "czech republic": "CZ", "czechia": "CZ", "romania": "RO", "united kingdom": "GB", "uk": "GB", "great britain": "GB",
+    "sweden": "SE", "taiwan": "TW", "thailand": "TH", "albania": "AL", "armenia": "AM", "austria": "AT",
+    "azerbaijan": "AZ", "bosnia and herzegovina": "BA", "bangladesh": "BD", "belgium": "BE", "belarus": "BY",
+    "switzerland": "CH", "chile": "CL", "costa rica": "CR", "egypt": "EG", "georgia": "GE", "ghana": "GH",
+    "greece": "GR", "hong kong": "HK", "hungary": "HU", "ireland": "IE", "israel": "IL", "iceland": "IS",
+    "kenya": "KE", "sri lanka": "LK", "luxembourg": "LU", "morocco": "MA", "moldova": "MD", "montenegro": "ME",
+    "north macedonia": "MK", "malta": "MT", "nigeria": "NG", "norway": "NO", "new zealand": "NZ",
+    "philippines": "PH", "pakistan": "PK", "portugal": "PT", "serbia": "RS", "russia": "RU",
+    "saudi arabia": "SA", "singapore": "SG", "slovenia": "SI", "slovakia": "SK", "tunisia": "TN",
+    "turkey": "TR", "ukraine": "UA", "uruguay": "UY", "uzbekistan": "UZ", "vietnam": "VN", "kosovo": "XK",
+    "united arab emirates": "AE", "uae": "AE", "holland": "NL", "the netherlands": "NL", "macedonia": "MK",
+    "republic of north macedonia": "MK", "bosnia & herzegovina": "BA", "bosnia": "BA", "turkiye": "TR",
+    "russian federation": "RU", "korea": "KR", "republic of korea": "KR", "united states of america": "US",
+    "the united states": "US", "hong kong sar": "HK",
+}
+
+
+def french_country_name(raw) -> str | None:
+    """Nom français (tel qu'écrit dans les en-têtes de 'Répartition géographique') d'un pays donné par une plateforme :
+    code ISO2 ("PL"), nom anglais ("Poland") ou nom français. None si inconnu - jamais deviné."""
+    value = str(raw or "").strip()
+    if not value:
+        return None
+    if len(value) == 2 and value.upper() in ISO2_TO_FRENCH_COUNTRY:
+        return ISO2_TO_FRENCH_COUNTRY[value.upper()]
+    iso2 = ENGLISH_COUNTRY_TO_ISO2.get(value.casefold())
+    if iso2:
+        return ISO2_TO_FRENCH_COUNTRY[iso2]
+    key = _country_sort_key(value)
+    return next((french for french in ISO2_TO_FRENCH_COUNTRY.values() if _country_sort_key(french) == key), None)
+
+
+def country_name_key(name) -> str:
+    """Clé de rapprochement tolérante (casse, accents, ponctuation, espaces) entre le nom d'une société et celui
+    publié par une plateforme."""
+    return re.sub(r"[^a-z0-9]", "", unicodedata.normalize("NFKD", str(name or "")).encode("ascii", "ignore").decode().lower())
+
+
+def with_countries(companies: list, countries_by_name: dict) -> list:
+    """`companies` ([{"name", "amount"}]) avec le "country" (nom français) trouvé dans `countries_by_name`
+    ({country_name_key(société): pays}); les sociétés sans correspondance sont laissées telles quelles."""
+    result = []
+    for company in companies:
+        country = countries_by_name.get(country_name_key(company.get("name")))
+        result.append({**company, "country": country} if country and not company.get("country") else company)
+    return result
 
 
 def _geo_country_column_of(grid, geo_row: int, geo_col: int, country):
@@ -923,12 +996,19 @@ def _geo_country_column_of(grid, geo_row: int, geo_col: int, country):
     return None
 
 
+_COUNTRY_ALIASES = {
+    "tchequie": "republique tcheque", "macedoine": "macedoine du nord", "bosnie": "bosnie herzegovine",
+    "usa": "etats unis", "holland": "pays bas", "hollande": "pays bas",
+}
+
+
 def _country_sort_key(name: str) -> str:
     """Clé de comparaison/tri d'un pays : sans accents, casse, ni différence tiret/espace/apostrophe
-    (ex. 'États-Unis' se range après 'Estonie' ; 'Pays-Bas' et 'Pays Bas' sont le même pays)."""
+    (ex. 'États-Unis' se range après 'Estonie' ; 'Pays-Bas', 'Pays Bas' et 'Hollande' sont le même pays)."""
     decomposed = unicodedata.normalize("NFD", name.strip().casefold())
     stripped = "".join(char for char in decomposed if not unicodedata.combining(char))
-    return " ".join(re.split(r"[\s\-'’]+", stripped)).strip()
+    key = " ".join(re.split(r"[\s\-'’]+", stripped)).strip()
+    return _COUNTRY_ALIASES.get(key, key)
 
 
 # En-têtes à droite des pays qui ne sont pas des pays : ils bornent le bloc trié.
@@ -1154,6 +1234,35 @@ def _insert_missing_geo_rows(worksheet, grid, geo_row, geo_col, target_col, plat
     }
     name_cells_to_restyle = []
 
+    template_row = next(
+        (
+            row_idx for row_idx in range(end_row - 1, platform_row, -1)
+            if geo_col - 1 < len(grid[row_idx - 1])
+            and grid[row_idx - 1][geo_col - 1].strip()
+            and grid[row_idx - 1][geo_col - 1].strip().casefold() != "non investi"
+        ),
+        None,
+    )
+    template_formula_cols = []
+    template_width = 0
+    if template_row:
+        template_cells = _call_with_retry(
+            worksheet.get, f"{template_row}:{template_row}", value_render_option=ValueRenderOption.formula,
+        )
+        country_block_cols = set()
+        for col_idx in range(geo_col + 2, len(grid[geo_row - 1]) + 1):
+            header = grid[geo_row - 1][col_idx - 1].strip()
+            if not header or header.casefold() in _GEO_NON_COUNTRY_HEADERS:
+                break
+            country_block_cols.add(col_idx)
+        # Formules propres à la ligne (hors nom, total et pays, écrits ci-dessous) à reproduire sur la nouvelle ligne.
+        template_formula_cols = [
+            col_idx for col_idx, cell in enumerate(template_cells[0] if template_cells else [], start=1)
+            if isinstance(cell, str) and cell.startswith("=")
+            and col_idx not in country_block_cols and col_idx not in (geo_col, target_col)
+        ]
+        template_width = max(len(grid[template_row - 1]), len(grid[geo_row - 1]))
+
     insert_row = end_row
     for lo in missing_loan_originators:
         name = lo["name"]
@@ -1177,6 +1286,26 @@ def _insert_missing_geo_rows(worksheet, grid, geo_row, geo_col, target_col, plat
             name, platform, insert_row, amount,
         )
         _call_with_retry(worksheet.insert_rows, [row_values], insert_row, value_input_option="USER_ENTERED")
+        if template_row:
+            # Même format (nombres, bordures, couleurs) et mêmes formules annexes que la dernière société du bloc.
+            def row_range(first_col: int, last_col: int, row_idx: int) -> dict:
+                return {
+                    "sheetId": worksheet.id, "startRowIndex": row_idx - 1, "endRowIndex": row_idx,
+                    "startColumnIndex": first_col - 1, "endColumnIndex": last_col,
+                }
+
+            copy_requests = [{"copyPaste": {
+                "source": row_range(1, template_width, template_row),
+                "destination": row_range(1, template_width, insert_row),
+                "pasteType": "PASTE_FORMAT",
+            }}]
+            for col_idx in template_formula_cols:
+                copy_requests.append({"copyPaste": {
+                    "source": row_range(col_idx, col_idx, template_row),
+                    "destination": row_range(col_idx, col_idx, insert_row),
+                    "pasteType": "PASTE_FORMULA",
+                }})
+            _call_with_retry(worksheet.client.batch_update, worksheet.spreadsheet_id, {"requests": copy_requests})
         if notices is not None:
             notices.append(f"Nouvelle société '{name}' ({platform}) ajoutée en ligne {insert_row}, montant {amount}.")
         name_cells_to_restyle.append(rowcol_to_a1(insert_row, geo_col))
@@ -1213,11 +1342,33 @@ def _extend_platform_fixed_sums(worksheet, platform_row: int, old_last_row: int,
         _call_with_retry(worksheet.batch_update, updates, value_input_option="USER_ENTERED")
 
 
+def _countries_from_robot_config(loan_originators: list, platform: str | None) -> list:
+    """Complète le "country" des sociétés sans pays (plateforme qui ne l'expose pas) avec la colonne "Pays" de
+    l'onglet "config robots", quand la plateforme y a un bloc et que la société y est listée (même nom, exact)."""
+    if not platform or not any(not lo.get("country") and float(lo.get("amount") or 0) > 0 for lo in loan_originators):
+        return loan_originators
+    try:
+        from shared.robot_config import get_platform_config, match_name
+
+        loans = get_platform_config(platform).loans
+    except Exception as exc:
+        logger.info("Pays par 'config robots' indisponible pour %s (%s).", platform, exc)
+        return loan_originators
+    completed = []
+    for lo in loan_originators:
+        config_name = None if lo.get("country") else match_name(lo["name"], loans, partial=False)
+        raw_country = loans[config_name].country if config_name else None
+        country = (french_country_name(raw_country) or raw_country) if raw_country else None
+        completed.append({**lo, "country": country} if country else lo)
+    return completed
+
+
 def fill_geographic_repartition_amounts(loan_originators: list, platform: str | None = None):
     """Voir _fill_geographic_repartition_amounts. Prévient par mail des anomalies rencontrées, des erreurs bloquantes
     (relancées ensuite) et des sociétés ajoutées en nouvelle ligne ; les colonnes pays créées sont signalées à part."""
     issues, notices, error = [], [], None
     try:
+        loan_originators = _countries_from_robot_config(loan_originators, platform)
         _fill_geographic_repartition_amounts(loan_originators, platform, issues, notices)
     except Exception as exc:
         error = str(exc) or type(exc).__name__
@@ -1330,6 +1481,8 @@ def _fill_geographic_repartition_amounts(loan_originators: list, platform: str |
             })
         elif lo.get("country") and not country_col:
             issues.append(f"Pays '{lo['country']}' de '{lo['name']}' introuvable dans les colonnes pays : montant non reporté par pays.")
+        elif not lo.get("country") and not filled_country_cells and float(amount or 0) > 0:
+            issues.append(f"Pays non détecté pour '{lo['name']}' (non fourni par la plateforme) : aucun montant par pays, à compléter à la main.")
         if len(filled_country_cells) == 1:
             # Un montant pays saisi à la main qui n'a pas suivi le total de la société fausse la somme par plateforme.
             filled_col, filled_amount = filled_country_cells[0]
@@ -1349,6 +1502,15 @@ def _fill_geographic_repartition_amounts(loan_originators: list, platform: str |
         zero_updates = _zero_fill_missing_geo_rows(grid, geo_row, geo_col, target_col, platform, set(names))
         zero_fill_count = len(zero_updates)
         updates.extend(zero_updates)
+
+        platform_row = find_first_cell_containing_below(grid, geo_row, geo_col, platform)
+        if platform_row:
+            countries_with_amount = {
+                col_idx for lo in loan_originators
+                if float(lo.get("amount") or 0) > 0
+                and (col_idx := _geo_country_column_of(grid, geo_row, geo_col, lo.get("country")))
+            }
+            updates.extend(_section_reference_updates(grid, geo_col, geo_row, platform_row, platform, countries_with_amount))
 
     if updates:
         _call_with_retry(worksheet.batch_update, updates, value_input_option="USER_ENTERED")
@@ -2357,18 +2519,7 @@ def fill_platform_loan_geo_amounts(
 
     # La ligne de section juste au-dessus de la plateforme ("Crowdlending agricole" pour Lande) reprend la ligne de la
     # plateforme (=D124) seulement dans les pays où elle a un montant : sans ce renvoi, le "Total" du pays l'omettrait.
-    section_row = platform_row - 1
-    section_cells = grid[section_row - 1] if section_row > geo_row else []
-    section_name = section_cells[geo_col - 1].strip().casefold() if geo_col - 1 < len(section_cells) else ""
-    if section_name.startswith("crowd") and section_name in {label.casefold() for label in GEO_SECTION_BOUNDARY_LABELS}:
-        for country_col in sorted(countries_with_amount):
-            if country_col > len(section_cells) or not section_cells[country_col - 1].strip():
-                updates.append({
-                    "range": rowcol_to_a1(section_row, country_col),
-                    "values": [[f"={_col_letter(country_col)}{platform_row}"]],
-                })
-                logger.info("Ligne de section '%s' : renvoi vers '%s' ajouté en colonne %s.", section_name, platform, _col_letter(country_col))
-
+    updates.extend(_section_reference_updates(grid, geo_col, geo_row, platform_row, platform, countries_with_amount))
     if updates:
         _call_with_retry(worksheet.batch_update, updates, value_input_option="USER_ENTERED")
 

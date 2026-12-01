@@ -130,8 +130,10 @@ Required environment variables:
                                        *_diversification.py.
 """
 
+import html
 import logging
 import os
+import re
 import sys
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -139,6 +141,7 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 import pyotp
+import requests
 from dotenv import load_dotenv
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
@@ -154,6 +157,7 @@ from shared.google_sheet import (
     fill_geographic_repartition_uninvested_amount,
     fill_remaining_duration_amounts,
     default_after_late_days,
+    french_country_name,
 )
 from shared.rate_sheet import fill_rate_amounts
 from shared.remaining_duration import (
@@ -502,6 +506,43 @@ def fetch_investments(page, token: str) -> list:
             }
         )
     return investments
+
+
+LOAN_ORIGINATOR_PAGE_URL = "https://getincome.com/loan-originators/{slug}/"
+ORIGINATOR_COUNTRY_RE = re.compile(r"Country\s*</span>\s*<span[^>]*>\s*([^<]+?)\s*</span>", re.IGNORECASE)
+def fetch_originator_country(name: str) -> str | None:
+    """French country name of a loan originator, read from its public page on getincome.com
+    (/loan-originators/<slug>/, "Country" line, verified live 2026-12-01 on Virtus Lending -> Kosovo).
+    None if the page, the country or its translation is not found."""
+    slug = re.sub(r"[^a-z0-9]+", "-", name.casefold()).strip("-")
+    if not slug:
+        return None
+    try:
+        response = requests.get(
+            LOAN_ORIGINATOR_PAGE_URL.format(slug=slug), headers={"User-Agent": "Mozilla/5.0"}, timeout=20,
+        )
+    except requests.RequestException as exc:
+        log.warning("Country of '%s' not read (%s).", name, exc)
+        return None
+    match = ORIGINATOR_COUNTRY_RE.search(response.text) if response.status_code == 200 else None
+    if not match:
+        log.warning("Country of '%s' not found on %s (HTTP %s).", name, response.url, response.status_code)
+        return None
+    english = html.unescape(match.group(1)).strip()
+    country = french_country_name(english)
+    if not country:
+        log.warning("Unknown country '%s' for '%s': add it to google_sheet.ENGLISH_COUNTRY_TO_ISO2.", english, name)
+    return country
+
+
+def add_originator_countries(companies: list) -> list:
+    """`companies` ([{"name", "amount"}]) with the originator's "country" when it can be detected, so that
+    fill_geographic_repartition_amounts() fills the matching country column of "Répartition géographique"."""
+    result = []
+    for company in companies:
+        country = fetch_originator_country(company["name"]) if company["amount"] > 0 else None
+        result.append({**company, "country": country} if country else company)
+    return result
 
 
 def companies_from_investments(investments: list) -> list:
@@ -1080,7 +1121,7 @@ def run() -> None:
                         c["name"], chart.get(c["name"], 0.0), c["amount"],
                     )
             companies = investments_companies
-        fill_geographic_repartition_amounts(companies, platform="Income Marketplace")
+        fill_geographic_repartition_amounts(add_originator_countries(companies), platform="Income Marketplace")
         fill_geographic_repartition_uninvested_amount("Income Marketplace", overview["cash_balance"])
 
         if remaining_durations is not None:
