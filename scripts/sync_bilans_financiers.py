@@ -16,21 +16,21 @@ Pour chaque plateforme listée dans l'onglet (sections "Crowdlending", ...) :
 Les pondérations de la note sont lues dans la page du site (valeurs de secours sinon).
 Données : bilans, plateformes, sociétés et liens embarqués dans la page publique (payload Next.js) ;
 l'API /api/public/bilans-financiers exige désormais une connexion, de même que /{id}/ia-analyse
-(texte de l'analyse) : sans connexion, les analyses déjà présentes dans le Sheet sont conservées.
-Pas de navigateur.
+(texte de l'analyse) : connexion par API (LAURENT_EMAIL / LAURENT_PASSWORD) ; sans connexion, les
+analyses déjà présentes dans le Sheet sont conservées. Pas de navigateur.
 
 Lancement : python -m scripts.sync_bilans_financiers   (DRY_RUN=1 pour ne rien écrire)
 """
 import json
 import logging
 import os
+import random
 import re
 import time
 import traceback
 import unicodedata
 from pathlib import Path
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 import requests
@@ -46,9 +46,19 @@ log = logging.getLogger(__name__)
 SHEET_NAME = "notes bilans"
 PAGE_URL = "https://liberte-financiere.net/bilans-financiers-p2p"
 API_URL = "https://liberte-financiere.net/api/public/bilans-financiers"
+LOGIN_URL = "https://app.liberte-financiere.net/api/auth/login"
 HEADERS_HTTP = {"User-Agent": "Mozilla/5.0"}
-ANALYSIS_WORKERS = 5
-ANALYSIS_RETRIES = 3
+BROWSER_HEADERS = {
+    **HEADERS_HTTP,
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "fr-FR,fr;q=0.9,en;q=0.8",
+    "Referer": PAGE_URL,
+}
+# L'API d'analyse limite à ~60 requêtes/minute : appels séquentiels, bien en dessous de la limite,
+# à intervalle irrégulier (comme un humain qui clique), pause sur 429.
+ANALYSIS_DELAY = (1.5, 3.5)
+ANALYSIS_RETRIES = 5
+RATE_LIMIT_WAIT = (25, 40)
 DRY_RUN = os.environ.get("DRY_RUN", "").strip().lower() in ("1", "true", "yes")
 DRIFT_STATE_FILE = Path(__file__).parent / "bilans_site_drift_state.json"
 
@@ -159,15 +169,43 @@ def extract_rows(page: str) -> list[dict]:
     return rows
 
 
-def fetch_analysis(bilan_id: int) -> str:
+def login() -> requests.Session | None:
+    """Session connectée au site (cookie `lfl_token` partagé par tout le domaine), ou None si les
+    identifiants LAURENT_EMAIL / LAURENT_PASSWORD sont absents ou refusés."""
+    email = os.environ.get("LAURENT_EMAIL", "").strip()
+    password = os.environ.get("LAURENT_PASSWORD", "")
+    if not email or not password:
+        log.warning("LAURENT_EMAIL / LAURENT_PASSWORD absents : pas de connexion au site.")
+        return None
+    session = requests.Session()
+    session.headers.update(BROWSER_HEADERS)
+    session.headers["Origin"] = "https://app.liberte-financiere.net"
+    try:
+        r = session.post(LOGIN_URL, json={"email": email, "password": password, "rememberMe": True}, timeout=30)
+        data = r.json() if r.ok else {}
+    except (requests.RequestException, ValueError) as exc:
+        log.warning("Connexion au site impossible : %s", exc)
+        return None
+    if not data.get("ok") or "lfl_token" not in session.cookies:
+        log.warning("Connexion au site refusée (HTTP %s).", r.status_code)
+        return None
+    log.info("Connecté au site.")
+    return session
+
+
+def fetch_analysis(session: requests.Session, bilan_id: int) -> str:
     """Analyse du bilan : la page renvoie toujours `ia_analyse: null`, le texte est servi par un
-    appel dédié (celui du clic sur un bilan)."""
+    appel dédié (celui du clic sur un bilan), réservé aux utilisateurs connectés."""
     last_error = None
     for attempt in range(ANALYSIS_RETRIES):
         try:
-            r = requests.get(f"{API_URL}/{bilan_id}/ia-analyse", headers=HEADERS_HTTP, timeout=30)
+            r = session.get(f"{API_URL}/{bilan_id}/ia-analyse", timeout=30)
             if r.status_code in (401, 403):
                 raise AnalysisUnavailable(f"HTTP {r.status_code}")
+            if r.status_code == 429:
+                time.sleep(random.uniform(*RATE_LIMIT_WAIT))
+                last_error = "HTTP 429"
+                continue
             r.raise_for_status()
             return (r.json().get("ia_analyse") or "").strip()
         except (requests.RequestException, ValueError) as exc:
@@ -179,12 +217,18 @@ def fetch_analysis(bilan_id: int) -> str:
 def fetch_analyses(rows: list[dict]) -> bool:
     """Renseigne `ia_analyse` de chaque bilan et renvoie True si l'API les a servies. Une erreur
     annule la synchronisation plutôt que d'effacer des analyses déjà présentes dans le Sheet ;
-    si l'API exige une connexion, les analyses ne sont pas touchées (voir restore_analyses)."""
+    si la connexion est impossible ou refusée, les analyses ne sont pas touchées (voir restore_analyses)."""
+    session = login()
+    if session is None:
+        log.warning("Analyses IA indisponibles (pas de connexion) : analyses du Sheet conservées.")
+        return False
+    analyses = []
     try:
-        with ThreadPoolExecutor(max_workers=ANALYSIS_WORKERS) as pool:
-            analyses = list(pool.map(lambda r: fetch_analysis(r["id"]), rows))
+        for row in rows:
+            analyses.append(fetch_analysis(session, row["id"]))
+            time.sleep(random.uniform(*ANALYSIS_DELAY))
     except AnalysisUnavailable as exc:
-        log.warning("Analyses IA indisponibles (%s : connexion requise) : analyses du Sheet conservées.", exc)
+        log.warning("Analyses IA indisponibles (%s : connexion refusée) : analyses du Sheet conservées.", exc)
         return False
     for row, analysis in zip(rows, analyses):
         row["ia_analyse"] = analysis

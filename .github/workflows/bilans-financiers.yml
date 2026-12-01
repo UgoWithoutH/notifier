@@ -50,6 +50,8 @@ jobs:
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          LAURENT_EMAIL: ${{ secrets.LAURENT_EMAIL }}
+          LAURENT_PASSWORD: ${{ secrets.LAURENT_PASSWORD }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
         run: python -m scripts.sync_bilans_financiers
 
