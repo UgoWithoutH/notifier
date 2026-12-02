@@ -1195,8 +1195,7 @@ def run(headless: bool = True) -> None:
     captured_api_calls = []
     investment_attempts = []
     min_interest_rate = 0
-    country_threshold_percentage = None
-    country_status = {}
+    country_cap_label = None
     country_blocked_originators = []
     originator_cap_status = {}
     originator_cap_blocked = []
@@ -1296,7 +1295,7 @@ def run(headless: bool = True) -> None:
                 # checked against its own originator's min/max rate when the
                 # investment plan is computed.
                 min_interest_rate = (config.lowest_min_rate() or 0) if config else 0
-                country_threshold_percentage = config.country_max_pct if config else None
+                country_cap_label = config.country_cap_label() if config else None
 
                 geo_snapshot = None
                 if config:
@@ -1323,9 +1322,9 @@ def run(headless: bool = True) -> None:
                 )
                 if tracker:
                     log.info(
-                        "Caps (%% of total budget %.2f EUR): country=%s%%, originators=%s ; already invested per country: %s",
-                        tracker.total_budget, country_threshold_percentage,
-                        {n: l.max_loan_pct for n, l in config.loans.items() if l.active and l.max_loan_pct is not None},
+                        "Caps (%% of total budget %.2f EUR, or fixed amount): country=%s, originators=%s ; already invested per country: %s",
+                        tracker.total_budget, country_cap_label,
+                        {n: l.cap_label() for n, l in config.loans.items() if l.active and l.has_cap},
                         tracker.country_invested,
                     )
 
@@ -1429,8 +1428,8 @@ def run(headless: bool = True) -> None:
                                 country = tracker.country_of(name)
                                 if tracker.country_room(country) <= 0:
                                     log.info(
-                                        "Originator %r (country %r) is blocked this run: already at/above the %s%% country cap.",
-                                        name, country, country_threshold_percentage,
+                                        "Originator %r (country %r) is blocked this run: already at/above the %s country cap.",
+                                        name, country, country_cap_label,
                                     )
                                     if name not in country_blocked_originators:
                                         country_blocked_originators.append(name)

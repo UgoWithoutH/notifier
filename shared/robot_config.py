@@ -12,8 +12,10 @@ suivante) :
 - Taux min / Taux max : bornes du taux d'intérêt des prêts acceptés
   (vide = pas de borne).
 - Pourcentage max du solde par pays : sur la ligne de la plateforme,
-  plafond par pays en % du solde total (investi + non investi).
-- Pourcentage max du solde par loan : plafond par loan en % du même solde.
+  plafond par pays en % du solde total (investi + non investi), ou en montant
+  fixe si la cellule contient un € (ex. "1000 €").
+- Pourcentage max du solde par loan : plafond par loan, même syntaxe (% du même
+  solde, ou montant fixe en €).
 - Montant min / max par investissement : bornes d'un investissement dans
   un prêt.
 - Répartition équivalente entre les prêts si possible : "x" = le budget
@@ -161,6 +163,34 @@ def _parse_number(raw):
         return None
 
 
+def _parse_cap(raw) -> tuple:
+    """Plafond saisi en % du solde ou en montant fixe : '20%' / '20' -> (20.0, False),
+    '1 000,00 €' / '1000 EUR' -> (1000.0, True) ; vide/invalide -> (None, False).
+    Un montant se reconnaît à son symbole € (ou 'eur') ; sans unité, c'est un %."""
+    text = str(raw or "").strip()
+    is_amount = "€" in text or "eur" in text.casefold()
+    cleaned = re.sub(r"[\s\u202f\u00a0€%]|eur", "", text, flags=re.IGNORECASE)
+    if "," in cleaned and "." in cleaned:
+        decimal = "," if cleaned.rfind(",") > cleaned.rfind(".") else "."
+        cleaned = cleaned.replace("." if decimal == "," else ",", "")
+        cleaned = cleaned.replace(decimal, ".")
+    else:
+        cleaned = cleaned.replace(",", ".")
+    try:
+        return float(cleaned), is_amount
+    except ValueError:
+        return None, False
+
+
+def format_cap(pct, amount) -> str | None:
+    """'20%' (part du solde) ou '1000 €' (montant fixe), None si aucun plafond."""
+    if amount is not None:
+        return f"{amount:g} €"
+    if pct is not None:
+        return f"{pct:g}%"
+    return None
+
+
 @dataclass
 class LoanConfig:
     name: str
@@ -179,6 +209,14 @@ class LoanConfig:
     max_premium: float | None = None
     include_extendable: bool = True
     early_buyback: bool = False
+    max_loan_amount: float | None = None
+
+    @property
+    def has_cap(self) -> bool:
+        return self.max_loan_pct is not None or self.max_loan_amount is not None
+
+    def cap_label(self) -> str | None:
+        return format_cap(self.max_loan_pct, self.max_loan_amount)
 
     def secondary_rejection_reason(self, rate, premium, months) -> str | None:
         """None si un prêt du marché secondaire (taux, prime en % -
@@ -224,6 +262,10 @@ class PlatformConfig:
     startup_wait_min_minutes: int | None = None
     startup_wait_max_minutes: int | None = None
     keep_uninvested: float = 0.0
+    country_max_amount: float | None = None
+
+    def country_cap_label(self) -> str | None:
+        return format_cap(self.country_max_pct, self.country_max_amount)
 
     def investable_balance(self, balance: float) -> float:
         """Part du solde disponible que le robot peut investir : le solde moins
@@ -335,9 +377,11 @@ def get_platform_config(platform: str) -> PlatformConfig:
     if platform_idx is None:
         raise RuntimeError(f"Plateforme '{platform}' introuvable dans l'onglet '{CONFIG_SHEET_NAME}'.")
 
+    country_pct, country_is_amount = _parse_cap(cell(grid[platform_idx], "country_pct"))
     config = PlatformConfig(
         platform=platform,
-        country_max_pct=_parse_number(cell(grid[platform_idx], "country_pct")),
+        country_max_pct=None if country_is_amount else country_pct,
+        country_max_amount=country_pct if country_is_amount else None,
     )
     for key, attr in (
         ("schedule_insufficient", "schedule_insufficient_minutes"),
@@ -366,13 +410,15 @@ def get_platform_config(platform: str) -> PlatformConfig:
             continue
         if _norm(name) in _BLOCK_BOUNDARY_NAMES:
             break
+        loan_cap, loan_cap_is_amount = _parse_cap(cell(row, "loan_pct"))
         config.loans[name] = LoanConfig(
             name=name,
             country=cell(row, "country") or None,
             active=cell(row, "active").lower() == "x",
             min_rate=_parse_number(cell(row, "min_rate")),
             max_rate=_parse_number(cell(row, "max_rate")),
-            max_loan_pct=_parse_number(cell(row, "loan_pct")),
+            max_loan_pct=None if loan_cap_is_amount else loan_cap,
+            max_loan_amount=loan_cap if loan_cap_is_amount else None,
             min_amount=_parse_number(cell(row, "min_amount")),
             max_amount=_parse_number(cell(row, "max_amount")),
             equal_split=cell(row, "equal_split").lower() == "x",
@@ -388,8 +434,8 @@ def get_platform_config(platform: str) -> PlatformConfig:
         )
 
     log.info(
-        "Config robot %s : %d loan(s) dont %d actif(s) et %d actif(s) marché secondaire, plafond par pays=%s%%.",
-        platform, len(config.loans), len(config.active_names()), len(config.secondary_names()), config.country_max_pct,
+        "Config robot %s : %d loan(s) dont %d actif(s) et %d actif(s) marché secondaire, plafond par pays=%s.",
+        platform, len(config.loans), len(config.active_names()), len(config.secondary_names()), config.country_cap_label(),
     )
     return config
 
@@ -457,7 +503,7 @@ def resolve_schedule_minutes(platform: str, sufficient: bool, config: "PlatformC
 
 class CapTracker:
     """Plafonds par pays / par loan, en % du budget total (investi + non
-    investi). `country_invested`/`loan_invested` sont conservés par
+    investi) ou en montant fixe (€). `country_invested`/`loan_invested` sont conservés par
     référence et mis à jour par l'appelant (add() ou resynchronisation)."""
 
     def __init__(self, config: PlatformConfig, total_budget: float, country_invested: dict,
@@ -472,13 +518,19 @@ class CapTracker:
         return self.loan_countries.get(loan_name)
 
     def country_cap_amount(self) -> float | None:
+        if self.config.country_max_amount is not None:
+            return self.config.country_max_amount
         if self.config.country_max_pct is None or self.total_budget <= 0:
             return None
         return self.config.country_max_pct / 100.0 * self.total_budget
 
     def loan_cap_amount(self, loan_name: str) -> float | None:
         loan = self.config.loans.get(loan_name)
-        if loan is None or loan.max_loan_pct is None or self.total_budget <= 0:
+        if loan is None:
+            return None
+        if loan.max_loan_amount is not None:
+            return loan.max_loan_amount
+        if loan.max_loan_pct is None or self.total_budget <= 0:
             return None
         return loan.max_loan_pct / 100.0 * self.total_budget
 
@@ -563,17 +615,19 @@ class CapTracker:
         }
 
     def loan_cap_status(self) -> dict:
-        """{loan: {"invested", "max_percentage", "threshold_amount", "blocked"}}
-        pour les loans ayant un plafond configuré."""
+        """{loan: {"invested", "max_percentage", "max_label", "threshold_amount", "blocked"}}
+        pour les loans ayant un plafond configuré (`max_percentage` est None
+        pour un plafond en montant fixe ; `max_label` vaut '20%' ou '1000 €')."""
         return {
             name: {
                 "invested": self.loan_invested.get(name, 0.0),
                 "max_percentage": loan.max_loan_pct,
+                "max_label": loan.cap_label(),
                 "threshold_amount": self.loan_cap_amount(name),
                 "blocked": self.loan_room(name) <= 0,
             }
             for name, loan in self.config.loans.items()
-            if loan.max_loan_pct is not None and loan.active
+            if loan.has_cap and loan.active
         }
 
 

@@ -876,7 +876,9 @@ def run() -> None:
     if initial_raw_invested:
         tracker.total_budget = total_peerberry_budget
     country_threshold_amount = tracker.country_cap_amount()
-    if country_threshold_amount is not None:
+    if country_threshold_amount is not None and config.country_max_amount is not None:
+        log.info("Seuil par pays PeerBerry : montant fixe de %.2f EUR max par pays.", country_threshold_amount)
+    elif country_threshold_amount is not None:
         log.info(
             "Seuil par pays PeerBerry : %.2f%% de %.2f EUR (investi %.2f + disponible %.2f) = %.2f EUR max par pays.",
             country_threshold_percentage, total_peerberry_budget, total_invested_all_originators, available_money, country_threshold_amount,
@@ -903,8 +905,9 @@ def run() -> None:
     originator_max_percentages = {
         name: loan_cfg.max_loan_pct
         for name, loan_cfg in config.loans.items()
-        if loan_cfg.active and loan_cfg.max_loan_pct is not None
+        if loan_cfg.active and loan_cfg.has_cap
     }
+    originator_cap_labels = {name: config.loans[name].cap_label() for name in originator_max_percentages}
     originator_threshold_amounts = {
         name: tracker.loan_cap_amount(name) for name in originator_max_percentages
     }
@@ -931,9 +934,9 @@ def run() -> None:
     )
     if originator_threshold_amounts:
         log.info(
-            "Plafonds par loan originator configurés (%% du budget total %.2f EUR) : %s",
+            "Plafonds par loan originator configurés (%% du budget total %.2f EUR, ou montant fixe) : %s",
             total_peerberry_budget,
-            {name: f"{pct}% ({originator_threshold_amounts[name]:.2f} EUR, déjà investi {originator_invested.get(name, 0.0):.2f} EUR)" for name, pct in originator_max_percentages.items()},
+            {name: f"{label} ({originator_threshold_amounts[name]:.2f} EUR, déjà investi {originator_invested.get(name, 0.0):.2f} EUR)" for name, label in originator_cap_labels.items()},
         )
     else:
         log.info("Aucun plafond par loan originator configuré - blocage par originator désactivé pour ce run.")
@@ -955,6 +958,7 @@ def run() -> None:
         selected_originators=selected_originators,
         country_threshold_percentage=country_threshold_percentage,
         originator_max_percentages=originator_max_percentages,
+        originator_cap_labels=originator_cap_labels,
         originator_threshold_amounts=originator_threshold_amounts,
         originator_invested_initial=dict(originator_invested),
     )
@@ -1250,6 +1254,7 @@ def run() -> None:
     # email: was the rate too high, or was the market genuinely empty?
     stats["min_interest_rate"] = MIN_INTEREST_RATE
     stats["country_threshold_percentage"] = country_threshold_percentage
+    stats["country_threshold_label"] = config.country_cap_label()
     stats["country_threshold_amount"] = country_threshold_amount
     stats["country_invested_initial"] = country_invested_initial
     stats["country_invested_final"] = dict(country_invested)
@@ -1284,6 +1289,7 @@ def run() -> None:
         originator_cap_details.append({
             "originator": name,
             "max_percentage": originator_max_percentages[name],
+            "max_label": originator_cap_labels[name],
             "threshold_amount": threshold_amount,
             "final_amount": final_amount,
             "pct_of_budget": pct_of_budget,

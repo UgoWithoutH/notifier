@@ -698,6 +698,7 @@ def invest_selected_lenders(
         "originator_blocked": [],
         "min_interest_rate": config.lowest_min_rate(),
         "country_threshold_percentage": config.country_max_pct,
+        "country_threshold_label": config.country_cap_label(),
     }
 
     tracker = build_tracker(config, balance, geo_snapshot)
