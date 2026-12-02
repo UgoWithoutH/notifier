@@ -2128,6 +2128,7 @@ def fill_remaining_duration_amounts(
     buyback_texts = {}  # clé société -> texte écrit en colonne E de sa ligne
     rate_terms = {}  # (clé société, terme reclassé en buyback) -> terme d'origine, sous lequel `rates` a rangé son taux
     history_days = {}  # historique des parts journalières (voir shared.duration_status_history.load_history)
+    buyback_source = {originator_key(name): terms for name, terms in (buyback_terms or {}).items()}
     if platform_level:
         # Plateforme sans société de prêt : un seul bloc (clé None) regroupant tous les prêts, sans ligne de société.
         merged = {}
@@ -2183,15 +2184,22 @@ def fill_remaining_duration_amounts(
             if not days or not reclassify_buyback:
                 continue
             converted = {}
+            remapped = {}
             for term, amount in durations.items():
                 new_term = remaining_duration.to_buyback_term(report_date, term, days)
                 converted[new_term] = converted.get(new_term, 0.0) + float(amount)
                 if new_term != term:
                     rate_terms[(key, new_term)] = term
+            for term, parts in buyback_source.get(key, {}).items():
+                target = remapped.setdefault(remaining_duration.to_buyback_term(report_date, term, days), {})
+                for left, part in parts.items():
+                    target[left] = target.get(left, 0.0) + part
+            if key in buyback_source:
+                buyback_source[key] = remapped
             new_data[key] = (name, converted)
         # Durées avant buyback (early buyback) : un terme réparti sur plusieurs durées avant buyback donne une ligne par
         # durée (colonne C) ; la part sans durée avant buyback connue garde la clé projet vide (colonne C vide).
-        buyback_by_key = {originator_key(name): terms for name, terms in (buyback_terms or {}).items()}
+        buyback_by_key = buyback_source
         for key, (_, durations) in new_data.items():
             amounts_by_term[key] = {}
             for term, amount in durations.items():

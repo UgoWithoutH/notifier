@@ -383,7 +383,7 @@ def _base_term(loan: dict):
         return base_term_from_days(loan.get("totalTermInDays"))
 
 
-def aggregate_remaining_durations(investments: list, today: date, rates=None) -> dict:
+def aggregate_remaining_durations(investments: list, today: date, rates=None, buyback_terms=None) -> dict:
     """Group investments by loan originator (same key as aggregate_by_lender),
     then by remaining term as of `today` (months, days):
     {originator: {(months, days): remaining principal}}. The maturity date is
@@ -402,7 +402,11 @@ def aggregate_remaining_durations(investments: list, today: date, rates=None) ->
     `loan.status` "DEFAULT"/"DEFAULTED" (INFERRED, no defaulted loan on the
     account to verify; active/finished investments only ever showed ACTIVE/
     FINISHED) the "default" one. Otherwise the remaining term
-    above applies."""
+    above applies.
+
+    `buyback_terms` (optional dict, filled in place): {originator: {term: {time left before the buyback
+    (months, days): principal}}} for the late / buyback / default loans: the buyback delay counted from the start of
+    the lateness (real date), negative once passed - for the "Durée avant buyback" column."""
     result = {}
     for inv in investments:
         loan = inv.get("loan") or {}
@@ -434,15 +438,19 @@ def aggregate_remaining_durations(investments: list, today: date, rates=None) ->
         )
         is_buyback = not is_default and bool(buyback_days) and past_maturity >= buyback_days
         term = None
+        late_since = None
         if overdue_days > 0 or is_default or is_buyback:
             try:
                 missed_due_date = date.fromisoformat(inv["nextPaymentDate"][:10])
             except (KeyError, TypeError, ValueError):
                 missed_due_date = None
             term = missed_due_date and overdue_months_and_days(today, missed_due_date, default=is_default)
+            late_since = missed_due_date
             if term is None and overdue_days > 0:
-                term = overdue_months_and_days(today, today - timedelta(days=overdue_days), default=is_default)
+                late_since = today - timedelta(days=overdue_days)
+                term = overdue_months_and_days(today, late_since, default=is_default)
             if term is None and (is_default or is_buyback):
+                late_since = maturity
                 term = overdue_months_and_days(today, maturity, default=is_default)
             if is_buyback and term is not None and len(term) == 2:
                 term = (-term[0], -term[1], "buyback")
@@ -455,6 +463,12 @@ def aggregate_remaining_durations(investments: list, today: date, rates=None) ->
             )
         if term is None:
             term = remaining_months_and_days(today, maturity)
+        elif buyback_terms is not None and buyback_days:
+            # Délai de buyback ("durée" tab) compté depuis le début du retard, calculé sur la vraie date (et non retrouvé
+            # depuis le libellé "1 mois 2 jours", ambigu en fin de mois).
+            left = remaining_months_and_days(today, late_since + timedelta(days=buyback_days))
+            by_left = buyback_terms.setdefault(lender_name, {}).setdefault(term, {})
+            by_left[left] = by_left.get(left, 0.0) + remaining
         durations = result.setdefault(lender_name, {})
         durations[term] = durations.get(term, 0.0) + remaining
         if rates is not None:
@@ -1223,9 +1237,11 @@ def run() -> None:
             except Exception:
                 log.exception("Failed to compute Lendermarket's bought-back amounts - ignored.")
                 bought_back = {}
+            buyback_terms = {}
+            durations = aggregate_remaining_durations(investments, today_date, rates=rates, buyback_terms=buyback_terms)
             fill_remaining_duration_amounts(
-                "Lendermarket", aggregate_remaining_durations(investments, today_date, rates=rates), rates=rates,
-                reclassify_buyback=False, bought_back=bought_back,
+                "Lendermarket", durations, rates=rates, reclassify_buyback=False, bought_back=bought_back,
+                buyback_terms=buyback_terms,
             )
         except Exception:
             log.exception("Failed to update the 'durée' sheet for Lendermarket.")

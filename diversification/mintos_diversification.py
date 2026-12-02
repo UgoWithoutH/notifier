@@ -746,7 +746,8 @@ def fetch_late_loans(session: requests.Session, investments: list, today: date) 
 
 
 def aggregate_remaining_durations(
-    investments: list, today: date, rates: RateWeights | None = None, base_terms: dict | None = None
+    investments: list, today: date, rates: RateWeights | None = None, base_terms: dict | None = None,
+    buyback_terms: dict | None = None,
 ) -> dict:
     """Group investments (loans + bonds, merged by issuer name like the geo
     sheet) by remaining term as of `today` (months, days):
@@ -763,7 +764,11 @@ def aggregate_remaining_durations(
     `pendingPaymentAmount` is just payments in transit (e.g. rebuy proceeds)
     and `nextPaymentDate` is a pool-level date that can be stale. A note in
     recovery without any late loan (none found, or lookup failed) falls back
-    to its `nextPaymentDate` for the whole amount."""
+    to its `nextPaymentDate` for the whole amount.
+
+    `buyback_terms` (optional dict, filled in place): {originator: {late term: {(months, days) left before the
+    buyback: amount}}}, the originator's buyback delay counted from the real unpaid due date (not recovered from the
+    "1 mois 2 jours" label, which is ambiguous at month ends)."""
     result = {}
     for inv in investments:
         originator = inv.get("originator")
@@ -780,6 +785,11 @@ def aggregate_remaining_durations(
             term = overdue_months_and_days(today, due, default=in_recovery or (today - due).days > default_after_late_days(PLATFORM_LABEL, originator))
             if term is not None:
                 pieces.append((term, inv["amount"] * share))
+                buyback_days = buyback_days_for(PLATFORM_LABEL, originator) if buyback_terms is not None else None
+                if buyback_days:
+                    left = remaining_months_and_days(today, due + timedelta(days=buyback_days))
+                    by_left = buyback_terms.setdefault(originator, {}).setdefault(term, {})
+                    by_left[left] = by_left.get(left, 0.0) + inv["amount"] * share
         if late_share < 1.0:
             pieces.append((remaining_months_and_days(today, inv["maturity"]), inv["amount"] * (1.0 - late_share)))
         base_term = (base_terms or {}).get(inv.get("isin"))
@@ -1886,10 +1896,12 @@ def run(session: requests.Session | None = None) -> None:
             investments = loan_investments + fetch_bond_investments(session)
             base_terms = fetch_note_series_base_terms(session, investments)
             fetch_late_loans(session, investments, today_date)
+            buyback_terms = {}
             fill_remaining_duration_amounts(
                 "Mintos",
-                aggregate_remaining_durations(investments, today_date, rates, base_terms),
+                aggregate_remaining_durations(investments, today_date, rates, base_terms, buyback_terms),
                 rates=rates,
+                buyback_terms=buyback_terms,
                 bought_back=bought_back_amounts(all_entries, update_isin_originators(investments), today_date),
             )
         except Exception:
