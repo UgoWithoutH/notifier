@@ -22,6 +22,7 @@ PAGE_SIZE = 100
 MIN_INTERVAL_SECONDS = 0.6  # les endpoints "bills" sont limités à quelques requêtes par seconde
 MAX_ATTEMPTS = 6
 REQUEST_TIMEOUT_SECONDS = 30
+MAX_MINUTE_STALENESS_MS = 6 * 3600 * 1000  # au-delà, le cours à la minute est jugé périmé -> repli sur la clôture du jour
 
 
 class OkxError(RuntimeError):
@@ -108,6 +109,18 @@ class OkxClient:
             if len(page) < PAGE_SIZE or int(page[-1][0]) <= since_ms:
                 return closes
             params["after"] = page[-1][0]
+
+    def minute_close(self, inst_id: str, ts_ms: int) -> float | None:
+        """Clôture de la bougie d'une minute contenant `ts_ms`, ou celle de la dernière minute échangée avant.
+
+        None si le dernier échange connu date de plus de MAX_MINUTE_STALENESS_MS (marché peu liquide).
+        """
+        minute_end_ms = (ts_ms // 60_000 + 1) * 60_000  # `after` exclut cette borne : on obtient la bougie qui contient ts_ms
+        page = self.get("/api/v5/market/history-candles",
+                        {"instId": inst_id, "bar": "1m", "limit": "1", "after": str(minute_end_ms)})
+        if not page or ts_ms - int(page[0][0]) > MAX_MINUTE_STALENESS_MS:
+            return None
+        return float(page[0][4])
 
     def daily_closes_eur(self, ccy: str, since_ms: int) -> dict:
         return self.daily_closes(f"{ccy}-EUR", since_ms)
