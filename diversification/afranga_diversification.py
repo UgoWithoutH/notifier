@@ -42,6 +42,10 @@ fetch_current_month_statement_totals() below, same idea as
 swaper_diversification.fetch_current_month_interest_received() /
 loanch_diversification.fetch_current_month_statement_totals().
 
+(Update 2026-12-03: the overview page was redesigned - the balance is now the
+`<span class="db-number">` of the `data-role="db-card-uninvested"` card; the
+Livewire `walletUninvestedLiveWire` id below is kept only as a fallback.)
+
 Also fetches the account's uninvested wallet balance ("non investi" row
 added 2026-08-10 under Afranga's block in "Répartition géographique") -
 found live 2026-08-10 on the /profile/overview page (the same page
@@ -450,9 +454,15 @@ def fetch_uninvested_balance(session: requests.Session) -> float:
     r = session.get(PROFILE_OVERVIEW_URL, headers=_HEADERS, timeout=20)
     r.raise_for_status()
 
-    match = re.search(r'id="walletUninvestedLiveWire"[^>]*>\s*€\s*([\d\s.,]+?)\s*<', r.text)
+    # Redesigned overview (verified live 2026-12-03): an "Uninvested funds" KPI card
+    # (data-role="db-card-uninvested") holding `<span class="db-number">€ 0.00</span>`.
+    match = re.search(
+        r'data-role="db-card-uninvested".*?class="db-number"[^>]*>\s*€\s*([\d\s\xa0.,]+?)\s*<',
+        r.text,
+        re.DOTALL,
+    ) or re.search(r'id="walletUninvestedLiveWire"[^>]*>\s*€\s*([\d\s\xa0.,]+?)\s*<', r.text)
     if not match:
-        raise RuntimeError("Could not find the uninvested wallet balance ('walletUninvestedLiveWire') on the profile overview page.")
+        raise RuntimeError("Could not find the uninvested wallet balance ('db-card-uninvested') on the profile overview page.")
     return _parse_amount(match.group(1))
 
 
