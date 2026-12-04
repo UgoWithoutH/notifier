@@ -1384,6 +1384,20 @@ def fill_geographic_repartition_amounts(loan_originators: list, platform: str | 
         _notify_geo_issues(issues, platform or "", error=error, notices=notices)
 
 
+def _cell_follows_total(worksheet, row: int, col: int, total_col: int) -> bool:
+    """Vrai si la cellule (row, col) est déjà la formule "=$<total_col><row>" : sa valeur affichée lue dans la grille
+    est celle d'avant l'écriture du nouveau total (donc en retard d'un run), ce n'est pas une anomalie."""
+    try:
+        cell = _call_with_retry(
+            worksheet.get, rowcol_to_a1(row, col), value_render_option=ValueRenderOption.formula,
+        )
+    except Exception as exc:
+        logger.info("Formule de %s illisible (%s) : cellule considérée comme saisie à la main.", rowcol_to_a1(row, col), exc)
+        return False
+    formula = str(cell[0][0]).replace(" ", "").upper() if cell and cell[0] else ""
+    return re.fullmatch(rf"=\$?{_col_letter(total_col)}\$?{row}", formula) is not None
+
+
 def _fill_geographic_repartition_amounts(loan_originators: list, platform: str | None, issues: list, notices: list):
     """
     loan_originators : liste de dicts, ex.
@@ -1493,7 +1507,11 @@ def _fill_geographic_repartition_amounts(loan_originators: list, platform: str |
         if len(filled_country_cells) == 1:
             # Un montant pays saisi à la main qui n'a pas suivi le total de la société fausse la somme par plateforme.
             filled_col, filled_amount = filled_country_cells[0]
-            if filled_amount is not None and abs(filled_amount - float(amount)) > 0.005:
+            if (
+                filled_amount is not None
+                and abs(filled_amount - float(amount)) > 0.005
+                and not _cell_follows_total(worksheet, row, filled_col, target_col)
+            ):
                 logger.warning(
                     "'%s' : montant pays (%s) != total (%s) - recalé sur le total.",
                     lo["name"], filled_amount, amount,
