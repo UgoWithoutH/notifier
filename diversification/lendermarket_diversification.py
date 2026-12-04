@@ -405,8 +405,8 @@ def aggregate_remaining_durations(investments: list, today: date, rates=None, bu
     above applies.
 
     `buyback_terms` (optional dict, filled in place): {originator: {term: {time left before the buyback
-    (months, days): principal}}} for the late / buyback / default loans: the buyback delay counted from the start of
-    the lateness (real date), negative once passed - for the "Durée avant buyback" column."""
+    (months, days): principal}}} for the late / buyback / default loans: the buyback delay counted from the final
+    (extended) maturity, negative once passed - for the "Durée avant buyback" column."""
     result = {}
     for inv in investments:
         loan = inv.get("loan") or {}
@@ -438,19 +438,15 @@ def aggregate_remaining_durations(investments: list, today: date, rates=None, bu
         )
         is_buyback = not is_default and bool(buyback_days) and past_maturity >= buyback_days
         term = None
-        late_since = None
         if overdue_days > 0 or is_default or is_buyback:
             try:
                 missed_due_date = date.fromisoformat(inv["nextPaymentDate"][:10])
             except (KeyError, TypeError, ValueError):
                 missed_due_date = None
             term = missed_due_date and overdue_months_and_days(today, missed_due_date, default=is_default)
-            late_since = missed_due_date
             if term is None and overdue_days > 0:
-                late_since = today - timedelta(days=overdue_days)
-                term = overdue_months_and_days(today, late_since, default=is_default)
+                term = overdue_months_and_days(today, today - timedelta(days=overdue_days), default=is_default)
             if term is None and (is_default or is_buyback):
-                late_since = maturity
                 term = overdue_months_and_days(today, maturity, default=is_default)
             if is_buyback and term is not None and len(term) == 2:
                 term = (-term[0], -term[1], "buyback")
@@ -464,9 +460,9 @@ def aggregate_remaining_durations(investments: list, today: date, rates=None, bu
         if term is None:
             term = remaining_months_and_days(today, maturity)
         elif buyback_terms is not None and buyback_days:
-            # Délai de buyback ("durée" tab) compté depuis le début du retard, calculé sur la vraie date (et non retrouvé
-            # depuis le libellé "1 mois 2 jours", ambigu en fin de mois).
-            left = remaining_months_and_days(today, late_since + timedelta(days=buyback_days))
+            # Délai de buyback ("durée" tab) compté depuis l'échéance finale (prolongée), comme le classement buyback
+            # ci-dessus et les conditions de Lendermarket (et non depuis une échéance intermédiaire manquée).
+            left = remaining_months_and_days(today, maturity + timedelta(days=buyback_days))
             by_left = buyback_terms.setdefault(lender_name, {}).setdefault(term, {})
             by_left[left] = by_left.get(left, 0.0) + remaining
         durations = result.setdefault(lender_name, {})
