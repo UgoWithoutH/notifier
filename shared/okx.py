@@ -10,6 +10,7 @@ import logging
 import os
 import time
 from datetime import datetime, timezone
+from decimal import Decimal
 from urllib.parse import urlencode
 
 import requests
@@ -124,3 +125,11 @@ class OkxClient:
 
     def daily_closes_eur(self, ccy: str, since_ms: int) -> dict:
         return self.daily_closes(f"{ccy}-EUR", since_ms)
+
+    def eur_balance(self) -> Decimal:
+        """Euros non investis chez OKX : compte de trading + compte de financement."""
+        total = Decimal(0)
+        for account in self.get("/api/v5/account/balance", {"ccy": "EUR"}):
+            total += sum((Decimal(detail["cashBal"] or 0) for detail in account.get("details", []) if detail["ccy"] == "EUR"), Decimal(0))
+        total += sum((Decimal(row["bal"] or 0) for row in self.get("/api/v5/asset/balances", {"ccy": "EUR"})), Decimal(0))
+        return total

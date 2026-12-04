@@ -200,7 +200,7 @@ def get_worksheet_by_name(sheet_name: str):
     return worksheet
 
 
-def get_latest_dashboard_worksheet(spreadsheet_id: str):
+def get_latest_dashboard_worksheet(spreadsheet_id: str, exact_year_only: bool = False):
     """Picks the "Dashboard <année>" worksheet matching get_report_date()'s
     year (REPORT_DATE env var override, falls back to the real current
     date) - e.g. a backfill run with a 2025 REPORT_DATE targets "Dashboard
@@ -208,7 +208,8 @@ def get_latest_dashboard_worksheet(spreadsheet_id: str):
     no sheet matches that exact year (e.g. the user hasn't created it yet),
     falls back to the single most recent "Dashboard <year>" sheet found,
     with a warning - same behavior as before this function became
-    year-aware."""
+    year-aware. With `exact_year_only=True`, returns None instead of
+    falling back."""
     target_year = get_report_date().year
     logger.info("Recherche de la feuille Dashboard pour l'année %s...", target_year)
 
@@ -228,7 +229,7 @@ def get_latest_dashboard_worksheet(spreadsheet_id: str):
             logger.info("Feuille Dashboard trouvée : %s", title)
             dashboards.append((year, worksheet))
 
-    if not dashboards:
+    if not dashboards and not exact_year_only:
         logger.error("Aucune feuille Dashboard trouvée.")
         raise RuntimeError("Aucune feuille Dashboard trouvée.")
 
@@ -238,6 +239,10 @@ def get_latest_dashboard_worksheet(spreadsheet_id: str):
         if year == target_year:
             logger.info("Feuille Dashboard sélectionnée : %s", worksheet.title)
             return worksheet
+
+    if exact_year_only:
+        logger.warning("Aucune feuille 'Dashboard %s' trouvée - rien à faire.", target_year)
+        return None
 
     worksheet = dashboards[0][1]
     logger.warning(
@@ -356,7 +361,10 @@ def fill_current_month_amounts(
     """
     logger.info("Début mise à jour Google Sheet pour %s (section '%s')", platform, section)
 
-    worksheet = get_latest_dashboard_worksheet(SPREADSHEET_ID)
+    worksheet = get_latest_dashboard_worksheet(SPREADSHEET_ID, exact_year_only=True)
+    if worksheet is None:
+        logger.warning("Aucune feuille Dashboard de l'année - rien écrit pour %s.", platform)
+        return
 
     # 1 seul appel API pour charger toute la feuille
     grid = _call_with_retry(worksheet.get_all_values)
@@ -466,7 +474,10 @@ def fill_current_month_amounts_with_labels(
     """
     logger.info("Début mise à jour Google Sheet (par labels) pour %s (section '%s')", platform, section)
 
-    worksheet = get_latest_dashboard_worksheet(SPREADSHEET_ID)
+    worksheet = get_latest_dashboard_worksheet(SPREADSHEET_ID, exact_year_only=True)
+    if worksheet is None:
+        logger.warning("Aucune feuille Dashboard de l'année - rien écrit pour %s.", platform)
+        return
 
     grid = _call_with_retry(worksheet.get_all_values)
 
@@ -548,7 +559,10 @@ def fill_current_month_bonus_breakdown(platform: str, breakdown: dict, section: 
     """
     logger.info("Début mise à jour de la répartition bonus/cashback/concours pour %s (section '%s')", platform, section)
 
-    worksheet = get_latest_dashboard_worksheet(SPREADSHEET_ID)
+    worksheet = get_latest_dashboard_worksheet(SPREADSHEET_ID, exact_year_only=True)
+    if worksheet is None:
+        logger.warning("Aucune feuille Dashboard de l'année - rien écrit pour %s.", platform)
+        return
 
     # 1 seul appel API pour charger toute la feuille
     grid = _call_with_retry(worksheet.get_all_values)

@@ -12,6 +12,9 @@ Opérations importées (clé API OKX en lecture seule) :
   BETH <-> ETH est le même actif pour le journal : aucune ligne (le rachat du Earn est neutre) ;
 - Retraits de crypto : ligne "Ajustement" (quantité retirée + frais réseau) pour garder la feuille
   alignée sur le solde OKX. Dépôts et virements en euros ne sont pas des opérations du journal.
+- Dashboard : la ligne "OKX en-cours" du tableau "ALL" du "Dashboard <année en cours>" reçoit le solde
+  en euros restant chez OKX (les achats de crypto en sortent, ils sont comptés par "Cryptomonaie").
+  Si la feuille de l'année n'existe pas encore, rien n'est écrit.
 
 Les actifs suivis sont ceux qui ont des colonnes "Qté <actif>" dans la feuille. Une opération sur un actif
 sans colonnes n'est pas écrite (elle fausserait les quantités) : elle est listée dans le journal et le script
@@ -42,13 +45,18 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
+from gspread.utils import rowcol_to_a1
+
 from scripts.journal_crypto_assets import ensure_asset
-from shared.google_sheet import _call_with_retry, get_worksheet_by_name
+from shared.google_sheet import (SPREADSHEET_ID, _call_with_retry, find_cell_by_value, get_latest_dashboard_worksheet,
+                                 get_worksheet_by_name)
 from shared.okx import OkxClient, OkxError
 
 log = logging.getLogger(__name__)
 
 SHEET_NAME = "Journal crypto"
+DASHBOARD_ALL_LABEL = "ALL"
+DASHBOARD_ENCOURS_LABEL = "OKX en-cours"
 DRY_RUN = os.environ.get("DRY_RUN", "").strip().lower() in ("1", "true", "yes")
 LOOKBACK_DAYS = int(os.environ.get("LOOKBACK_DAYS") or 120)
 TIMEZONE = ZoneInfo("Europe/Paris")
@@ -536,6 +544,43 @@ def add_missing_assets(worksheet, prices: PriceBook, assets: Assets, now_ms: int
     return worksheet
 
 
+def update_dashboard_encours(client: OkxClient):
+    """Écrit les euros restants chez OKX dans la ligne "OKX en-cours" du tableau "ALL" du Dashboard de l'année en cours.
+
+    Les achats de crypto sortent de cet en-cours (ils sont comptés dans la ligne "Cryptomonaie", calculée
+    depuis le Journal crypto) ; l'en-cours est donc le solde EUR d'OKX, à droite du libellé.
+    Sans feuille "Dashboard <année en cours>", rien n'est fait.
+    """
+    worksheet = get_latest_dashboard_worksheet(SPREADSHEET_ID, exact_year_only=True)
+    if worksheet is None:
+        return True
+
+    balance = float(round(client.eur_balance(), 2))
+    grid = _call_with_retry(worksheet.get_all_values)
+
+    all_pos = find_cell_by_value(grid, DASHBOARD_ALL_LABEL)
+    row = col = None
+    if all_pos:
+        label_col = all_pos[1]
+        for r in range(all_pos[0] + 1, len(grid) + 1):
+            cells = grid[r - 1]
+            if len(cells) >= label_col and cells[label_col - 1].strip() == DASHBOARD_ENCOURS_LABEL:
+                row, col = r, label_col + 1
+                break
+    if row is None:
+        log.error("Ligne '%s' introuvable sous '%s' dans '%s' : en-cours OKX non mis à jour.",
+                  DASHBOARD_ENCOURS_LABEL, DASHBOARD_ALL_LABEL, worksheet.title)
+        return False
+
+    address = rowcol_to_a1(row, col)
+    if DRY_RUN:
+        log.info("DRY_RUN : '%s'!%s = %s €, aucune écriture.", worksheet.title, address, balance)
+    else:
+        _call_with_retry(worksheet.update, address, [[balance]], value_input_option="USER_ENTERED")
+        log.info("'%s' mis à jour dans '%s' (%s) : %s €.", DASHBOARD_ENCOURS_LABEL, worksheet.title, address, balance)
+    return True
+
+
 def main() -> int:
     now = datetime.now(TIMEZONE)
     since = now.date() - timedelta(days=LOOKBACK_DAYS)
@@ -574,13 +619,15 @@ def main() -> int:
             write_rows(worksheet, rows, first_changed)
             log.info("%s ligne(s) écrite(s) dans '%s' à partir de la ligne %s.", len(new), SHEET_NAME, 2 + first_changed)
 
+    dashboard_ok = update_dashboard_encours(client)
+
     if assets.skipped:
         for item in assets.skipped:
             log.error("Non importé : %s", item)
         log.error("Ajoutez ces actifs à '%s' (colonnes 'Qté <actif>' / 'Coût <actif>' et ligne du bloc "
                   "'Portefeuille actuel') puis relancez.", SHEET_NAME)
         return 1
-    return 0
+    return 0 if dashboard_ok else 1
 
 
 if __name__ == "__main__":
