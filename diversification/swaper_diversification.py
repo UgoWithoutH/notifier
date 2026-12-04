@@ -901,8 +901,7 @@ def fetch_referral_bonus_earned(page) -> float:
     rather than reflecting only that month's new bonus.
     """
     log.info("Reading 'Earned from referral' off the Refer Friends bonus page...")
-    raw_value = page.evaluate(
-        """
+    read_script = """
         () => {
             const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
             const texts = [];
@@ -914,13 +913,26 @@ def fetch_referral_bonus_earned(page) -> float:
             const idx = texts.findIndex((t) => t === 'Earned from referral');
             return idx !== -1 && idx + 1 < texts.length ? texts[idx + 1] : null;
         }
-        """
-    )
+    """
+    # The figure is rendered client-side: right after domcontentloaded it can
+    # still be a placeholder (e.g. '.'), which used to be silently read as 0.0
+    # (wiping a real 20 EUR bonus). Wait for a digit-bearing value that stays
+    # unchanged across two consecutive reads, and raise (-> retry_call) if it
+    # never appears rather than defaulting to 0.
+    raw_value = None
+    previous = None
+    for _ in range(20):
+        raw_value = page.evaluate(read_script)
+        if raw_value and re.search(r"\d", raw_value) and raw_value == previous:
+            break
+        previous = raw_value
+        page.wait_for_timeout(500)
+    else:
+        raise RuntimeError(f"'Earned from referral' never settled on a numeric value (last raw text: {raw_value!r}).")
     log.info("Raw 'Earned from referral' text: %r", raw_value)
-    value = _parse_amount(raw_value) if raw_value else None
+    value = _parse_amount(raw_value)
     if value is None:
-        log.warning("Could not find/parse 'Earned from referral' on the bonus page - defaulting to 0.0.")
-        return 0.0
+        raise RuntimeError(f"Could not parse 'Earned from referral' text {raw_value!r}.")
     return value
 
 
