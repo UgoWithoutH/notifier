@@ -21,6 +21,7 @@ from shared.google_sheet import _call_with_retry
 log = logging.getLogger(__name__)
 
 ASSET_CODE_RE = re.compile(r"^[A-Z0-9]{2,12}$")
+NUMERIC_CELL_RE = re.compile(r"^[-+\d\s\u202f\u00a0.,%€]+$")
 HEADER_TOTAL_VALUE = "Valeur totale du portefeuille avant la vente"
 FORMULA_END = ';"")'
 LAST_TERM_RE = re.compile(
@@ -49,7 +50,9 @@ def read_layout(worksheet) -> dict:
             value_col = cells.index("Valeur (€)")
             asset_col = max((i for i, c in enumerate(cells[:value_col]) if c == "Actif"), default=-1)
             width = 0
-            while asset_col >= 0 and asset_col + width < len(cells) and cells[asset_col + width]:
+            # Le bloc s'arrête au premier libellé manquant ou à la première valeur numérique (colonne de données adjacente)
+            while (asset_col >= 0 and asset_col + width < len(cells) and cells[asset_col + width]
+                   and not NUMERIC_CELL_RE.match(cells[asset_col + width])):
                 width += 1
             block = {"header_row": row_number, "asset_col": asset_col, "width": width,
                      "price_col": cells.index("Cours actuel (€)")}
