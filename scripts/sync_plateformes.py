@@ -67,15 +67,21 @@ KNOWN_MAP_COMPANY_KEYS = {"id", "mereId", "nom", "pays", "plateformeIds", "siege
 KNOWN_BROKER_KEYS = {"affichage", "bitlyLienId", "bonusText", "comparatifTypes", "id", "logoUrl", "name",
                      "plateformeId"}
 KNOWN_TAB_KEYS = {"actif", "description", "descriptionExterne", "descriptionInterne", "id", "label",
-                  "notation", "poids", "systeme"}
-KNOWN_CRITERION_KEYS = {"affichage", "descriptionExterne", "descriptionInterne", "id", "label", "line",
-                        "notation", "pointsMax", "tabId", "values"}
-KNOWN_CELL_KEYS = {"text", "note", "commentaireInterne", "commentaireExterne"}
+                  "libellePublic", "notation", "poids", "synthese", "systeme"}
+KNOWN_CRITERION_KEYS = {"affichage", "descriptionExterne", "descriptionInterne", "detailNote", "id", "label",
+                        "libelleNote", "lienNote", "line", "notation", "pointsMax", "tabId", "values"}
+KNOWN_CELL_KEYS = {"text", "note", "commentaireInterne", "commentaireExterne", "horsNote", "lignesDetail"}
 KNOWN_CRITERION_ID_PREFIXES = {"rollup", "rollup-note", "notation"}
+# Critères calculés par le site (ids non numériques), lus uniquement via leurs points.
+KNOWN_CRITERION_ID_STARTS = ("p2p-local-", "solidite-p2p-")
+# Critères du comparateur volontairement non repris en colonne : ils n'apparaissent que dans le détail des points.
+IGNORED_CRITERIA = {"Note de départ", "Note de la plateforme", "Note des prêteurs"}
 # En-têtes des tableaux de la page réglementation qui ne sont volontairement pas repris.
 IGNORED_REGULATION_TABLES = {("Cadre", "Exemples de plateformes"), ("Plateforme", "Pays"),
                              ("Plateforme", "Siège")}
 
+FEE_LABELS = ["Frais dépôt IBAN", "Frais dépôt CB", "Frais de retrait", "Frais du robot", "Frais de revente",
+              "Frais sortie anticipée", "Frais d'inactivité"]
 # Libellé du critère du comparateur -> colonne. Les trois premiers sont indispensables : s'ils
 # disparaissent du site, l'écriture est annulée plutôt que de vider ces colonnes.
 REQUIRED_CRITERIA = {"Cadre réglementaire": "Cadre réglementaire", "Pays Siège Social": "Pays du siège",
@@ -88,12 +94,29 @@ COMPARATOR_CRITERIA = {
     "Sanctions du régulateur": "Sanctions du régulateur",
     "Nature du contrat": "Nature du contrat",
     "WHT Tax": "WHT",
-    "IFU": "IFU",
-    "Tax report": "Tax report",
+    "Document fiscal": "Document fiscal",
     "Compte étranger 3916": "Compte étranger 3916",
     "Impôts": "Impôts",
     "Ticket minimal": "Ticket minimal",
     "AutoInvest": "AutoInvest",
+    "Invest. manuel": "Invest. manuel",
+    "Cash drag": "Cash drag",
+    "Rendement actuel": "Rendement actuel",
+    "Rendement historique": "Rendement historique",
+    **{label: label for label in FEE_LABELS},
+    "Durée dépôt et retrait": "Durée dépôt et retrait",
+    "Prêts courts": "Prêts courts",
+    "Sortie rapide": "Sortie rapide",
+    "Décote ou surcote": "Décote ou surcote",
+    "Année lancement": "Année lancement",
+    "Défauts % investisseurs": "Défauts % investisseurs",
+    "Défauts € investisseurs": "Défauts € investisseurs",
+    "Points de vigilance": "Points de vigilance",
+    "Dernier bilan": "Dernier bilan",
+    "Garantie de groupe": "Garantie de groupe",
+    "Rachat / garantie réelle": "Rachat / garantie réelle",
+    "Principaux prêteurs": "Principaux prêteurs",
+    "Diversif. géographique": "Diversif. géographique",
     "TrustPilot Note": "Trustpilot note",
     "TrustPilot Nb Avis": "Trustpilot nb avis",
     "Bonus": "Bonus",
@@ -103,8 +126,7 @@ PROS_LABELS = [f"Avantage {i}" for i in range(1, 5)]
 CONS_LABELS = [f"Inconvénient {i}" for i in range(1, 5)]
 # Notes /5 du comparateur (critères "notation:*"), une colonne par libellé.
 NOTE_LABELS = ["Note globale", "Solidité prêteurs", "Solidité plateforme", "Historique et performance",
-               "Réglementation", "Frais et usage", "Rendement réel", "Liquidité", "Fiscalité",
-               "Meilleur Avis/Bonus"]
+               "Réglementation", "Frais", "Usage et rendement", "Liquidité", "Fiscalité"]
 NOTE_COLUMNS = {label: label if label == "Note globale" else f"Note {label}" for label in NOTE_LABELS}
 # Pour les colonnes "commentaire" dédiées, les autres critères alimentent "Autres commentaires".
 OWN_COMMENT_COLUMNS = {"Cadre réglementaire": "Commentaire cadre", "Sanctions du régulateur": "Commentaire sanctions"}
@@ -115,8 +137,12 @@ COLUMNS = [
     "Autorité de surveillance", "Indemnisation plafond",
     "Fonds séparés", "Sanctions du régulateur", "Nature du contrat", "Modèle économique",
     *NOTE_COLUMNS.values(), "Base de la note globale", "Détail des points",
-    "WHT", "IFU", "Tax report", "Compte étranger 3916", "Impôts", "Ticket minimal", "AutoInvest",
-    "Trustpilot note", "Trustpilot nb avis", "Bonus", "Avantages", "Inconvénients",
+    "WHT", "Document fiscal", "Compte étranger 3916", "Impôts", "Ticket minimal", "AutoInvest",
+    "Invest. manuel", "Cash drag", "Rendement actuel", "Rendement historique", *FEE_LABELS,
+    "Durée dépôt et retrait", "Prêts courts", "Sortie rapide", "Décote ou surcote",
+    "Année lancement", "Défauts % investisseurs", "Défauts € investisseurs", "Points de vigilance",
+    "Dernier bilan", "Garantie de groupe", "Rachat / garantie réelle", "Principaux prêteurs",
+    "Diversif. géographique", "Trustpilot note", "Trustpilot nb avis", "Bonus", "Avantages", "Inconvénients",
     "Indicateurs de performance", "Clôturée le", "Seuil de liquidités",
     "Groupe", "Pays du siège du groupe", "Pays d'activité",
     "Commentaire cadre", "Commentaire sanctions", "Autres commentaires comparateur", "Commentaire du site",
@@ -138,12 +164,26 @@ def rsc_payload(page: str) -> str:
     return "".join(json.loads('"' + c + '"') for c in chunks)
 
 
+RSC_MARKERS = {"$undefined": None, "$-0": 0, "$NaN": None}
+
+
+def _clean_rsc(value):
+    """Remplace les marqueurs de sérialisation Next.js ("$undefined", "$-0"...) par leur valeur."""
+    if isinstance(value, str):
+        return RSC_MARKERS.get(value, value)
+    if isinstance(value, list):
+        return [_clean_rsc(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _clean_rsc(v) for k, v in value.items()}
+    return value
+
+
 def extract_list(payload: str, key: str) -> list[dict]:
     idx = payload.find(f'"{key}":[')
     if idx < 0:
         raise RuntimeError(f"Clé '{key}' introuvable dans la page.")
     value, _ = json.JSONDecoder().raw_decode(payload[idx + len(key) + 3:])
-    return value
+    return _clean_rsc(value)
 
 
 def country_name(code: str | None) -> str:
@@ -157,8 +197,22 @@ def strip_decorations(text: str | None) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def fr_number(value: float) -> str:
+def fr_number(value) -> str:
+    if not isinstance(value, (int, float)):
+        return str(value)
     return f"{round(value, 2):g}".replace(".", ",")
+
+
+def lines_detail(cell: dict) -> list[str]:
+    """Sous-lignes de calcul d'une note ("Stikcredit 38,9 % 3,95 / 5"), indentées sous leur critère."""
+    out = []
+    for line in cell.get("lignesDetail") or []:
+        if not isinstance(line, dict) or line.get("points") is None:
+            continue
+        label = " ".join(str(x) for x in (line.get("libelle"), line.get("valeur")) if x)
+        points = f"{label} {fr_number(line['points'])}"
+        out.append("↳ " + points + (f" / {fr_number(line['max'])}" if line.get("max") else ""))
+    return out
 
 
 def score_breakdown(tabs: list[dict], criteria: list[dict], broker_id: str) -> tuple[str, str]:
@@ -186,10 +240,12 @@ def score_breakdown(tabs: list[dict], criteria: list[dict], broker_id: str) -> t
             if c["tabId"] != tab["id"] or not c.get("notation"):
                 continue
             points = cell(c).get("note")
-            if points is None:
+            if points is None or cell(c).get("horsNote"):
                 continue
             maximum = c.get("pointsMax")
-            parts.append(f"{c['label']} {fr_number(points)}" + (f" / {fr_number(maximum)}" if maximum else ""))
+            label = c.get("libelleNote") or c["label"]
+            parts.append(f"{label} {fr_number(points)}" + (f" / {fr_number(maximum)}" if maximum else ""))
+            parts += lines_detail(cell(c))
         if not parts:
             continue
         total = next((cell(c).get("text") for c in criteria if c["id"] == f"rollup:{tab['id']}"), "") or ""
@@ -216,7 +272,7 @@ def parse_comparator(page: str) -> tuple[dict[int, dict[str, str]], list[str]]:
         log.warning("Critères du comparateur absents (colonnes vides) : %s", sorted(absent))
         problems.append(f"Comparateur : critères introuvables sur le site (colonnes vides) : {sorted(absent)}")
 
-    used_labels = set(COMPARATOR_CRITERIA) | set(PROS_LABELS) | set(CONS_LABELS)
+    used_labels = set(COMPARATOR_CRITERIA) | set(PROS_LABELS) | set(CONS_LABELS) | IGNORED_CRITERIA
     for label in sorted(set(by_label) - used_labels):
         problems.append(f"{PREFIX} : critère « {label} » du comparateur (onglet "
                         f"« {next((t['label'] for t in tabs if t['id'] == by_label[label]['tabId']), '?')} »)")
@@ -224,7 +280,8 @@ def parse_comparator(page: str) -> tuple[dict[int, dict[str, str]], list[str]]:
         problems.append(f"{PREFIX} : note « {label} » du comparateur")
     for c in criteria:
         prefix = c["id"].split(":")[0]
-        if not prefix.isdigit() and prefix not in KNOWN_CRITERION_ID_PREFIXES:
+        if (not prefix.isdigit() and prefix not in KNOWN_CRITERION_ID_PREFIXES
+                and not c["id"].startswith(KNOWN_CRITERION_ID_STARTS)):
             problems.append(f"{PREFIX} : type de critère « {c['id']} » ({c['label']}) du comparateur")
     problems += new_keys("comparateur, plateforme", brokers, KNOWN_BROKER_KEYS)
     problems += new_keys("comparateur, onglet", tabs, KNOWN_TAB_KEYS)
