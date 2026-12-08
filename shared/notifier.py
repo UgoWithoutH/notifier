@@ -865,6 +865,25 @@ def _send_plain_email(subject: str, body: str, label: str) -> bool:
         return False
 
 
+def send_okx_sync_email(issues: list, notices: list | None = None, error: str | None = None) -> bool:
+    """Sent by scripts/sync_okx_journal.py : crash (error), anything it could not import or classify (issues),
+    or what it created on its own in the "Journal crypto" sheet (notices). True if the email was sent."""
+    if error:
+        subject = "[OKX][ERREUR] Échec de la synchronisation du Journal crypto"
+    elif issues:
+        subject = f"[OKX][ALERTE] {len(issues)} point(s) à traiter dans la synchronisation du Journal crypto"
+    else:
+        subject = f"[OKX] {len(notices or [])} ajout(s) automatique(s) dans le Journal crypto"
+    body_lines = []
+    if error:
+        body_lines += ["La synchronisation a échoué :", error, ""]
+    if issues:
+        body_lines += ["À traiter :", *[f"- {i}" for i in issues], ""]
+    if notices:
+        body_lines += ["Créé automatiquement :", *[f"- {n}" for n in notices]]
+    return _send_plain_email(subject, "\n".join(body_lines), "OKX sync")
+
+
 def send_site_novelties_email(site: str, novelties: list, domain: str = "liberte-financiere.net") -> bool:
     """Sent by the site sync scripts (site = "Bilans" / "Plateformes" / "Risque pays") once per
     novelty the script doesn't integrate. True if the email was sent."""

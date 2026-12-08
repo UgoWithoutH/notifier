@@ -4,7 +4,8 @@
 Opérations importées (clé API OKX en lecture seule) :
 - Bonus : crédits "Received" (type 48) du compte de financement, p. ex. le bonus dépôt de 8 % versé
   en USDC toutes les deux semaines -> ligne "Bonus" ;
-- Intérêts : gains du Liquid Staking (BETH, comptés comme de l'ETH), agrégés par mois civil terminé
+- Intérêts : gains du Liquid Staking, quel que soit l'actif (BETH compté comme de l'ETH, OKSOL comme du SOL...),
+  agrégés par mois civil terminé
   -> ligne "Intérêt" datée du dernier jour du mois ; intérêts Simple Earn d'une position soldée
   (rachats - souscriptions) -> ligne "Intérêt" datée du rachat ;
 - Échanges : ordres spot (regroupés par ordre) et conversions "Convert" ; EUR -> crypto = "Achat €",
@@ -31,18 +32,25 @@ du journal de même actif et même quantité (OKX affiche toujours la même vale
 Idempotent : chaque ligne créée porte un marqueur "[OKX:...]" dans le commentaire ; les lignes
 saisies à la main sont reconnues par (date, type, actif reçu, quantité reçue).
 
+Email (shared.notifier.send_okx_sync_email) : en cas d'échec, de mouvement OKX non reconnu (signalé une seule fois,
+mémorisé dans okx_unknown_bills_state.json), d'opération non importée, de ligne de dashboard introuvable, de cours
+manquant, ou quand un nouvel actif est créé dans la feuille. Rien n'est envoyé en DRY_RUN.
+
 Lancement : python -m scripts.sync_okx_journal
 Variables : OKX_API_KEY, OKX_SECRET_KEY, OKX_PASSPHRASE (+ OKX_BASE_URL), GOOGLE_SHEET_ID,
-GOOGLE_CREDENTIALS ; LOOKBACK_DAYS (défaut 120) ; DRY_RUN=1 pour ne rien écrire.
+GOOGLE_CREDENTIALS, SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, EMAIL_FROM, EMAIL_TO ;
+LOOKBACK_DAYS (défaut 120) ; DRY_RUN=1 pour ne rien écrire ; TEST_EMAIL=1 pour envoyer seulement un email de test.
 """
 import logging
 import os
 import re
 import sys
+import traceback
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from gspread.utils import rowcol_to_a1
@@ -50,11 +58,14 @@ from gspread.utils import rowcol_to_a1
 from scripts.journal_crypto_assets import ensure_asset
 from shared.google_sheet import (SPREADSHEET_ID, _call_with_retry, find_cell_by_value, get_latest_dashboard_worksheet,
                                  get_worksheet_by_name)
+from shared.notifier import send_okx_sync_email
 from shared.okx import OkxClient, OkxError
+from shared.state import load_state, save_state
 
 log = logging.getLogger(__name__)
 
 SHEET_NAME = "Journal crypto"
+UNKNOWN_STATE_FILE = Path(__file__).parent / "okx_unknown_bills_state.json"  # mouvements inconnus déjà signalés par email
 DASHBOARD_ALL_LABEL = "ALL"
 DASHBOARD_ENCOURS_LABEL = "OKX en-cours"
 DRY_RUN = os.environ.get("DRY_RUN", "").strip().lower() in ("1", "true", "yes")
@@ -67,12 +78,17 @@ EXCEL_EPOCH = date(1899, 12, 30)
 
 DEFAULT_ASSETS = {"BTC", "ETH", "USDC"}  # repli si aucune colonne "Qté <actif>" n'est trouvée
 QTY_HEADER_RE = re.compile(r"^Qté (.+)$")
-STAKING_ASSETS = {"BETH": "ETH"}  # le BETH est valorisé comme de l'ETH (1 BETH = 1 ETH staké)
 WITHDRAWAL_SUCCESS_STATE = "2"
 BONUS_BILL_TYPE = "48"
-STAKING_BILL_TYPE = "139"
 EARN_SUBSCRIPTION_BILL_TYPE = "75"
 EARN_REDEMPTION_BILL_TYPE = "76"
+# Liquid Staking : OKX donne un type de bill par actif (ETH : 137/138/139, SOL : 329/330/328...) mais toujours la même
+# note ; on se fie donc aux notes, ce qui couvre automatiquement un futur actif staké.
+STAKING_NOTE = "liquid staking"
+# Repli quand l'historique du compte de financement (~100 jours) ne contient plus la souscription qui donne le jeu de jetons
+KNOWN_STAKING_RECEIPTS = {"BETH": "ETH", "OKSOL": "SOL"}
+# Types de bills du compte de financement déjà traités (ou neutres) ; les autres sont signalés dans le journal d'exécution
+HANDLED_FUNDING_BILL_TYPES = {"1", "2", "48", "75", "76", "130", "131", "137", "138", "139", "328", "329", "330"}
 TAG_RE = re.compile(r"\[OKX:([^\]]+)\]")
 
 
@@ -113,13 +129,24 @@ class Assets:
         self.tracked = set(tracked)
         self.skipped: list = []
         self.missing: set = set()
+        self.receipts: dict = dict(KNOWN_STAKING_RECEIPTS)  # jeton de staking -> actif staké (1 OKSOL ~ 1 SOL, 1 BETH = 1 ETH)
+        self.funding_bills: list = []
 
     def reset(self):
         self.skipped.clear()
         self.missing.clear()
 
     def canonical(self, ccy: str) -> str:
-        return STAKING_ASSETS.get(ccy, ccy)
+        return self.receipts.get(ccy, ccy)
+
+    def load_funding(self, client: OkxClient, since_ms: int):
+        """Charge l'historique du compte de financement et en déduit les jetons de staking (souscription -> jeton reçu)."""
+        self.funding_bills = client.get_all("/api/v5/asset/bills-history", {"begin": str(since_ms)})
+        subscriptions = {b["ts"]: b["ccy"] for b in self.funding_bills if staking_note(b, "subscription")}
+        for bill in self.funding_bills:
+            underlying = subscriptions.get(bill["ts"])
+            if staking_note(bill, "swapping") and underlying and underlying != bill["ccy"]:
+                self.receipts[bill["ccy"]] = underlying
 
     def accepts(self, ccy: str, what: str) -> bool:
         """Vrai si `ccy` (ou EUR) est suivi ; sinon l'opération est mémorisée pour l'ajout de l'actif / le rapport final."""
@@ -240,29 +267,37 @@ def last_capital_reference(journal: list, ccy: str):
     return None
 
 
-def staking_credits(client: OkxClient, since_ms: int) -> list:
+def staking_note(bill: dict, kind: str) -> bool:
+    note = str(bill.get("notes") or "").lower()
+    return STAKING_NOTE in note and kind in note
+
+
+def staking_credits(client: OkxClient, assets: Assets, since_ms: int) -> list:
     """Gains de staking (ccy, horodatage en ms, quantité), un par crédit quotidien.
 
-    L'historique du compte de financement (type 139) est limité à ~100 jours ; pour les jours plus
-    anciens, on lit les transferts entrants du même actif sur le compte de trading, qui remontent plus loin.
+    L'historique du compte de financement est limité à ~100 jours ; pour les jours plus anciens, on lit les
+    transferts entrants du même jeton sur le compte de trading, qui remontent plus loin. Le transfert qui suit
+    une souscription (SOL -> OKSOL...) n'est pas un gain et est écarté.
     """
-    funding = [b for b in client.get_all("/api/v5/asset/bills-history", {"type": STAKING_BILL_TYPE, "begin": str(since_ms)})
-               if b["ccy"] in STAKING_ASSETS]
-    credits = [(b["ccy"], int(b["ts"]), Decimal(b["balChg"])) for b in funding]
-    covered = {to_day(ts) for _, ts, _ in credits}
+    credits = [(b["ccy"], int(b["ts"]), Decimal(b["balChg"])) for b in assets.funding_bills if staking_note(b, "earnings")]
+    covered = {(ccy, to_day(ts)) for ccy, ts, _ in credits}
+    subscribed = {(b["ccy"], int(b["ts"]) // 1000, Decimal(b["balChg"])) for b in assets.funding_bills if staking_note(b, "swapping")}
 
     for bill in client.get_all("/api/v5/account/bills-archive", {"begin": str(since_ms)}):
-        day = to_day(bill["ts"])
-        if bill["ccy"] in STAKING_ASSETS and bill["type"] == "1" and bill["subType"] == "11" and day not in covered:
-            credits.append((bill["ccy"], int(bill["ts"]), Decimal(bill["balChg"])))
+        if bill["ccy"] not in assets.receipts or bill["type"] != "1" or bill["subType"] != "11":
+            continue
+        amount = Decimal(bill["balChg"])
+        if (bill["ccy"], to_day(bill["ts"])) in covered or (bill["ccy"], int(bill["ts"]) // 1000, amount) in subscribed:
+            continue
+        credits.append((bill["ccy"], int(bill["ts"]), amount))
 
     return credits
 
 
 def collect_staking(client: OkxClient, prices: PriceBook, assets: Assets, since_ms: int, since: date, today: date) -> list:
-    months: dict = defaultdict(lambda: {"qty": Decimal(0), "eur": Decimal(0)})
+    months: dict = defaultdict(lambda: {"qty": Decimal(0), "eur": Decimal(0), "ccy": ""})
 
-    for ccy, ts, amount in staking_credits(client, since_ms):
+    for ccy, ts, amount in staking_credits(client, assets, since_ms):
         asset = assets.canonical(ccy)
         day = to_day(ts)
         if amount <= 0 or not assets.accepts(asset, f"Intérêt de staking {ccy} du {day.isoformat()}"):
@@ -270,6 +305,7 @@ def collect_staking(client: OkxClient, prices: PriceBook, assets: Assets, since_
         month = months[(day.year, day.month, asset)]
         month["qty"] += amount
         month["eur"] += amount * prices.eur_at(asset, ts)
+        month["ccy"] = ccy
 
     operations = []
     current_month = today.replace(day=1)
@@ -285,7 +321,7 @@ def collect_staking(client: OkxClient, prices: PriceBook, assets: Assets, since_
             day=last_day, ts=int(datetime.combine(last_day, datetime.max.time(), TIMEZONE).timestamp() * 1000),
             type="Intérêt", cede="", qte_out=None, recu=asset, qte_in=number(total["qty"]),
             montant=number(total["eur"], 2), frais=None,
-            comment=f"Intérêt Liquid Staking OKX (BETH) {label} — date = fin du mois, valeur = Σ quantité × cours {asset}/EUR à la minute de chaque crédit",
+            comment=f"Intérêt Liquid Staking OKX ({total['ccy']}) {label} — date = fin du mois, valeur = Σ quantité × cours {asset}/EUR à la minute de chaque crédit",
             tag=f"stk:{label}:{asset}",
         ))
 
@@ -344,7 +380,7 @@ def exchange_operation(prices: PriceBook, assets: Assets, tag: str, ts: int, sen
     `fees` : frais réellement prélevés en plus, { devise: quantité } ; ils ne servent qu'à la colonne "Frais".
     """
     sent, received = assets.canonical(sent), assets.canonical(received)
-    if sent == received:  # BETH <-> ETH : même actif pour le journal
+    if sent == received:  # BETH <-> ETH, OKSOL <-> SOL : même actif pour le journal
         return None
     day = to_day(ts)
     what = f"Échange {sent} → {received} du {day.isoformat()} ({tag})"
@@ -531,15 +567,18 @@ def collect_all(client: OkxClient, prices: PriceBook, assets: Assets, journal: l
             + collect_withdrawals(client, prices, assets, since_ms))
 
 
-def add_missing_assets(worksheet, prices: PriceBook, assets: Assets, now_ms: int):
+def add_missing_assets(worksheet, prices: PriceBook, assets: Assets, now_ms: int, issues: list, notices: list):
     """Ajoute à la feuille les actifs inconnus rencontrés chez OKX ; retourne la feuille rafraîchie."""
     for asset in sorted(assets.missing):
         try:
             price = number(prices.eur_at(asset, now_ms), 5)
         except OkxError:
             price = 0  # le cours sera renseigné par la mise à jour des cours de la web app
+            issues.append(f"Aucun cours EUR/USDC/USDT OKX pour {asset} : cours à 0 en attendant la mise à jour des cours "
+                          "de la web app (OKX puis Coinbase), valeurs en € des opérations à vérifier")
         worksheet = ensure_asset(worksheet, asset, price)
         assets.tracked.add(asset)
+        notices.append(f"Actif {asset} ajouté à « {SHEET_NAME} » (colonnes Qté/Coût/Prix moyen et ligne du portefeuille)")
     assets.reset()
     return worksheet
 
@@ -581,14 +620,39 @@ def update_dashboard_encours(client: OkxClient):
     return True
 
 
+def unhandled_bills(assets: Assets) -> dict:
+    """Mouvements du compte de financement que le script ne sait pas classer (nouveau produit OKX) : {identité: message}."""
+    unknown = Counter((b["type"], b.get("notes", ""), b["ccy"]) for b in assets.funding_bills
+                      if b["type"] not in HANDLED_FUNDING_BILL_TYPES)
+    return {f"{bill_type}|{notes}|{ccy}": f"Mouvement OKX non géré : type {bill_type} « {notes} » ({ccy}), {count} fois "
+                                          "— à classer dans scripts/sync_okx_journal.py"
+            for (bill_type, notes, ccy), count in sorted(unknown.items())}
+
+
+def fresh_unhandled(unknown: dict) -> tuple:
+    """(messages jamais signalés par email, état à enregistrer une fois l'email parti)."""
+    state = load_state(UNKNOWN_STATE_FILE, {"notified": []})
+    fresh = {key: message for key, message in unknown.items() if key not in state["notified"]}
+    state["notified"] = sorted(set(state["notified"]) | set(fresh))
+    return list(fresh.values()), state
+
+
 def main() -> int:
     now = datetime.now(TIMEZONE)
     since = now.date() - timedelta(days=LOOKBACK_DAYS)
+    issues: list = []
+    notices: list = []
 
     client = OkxClient()
     prices = PriceBook(client, since)
     worksheet = get_worksheet_by_name(SHEET_NAME)
     assets = Assets(tracked_assets(worksheet))
+    assets.load_funding(client, int(datetime.combine(since, datetime.min.time(), TIMEZONE).timestamp() * 1000))
+    unknown = unhandled_bills(assets)
+    for message in unknown.values():
+        log.warning(message)
+    unknown_messages, unknown_state = fresh_unhandled(unknown)
+    issues += unknown_messages
     journal = read_journal(worksheet)
     log.info("Journal crypto : %s ligne(s), actifs suivis : %s ; synchronisation OKX depuis le %s.",
              len(journal), ", ".join(sorted(assets.tracked)), since.isoformat())
@@ -597,7 +661,7 @@ def main() -> int:
 
     if assets.missing and not DRY_RUN:
         log.info("Nouvel(s) actif(s) chez OKX : %s -> ajout à '%s'.", ", ".join(sorted(assets.missing)), SHEET_NAME)
-        worksheet = add_missing_assets(worksheet, prices, assets, int(now.timestamp() * 1000))
+        worksheet = add_missing_assets(worksheet, prices, assets, int(now.timestamp() * 1000), issues, notices)
         operations = collect_all(client, prices, assets, journal, since, now.date())
 
     new = drop_known(operations, journal)
@@ -620,20 +684,41 @@ def main() -> int:
             log.info("%s ligne(s) écrite(s) dans '%s' à partir de la ligne %s.", len(new), SHEET_NAME, 2 + first_changed)
 
     dashboard_ok = update_dashboard_encours(client)
+    if not dashboard_ok:
+        issues.append(f"Ligne « {DASHBOARD_ENCOURS_LABEL} » introuvable sous « {DASHBOARD_ALL_LABEL} » du dashboard de l'année : "
+                      "en-cours OKX non mis à jour")
 
+    for item in assets.skipped:
+        log.error("Non importé : %s", item)
+        issues.append(f"Non importé : {item}")
     if assets.skipped:
-        for item in assets.skipped:
-            log.error("Non importé : %s", item)
         log.error("Ajoutez ces actifs à '%s' (colonnes 'Qté <actif>' / 'Coût <actif>' et ligne du bloc "
                   "'Portefeuille actuel') puis relancez.", SHEET_NAME)
-        return 1
-    return 0 if dashboard_ok else 1
+
+    email_ok = True
+    if not DRY_RUN and (issues or notices):
+        email_ok = send_okx_sync_email(issues, notices)
+        if email_ok:
+            save_state(UNKNOWN_STATE_FILE, unknown_state)
+        else:
+            log.error("Email d'alerte non envoyé : le run est en échec pour que GitHub le signale.")
+    return 0 if dashboard_ok and not assets.skipped and email_ok else 1
+
+
+def send_test_email() -> int:
+    ok = send_okx_sync_email(["TEST : vérification de l'envoi des alertes OKX (aucune action requise)."])
+    log.info("Email de test %s.", "envoyé" if ok else "NON envoyé")
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
     try:
+        if os.environ.get("TEST_EMAIL", "").strip().lower() in ("1", "true", "yes"):
+            sys.exit(send_test_email())
         sys.exit(main())
     except Exception:
         log.exception("Synchronisation OKX -> Journal crypto en échec")
+        if not DRY_RUN:
+            send_okx_sync_email([], error=traceback.format_exc())
         sys.exit(1)

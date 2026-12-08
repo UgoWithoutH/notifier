@@ -7,6 +7,10 @@ on:
         description: "Simulation : n'écrit rien dans le Google Sheet"
         type: boolean
         default: false
+      test_email:
+        description: "Envoie seulement un email de test (vérifie les secrets SMTP), sans synchroniser"
+        type: boolean
+        default: false
       lookback_days:
         description: "Nombre de jours d'historique OKX à relire"
         type: string
@@ -36,6 +40,14 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements.txt
 
+      - name: Restore known unrecognised OKX movements
+        uses: actions/cache/restore@v6
+        with:
+          path: scripts/okx_unknown_bills_state.json
+          key: okx-unknown-bills-${{ github.run_id }}
+          restore-keys: |
+            okx-unknown-bills-
+
       - name: Sync OKX into Journal crypto
         env:
           GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
@@ -43,6 +55,20 @@ jobs:
           OKX_API_KEY: ${{ secrets.OKX_API_KEY }}
           OKX_SECRET_KEY: ${{ secrets.OKX_SECRET_KEY }}
           OKX_PASSPHRASE: ${{ secrets.OKX_PASSPHRASE }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
           LOOKBACK_DAYS: ${{ inputs.lookback_days || '120' }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
+          TEST_EMAIL: ${{ inputs.test_email && '1' || '' }}
         run: python -m scripts.sync_okx_journal
+
+      - name: Save known unrecognised OKX movements
+        if: always() && hashFiles('scripts/okx_unknown_bills_state.json') != ''
+        uses: actions/cache/save@v6
+        with:
+          path: scripts/okx_unknown_bills_state.json
+          key: okx-unknown-bills-${{ github.run_id }}
