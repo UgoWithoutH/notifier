@@ -254,18 +254,28 @@ def main() -> None:
             log.info("Filling email/password automatically...")
             _submit_credentials(page)
 
+        totp_attempted = False
         if "/login/twofactor" in page.url and MINTOS_TOTP_SECRET:
             log.info("Filling 2FA code automatically...")
+            totp_attempted = True
             if not _submit_totp(page):
                 log.warning("All 3 TOTP candidates were rejected.")
 
         if "/login" in page.url:
             log.warning("Still on %s - please finish logging in manually in the browser window - continuing automatically once done...", page.url)
-            try:
-                page.wait_for_url(lambda u: "/login" not in u, timeout=MANUAL_WAIT_TIMEOUT_MS)
-            except PlaywrightTimeoutError:
-                log.error("Timed out waiting for the manual login to complete.")
-                sys.exit(1)
+            deadline = time.time() + MANUAL_WAIT_TIMEOUT_MS / 1000
+            while "/login" in page.url:
+                if time.time() > deadline:
+                    log.error("Timed out waiting for the manual login to complete.")
+                    sys.exit(1)
+                # The user may reach the 2FA page late (e.g. after a slow CAPTCHA): fill the TOTP then.
+                if "/login/twofactor" in page.url and MINTOS_TOTP_SECRET and not totp_attempted:
+                    log.info("2FA page reached - filling 2FA code automatically...")
+                    totp_attempted = True
+                    if not _submit_totp(page):
+                        log.warning("All 3 TOTP candidates were rejected - please enter the code manually.")
+                    continue
+                page.wait_for_timeout(1000)
 
         log.info("Login detected, current URL: %s", page.url)
 
