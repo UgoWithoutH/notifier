@@ -79,6 +79,13 @@ on:
         type: boolean
         required: false
         default: true
+      # Set the default to true to re-enable the recap email (also applies
+      # to the cron-job.org trigger, which relies on defaults).
+      send_recap_email:
+        description: "Envoyer le mail récap des montants non investis"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -1109,7 +1116,7 @@ jobs:
 
   recap_email:
     needs: income_marketplace
-    if: always()
+    if: ${{ always() && inputs.send_recap_email }}
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
