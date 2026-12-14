@@ -14,8 +14,10 @@ Pour chaque plateforme listée dans l'onglet (sections "Crowdlending", ...) :
   la ligne de la société, en français) est lu dans les données de la page.
 
 Les pondérations de la note sont lues dans la page du site (valeurs de secours sinon).
-Données : bilans, plateformes, sociétés et liens embarqués dans la page publique (payload Next.js) ;
-l'API /api/public/bilans-financiers exige désormais une connexion, de même que /{id}/ia-analyse
+Données : bilans, plateformes, sociétés et liens embarqués dans la page publique (payload Next.js), la
+suite des bilans étant chargée via /api/public/bilans-financiers/tous (les filtres du site sont purement
+côté navigateur) ; seuls les bilans des plateformes / sociétés du Sheet reçoivent leur analyse.
+L'API liste /api/public/bilans-financiers exige désormais une connexion, de même que /{id}/ia-analyse
 (texte de l'analyse) : connexion par API (LAURENT_EMAIL / LAURENT_PASSWORD) ; sans connexion, les
 analyses déjà présentes dans le Sheet sont conservées. Pas de navigateur.
 
@@ -155,17 +157,31 @@ def page_payload(page: str) -> str:
     return "".join(json.loads('"' + c + '"') for c in chunks)
 
 
+def fetch_remaining_rows() -> list[dict]:
+    """Suite des bilans : la page n'en embarque que les premiers (`publicDeferredLoad`) et le site charge
+    le reste via cet appel (celui de la page elle-même). Les filtres du site (plateforme, société)
+    ne s'appliquent que côté navigateur : il n'existe pas de filtre côté serveur."""
+    r = requests.get(f"{API_URL}/tous", headers=BROWSER_HEADERS, timeout=60)
+    r.raise_for_status()
+    return r.json().get("rows") or []
+
+
 def extract_rows(page: str) -> list[dict]:
-    """Bilans embarqués dans la page publique (l'API liste, elle, exige désormais une connexion)."""
+    """Tous les bilans du site : ceux embarqués dans la page publique, complétés par le reste
+    si la page annonce un total supérieur."""
     payload = page_payload(page)
     idx = payload.find('"rows":[{"id"')
     if idx < 0:
         raise RuntimeError("Bilans introuvables dans la page des bilans.")
     rows, _ = json.JSONDecoder().raw_decode(payload[idx + len('"rows":'):])
     total = re.search(r'"publicDeferredLoad":\{"totalCount":(\d+)', payload)
-    log.info("%d bilans récupérés (total annoncé : %s).", len(rows), total.group(1) if total else "?")
+    log.info("%d bilans dans la page (total annoncé : %s).", len(rows), total.group(1) if total else "?")
     if total and len(rows) < int(total.group(1)):
-        raise RuntimeError(f"Page des bilans incomplète : {len(rows)} bilans sur {total.group(1)}.")
+        known = {r["id"] for r in rows}
+        rows += [r for r in fetch_remaining_rows() if r["id"] not in known]
+        log.info("%d bilans après chargement de la suite.", len(rows))
+        if len(rows) < int(total.group(1)):
+            raise RuntimeError(f"Bilans incomplets : {len(rows)} bilans sur {total.group(1)}.")
     return rows
 
 
@@ -442,7 +458,9 @@ def parse_sheet(grid: list[list[str]], platform_names: set[str]) -> list[dict]:
 
 def build_grid(header: list[str], items: list[dict], rows: list[dict],
                plateformes: list[dict], societes: list[dict], links: list[dict],
-               weights: dict = WEIGHTS):
+               weights: dict = WEIGHTS, kept_bilan_ids: set | None = None):
+    """`kept_bilan_ids`, s'il est fourni, reçoit les identifiants des bilans retenus pour le Sheet
+    (permet de ne récupérer les analyses que de ceux-là)."""
     by_platform_id = {}
     by_societe_id = {}
     for r in rows:
@@ -468,6 +486,8 @@ def build_grid(header: list[str], items: list[dict], rows: list[dict],
     grid, kinds, issues = [header], ["header"], []
 
     def add_bilans(entity_rows):
+        if kept_bilan_ids is not None:
+            kept_bilan_ids.update(r["id"] for r in entity_rows)
         for r in sorted_bilans(entity_rows):
             grid.append(line(data=bilan_line(r, weights)))
             kinds.append("bilan")
@@ -486,7 +506,6 @@ def build_grid(header: list[str], items: list[dict], rows: list[dict],
         else:
             same_name = None
         if not platform and not same_name and norm(item["b"]) not in EXTRA_PLATFORMS:
-            log.warning("Plateforme '%s' introuvable sur le site.", item["b"])
             issues.append(f"Plateforme '{item['b']}' introuvable sur le site")
         grid.append(line(item["b"],
                          comment=(platform or {}).get("note_externe") or (same_name or {}).get("note_externe") or "",
@@ -504,12 +523,12 @@ def build_grid(header: list[str], items: list[dict], rows: list[dict],
                and norm(societe_by_id[i]["nom"]) not in sheet_platforms]
         for s in sorted(new, key=lambda s: s["nom"].casefold()):
             companies.setdefault(norm(s["nom"]), {"label": s["nom"], "societe": s})
-            log.info("Société ajoutée sous %s : %s", item["b"], s["nom"])
+            if kept_bilan_ids is None:
+                log.info("Société ajoutée sous %s : %s", item["b"], s["nom"])
 
         for entry in companies.values():
             s = entry["societe"]
             if s is None:
-                log.warning("Société '%s' (sous %s) introuvable sur le site.", entry["label"], item["b"])
                 issues.append(f"Société '{entry['label']}' (sous {item['b']}) introuvable sur le site")
             grid.append(line(entry["label"], comment=(s or {}).get("note_externe") or "",
                              country=country_label(s)))
@@ -625,7 +644,6 @@ def run() -> None:
 def _run() -> None:
     page = fetch_page()
     rows = extract_rows(page)
-    analyses_fetched = fetch_analyses(rows)
     plateformes, societes, links = fetch_reference_data(page)
     log.info("Site : %d plateformes, %d sociétés, %d liens.", len(plateformes), len(societes), len(links))
 
@@ -641,12 +659,20 @@ def _run() -> None:
 
     ws = get_worksheet_by_name(SHEET_NAME)
     existing = _call_with_retry(ws.get_all_values)
-    if not analyses_fetched:
-        restore_analyses(rows, existing)
     platform_names = {norm(p["nom"]) for p in plateformes}
     items = parse_sheet(existing, platform_names)
     header_name = (existing[0][0] if existing and existing[0] else "") or "Nom"
-    grid, kinds, issues = build_grid([header_name] + COLUMNS, items, rows, plateformes, societes, links, weights)
+    header = [header_name] + COLUMNS
+
+    # Seuls les bilans des plateformes / sociétés du Sheet sont utiles : on ne récupère que leurs analyses.
+    kept_ids: set = set()
+    build_grid(header, items, rows, plateformes, societes, links, weights, kept_ids)
+    wanted = [r for r in rows if r["id"] in kept_ids]
+    log.info("%d bilans retenus sur %d.", len(wanted), len(rows))
+    if not fetch_analyses(wanted):
+        restore_analyses(wanted, existing)
+
+    grid, kinds, issues = build_grid(header, items, rows, plateformes, societes, links, weights)
     novelties = site_changes(rows, plateformes, societes, links)
     for issue in issues + novelties:
         log.warning(issue)

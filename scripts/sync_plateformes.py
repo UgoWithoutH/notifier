@@ -6,7 +6,7 @@ Sources (pages publiques, aucun login, pas de navigateur ; payload Next.js des p
 - /carte-p2p : plateformes (catégorie, pays du siège) et sociétés de prêts (pays du siège,
   groupe, pays d'activité) ;
 - /bilans-financiers-p2p : plateformes et sociétés absentes de la carte, société mère,
-  commentaires du site, page des indicateurs de performance, date de clôture ;
+  commentaires du site ;
 - /comparateur-p2p : pour chaque plateforme du comparateur, cadre réglementaire (ECSP,
   MiFID II, ...), adresse du siège, autorité de surveillance, indemnisation, fonds séparés,
   sanctions, nature du contrat, fiscalité (WHT, IFU, 3916...), ticket minimal, AutoInvest,
@@ -145,7 +145,6 @@ COLUMNS = [
     "Année lancement", "Défauts % investisseurs", "Défauts € investisseurs", "Points de vigilance",
     "Dernier bilan", "Garantie de groupe", "Rachat / garantie réelle", "Principaux prêteurs",
     "Diversif. géographique", "Trustpilot note", "Trustpilot nb avis", "Bonus", "Avantages", "Inconvénients",
-    "Indicateurs de performance", "Clôturée le", "Seuil de liquidités",
     "Groupe", "Pays du siège du groupe", "Pays d'activité",
     "Commentaire cadre", "Commentaire sanctions", "Autres commentaires comparateur", "Commentaire du site",
 ]
@@ -499,13 +498,9 @@ def merge_sources(map_plateformes: list[dict], map_societes: list[dict], bilans_
         themes = [t for t in (p.get("plateforme_themes") or "").split(",") if t]
         platforms[p["id"]] = {
             "id": p["id"], "nom": p["nom"], "pays": p.get("pays_siege"), "themes": themes,
-            "indicateurs": p.get("url_indicateurs_performance") or "",
-            "cloturee": p.get("plateforme_cloturee_le") or "", "commentaire": p.get("note_externe") or "",
-            "seuil_liquidites": ("" if p.get("plateforme_seuil_liquidites") is None
-                                 else fr_number(p["plateforme_seuil_liquidites"]))}
+            "commentaire": p.get("note_externe") or ""}
     for p in map_plateformes:
-        merged = platforms.setdefault(p["id"], {"id": p["id"], "indicateurs": "", "cloturee": "", "commentaire": "",
-                                                "seuil_liquidites": ""})
+        merged = platforms.setdefault(p["id"], {"id": p["id"], "commentaire": ""})
         merged.update(nom=p["nom"], pays=p.get("pays") or merged.get("pays"),
                       themes=p.get("themes") or merged.get("themes") or [])
 
@@ -575,8 +570,6 @@ def build_grid(plateformes: list[dict], societes: list[dict], comparator: dict[i
             site_country = country_name(p.get("pays"))
             labels = [label for code, label in THEMES if code in (p.get("themes") or [])]
             values = {"Catégorie": " / ".join(labels), "Pays du siège": site_country,
-                      "Indicateurs de performance": p["indicateurs"], "Clôturée le": p["cloturee"],
-                                            "Seuil de liquidités": p["seuil_liquidites"],
                       "Commentaire du site": p["commentaire"]}
             info = comparator.get(p["id"])
             if info:
