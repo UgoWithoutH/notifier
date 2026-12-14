@@ -1773,12 +1773,14 @@ def _duration_horizon_months(sections: list, platform_row: int, log_problem: boo
 
 
 # Délai de buyback d'une société de prêt = nombre de jours de retard à partir duquel un de ses prêts passe de
-# "retard" à "buyback" (le prêteur ou la plateforme rachète alors le prêt). Il est saisi dans la colonne des montants (E) de la ligne de
+# "retard" à "buyback" (le prêteur ou la plateforme rachète alors le prêt). Il est saisi dans la colonne "Durée avant buyback" (C) de la ligne de
 # la société dans l'onglet "durée" ("2 mois", "8 mois", "2 mois 15 jours" ; vide = pas de buyback) et modifiable depuis la vue "Durées" de la
 # page CarteDetailPage. Aucune valeur par défaut dans le code : sans délai dans l'onglet (cellule vide, société ou
 # onglet absents/illisibles), il n'y a pas de buyback.
-_DURATION_BUYBACK_COL = _DURATION_AMOUNT_COL
-# Plateformes dont l'API indique elle-même le buyback : pas de délai configurable (colonne E laissée vide, ignorée si remplie).
+# Ancien emplacement : la colonne des montants (E) ; elle est encore lue si C est vide, puis vidée au prochain calcul.
+_DURATION_BUYBACK_COL = _DURATION_BUYBACK_TERM_COL
+_DURATION_LEGACY_BUYBACK_COL = _DURATION_AMOUNT_COL
+# Plateformes dont l'API indique elle-même le buyback : pas de délai configurable (colonne C laissée vide, ignorée si remplie).
 # Income Marketplace : statut de prêt "Buyback initiated" (prêt toujours en encours). Nectaro : statut "BUYBACK" de chaque prêt
 # Income Marketplace : statut de prêt "Buyback initiated" (prêt toujours en encours). Nectaro : statut "BUYBACK" de chaque prêt
 # sous-jacent, qui sort alors de l'encours (jamais de montant en buyback à afficher).
@@ -1803,8 +1805,8 @@ def _duration_block_bounds(grid: list, platform: str):
 
 
 def _duration_originator_buyback_texts(grid: list, platform_row: int, end_row: int) -> dict:
-    """{société (casse ignorée): texte de la colonne E de sa ligne} des lignes de société du bloc de la plateforme
-    (les lignes de statut et de durée sont ignorées)."""
+    """{société (casse ignorée): texte de la colonne "Durée avant buyback" (C) de sa ligne, à défaut de l'ancienne colonne E}
+    des lignes de société du bloc de la plateforme (les lignes de statut et de durée sont ignorées)."""
     texts = {}
     for row in grid[platform_row:end_row - 1]:
         name = row[0].strip() if row else ""
@@ -1813,16 +1815,36 @@ def _duration_originator_buyback_texts(grid: list, platform_row: int, end_row: i
             continue
         if _parse_duration_label(label) is not None or _parse_duration_label(name) is not None:
             continue
-        texts[name.casefold()] = row[_DURATION_BUYBACK_COL].strip() if len(row) > _DURATION_BUYBACK_COL else ""
+        text = row[_DURATION_BUYBACK_COL].strip() if len(row) > _DURATION_BUYBACK_COL else ""
+        if not text and len(row) > _DURATION_LEGACY_BUYBACK_COL:
+            text = row[_DURATION_LEGACY_BUYBACK_COL].strip()
+        texts[name.casefold()] = text
     return texts
 
 
-_buyback_days_cache: dict = {}  # plateforme (casse ignorée) -> {société: jours ou None}, None si l'onglet était illisible
+def _duration_platform_buyback_days(grid: list, platform_row: int) -> int | None:
+    """Délai de buyback commun à toutes les sociétés de la plateforme, lu dans la colonne "Durée avant buyback" (C) de
+    sa ligne ("2 mois"). S'il est renseigné, il remplace les délais de chaque société (colonne C de leur ligne) ;
+    None si la cellule est vide ou illisible."""
+    row = grid[platform_row - 1]
+    text = row[_DURATION_BUYBACK_TERM_COL].strip() if len(row) > _DURATION_BUYBACK_TERM_COL else ""
+    days = status_history.parse_buyback_days(text)
+    if text and days is None:
+        logger.warning(
+            "Délai de buyback de la plateforme illisible dans '%s'!%s%s (%r) - ignoré. Attendu : '60 jours', '2 mois'...",
+            DURATION_SHEET_NAME, _col_letter(_DURATION_BUYBACK_TERM_COL + 1), platform_row, text,
+        )
+    return days
+
+
+_buyback_days_cache: dict = {}  # plateforme (casse ignorée) -> (délai de la plateforme, {société: jours ou None}), None si l'onglet était illisible
 
 
 def buyback_days_for(platform: str, originator: str):
     """Délai de buyback (jours) de la société `originator` de `platform`, lu dans l'onglet "durée" (une seule lecture
-    par plateforme et par processus) ; None si elle n'en a pas (cellule vide, société sans ligne ou onglet illisible)."""
+    par plateforme et par processus) : celui de la ligne de la plateforme s'il y est renseigné (pour toutes ses sociétés,
+    même sans ligne), sinon celui de la ligne de la société ; None si elle n'en a pas (cellule vide, société sans ligne
+    ou onglet illisible)."""
     cache_key = platform.strip().casefold()
     if cache_key in API_BUYBACK_PLATFORMS:
         return None
@@ -1831,11 +1853,18 @@ def buyback_days_for(platform: str, originator: str):
             grid = _call_with_retry(get_worksheet_by_name(DURATION_SHEET_NAME).get_all_values)
             bounds = _duration_block_bounds(grid, platform)
             texts = _duration_originator_buyback_texts(grid, *bounds) if bounds else {}
-            _buyback_days_cache[cache_key] = {key: status_history.parse_buyback_days(text) for key, text in texts.items()}
+            _buyback_days_cache[cache_key] = (
+                _duration_platform_buyback_days(grid, bounds[0]) if bounds else None,
+                {key: status_history.parse_buyback_days(text) for key, text in texts.items()},
+            )
         except Exception as exc:
             logger.warning("Délais de buyback de %s illisibles dans '%s' (%s) - aucun buyback appliqué.", platform, DURATION_SHEET_NAME, exc)
             _buyback_days_cache[cache_key] = None
-    days_by_originator = _buyback_days_cache[cache_key]
+    if _buyback_days_cache[cache_key] is None:
+        return None
+    platform_days, days_by_originator = _buyback_days_cache[cache_key]
+    if platform_days:
+        return platform_days
     key = str(originator or "").strip().casefold()
     if days_by_originator is not None and key in days_by_originator:
         return days_by_originator[key]
@@ -1990,8 +2019,10 @@ def fill_remaining_duration_amounts(
     """Synchronise le bloc de la plateforme `platform` (ligne dont la
     colonne A vaut exactement son nom) dans l'onglet "durée" :
 
-    - une ligne par société de prêt (nom en colonne A, délai de buyback en colonne E - "2 mois", vide = pas de buyback,
-      conservé tel quel ; vide à la création), créée
+    - une ligne par société de prêt (nom en colonne A, délai de buyback en colonne C - "2 mois", vide = pas de buyback,
+      conservé tel quel, repris de l'ancienne colonne E s'il y est encore ; vide à la création ; ignoré si la ligne de la
+      plateforme porte un délai en colonne C, qui
+      vaut alors pour toutes ses sociétés, y compris les nouvelles), créée
       si absente et supprimée seulement quand elle n'a plus de prêt ET plus aucune donnée
       dans l'historique de l'horizon (une société sans prêt en cours garde sa ligne et ses lignes de statut) ;
     - sous chacune, les lignes "défauts", "buyback", "retards", "normaux" (dans cet ordre ; "buyback" seulement pour une
@@ -2157,7 +2188,7 @@ def fill_remaining_duration_amounts(
     amounts_by_term = {}
     rate_entries = {}  # (clé société, terme, clé projet) -> [RateWeights.entry(), ...]
     buyback_days_by_key = {}  # clé société -> délai de buyback en jours (None = pas de buyback)
-    buyback_texts = {}  # clé société -> texte écrit en colonne E de sa ligne
+    buyback_texts = {}  # clé société -> texte écrit en colonne C de sa ligne
     rate_terms = {}  # (clé société, terme reclassé en buyback) -> terme d'origine, sous lequel `rates` a rangé son taux
     history_days = {}  # historique des parts journalières (voir shared.duration_status_history.load_history)
     buyback_source = {originator_key(name): terms for name, terms in (buyback_terms or {}).items()}
@@ -2196,6 +2227,9 @@ def fill_remaining_duration_amounts(
         # sinon la valeur par défaut pour une nouvelle société. Un prêt en retard depuis au moins ce délai passe de
         # "retard" à "buyback".
         existing_buyback_texts = _duration_originator_buyback_texts(grid, platform_row, end_row)
+        platform_buyback_days = (
+            None if platform.strip().casefold() in API_BUYBACK_PLATFORMS else _duration_platform_buyback_days(grid, platform_row)
+        )
         report_date = get_report_date()
         for key, (name, durations) in list(new_data.items()):
             if platform.strip().casefold() in API_BUYBACK_PLATFORMS:
@@ -2204,7 +2238,7 @@ def fill_remaining_duration_amounts(
             elif key in existing_buyback_texts:
                 buyback_texts[key] = existing_buyback_texts[key]
                 days = status_history.parse_buyback_days(buyback_texts[key])
-                if buyback_texts[key] and days is None:
+                if buyback_texts[key] and days is None and not platform_buyback_days:
                     logger.warning(
                         "Délai de buyback illisible dans '%s'!%s%s (%r) - ignoré. Attendu : '60 jours', '2 mois'...",
                         DURATION_SHEET_NAME, _col_letter(_DURATION_BUYBACK_COL + 1), platform_row, buyback_texts[key],
@@ -2212,6 +2246,8 @@ def fill_remaining_duration_amounts(
             else:
                 days = None
                 buyback_texts[key] = ""
+            if platform_buyback_days:
+                days = platform_buyback_days
             buyback_days_by_key[key] = days
             if not days or not reclassify_buyback:
                 continue
@@ -2442,15 +2478,24 @@ def fill_remaining_duration_amounts(
             }
             amount_rows.append({"values": [rate_cell, amount_cell]})
         else:
-            # Ligne de société : le délai de buyback est écrit en colonne E (les autres lignes de statut restent vides).
-            text = buyback_texts.get(item[1], "") if item[0] == "orig" else ""
-            amount_rows.append({"values": [{}, {"userEnteredValue": {"stringValue": text}} if text else {}]})
+            # Lignes de société et de statut : pas de montant (le délai de buyback d'une société est écrit en colonne C ci-dessous ;
+            # l'ancienne colonne E est vidée).
+            amount_rows.append({"values": [{}, {}]})
     if amount_rows:
         requests.append({"updateCells": {
             "range": row_range(platform_row + 1, platform_row + len(desired), _DURATION_RATE_COL, _DURATION_AMOUNT_COL + 1),
             "rows": amount_rows,
             "fields": "userEnteredValue,userEnteredFormat(numberFormat)",
         }})
+    for index, item in enumerate(desired):
+        if item[0] == "orig":
+            text = buyback_texts.get(item[1], "")
+            row_idx = platform_row + 1 + index
+            requests.append({"updateCells": {
+                "range": row_range(row_idx, row_idx, _DURATION_BUYBACK_COL, _DURATION_BUYBACK_COL + 1),
+                "rows": [{"values": [{"userEnteredValue": {"stringValue": text}} if text else {}]}],
+                "fields": "userEnteredValue",
+            }})
 
     # La cellule du total de la ligne plateforme (colonne des montants) porte la somme du bloc
     # (=SUM(D<1re ligne>:INDEX(D:D;ROW(<ligne suivante>)-1))) : supprimer la 1re ligne du bloc (ordre changé) la
