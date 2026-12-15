@@ -119,8 +119,10 @@ with BRICKS_EMAIL/PASSWORD) while opening the "Mon solde" ("wallet") page:
     field matched the live API EXACTLY (3060.34 EUR / 441.96 EUR),
     confirming the classification below is complete and correct:
       - "primary_purchase_with_refund" (confirmed only - status
-        "canceled" means the purchase was refunded and net-zero, no
-        separate refund transaction ever appears in the ledger) -
+        "canceled" means the purchase was refunded and net-zero - since
+        Nov 2026 Bricks ALSO lists a matching "primary_purchase_refund"/
+        "primary_refund_property_not_financed" row per canceled purchase
+        (back-dated); those are ignored, see _REFUND_KINDS) -
         INVESTMENT: value negative (wallet -> project), outstanding
         increases by -value.
       - "obligation_principal_repayment_partial"/"_final" - REPAYMENT:
@@ -257,6 +259,13 @@ _WITHDRAWAL_KIND = "withdrawal"
 _OUTSTANDING_KINDS = {
     "primary_purchase_with_refund", "obligation_principal_repayment_partial", "obligation_principal_repayment_final",
 }
+# Refund rows Bricks back-filled into the ledger in Nov 2026 (dated back to
+# 2025-04) for purchases that are already status "canceled" and therefore
+# ignored (net zero) - counting the refund without its canceled purchase
+# inflated the reconstructed total by exactly the refunded amount (1360 EUR)
+# vs. home-metrics and pushed the XIRR to ~21%. Ignored together with them.
+_REFUND_KINDS = {"primary_purchase_refund", "primary_refund_property_not_financed"}
+LEDGER_RECONCILIATION_TOLERANCE_EUR = 1.0
 _INTEREST_KIND = "recurring_revenue"
 _TAX_KIND = "withholding_tax"
 _BONUS_KINDS = {"boosted_balance_gain", "refer_referee"}
@@ -714,7 +723,7 @@ def _entry_value(entry: dict) -> float:
 
 
 def _is_confirmed(entry: dict) -> bool:
-    return entry.get("status") == "confirmed"
+    return entry.get("status") == "confirmed" and entry.get("kind") not in _REFUND_KINDS
 
 
 def reconstruct_outstanding(all_entries: list, end_date) -> float:
@@ -1150,6 +1159,14 @@ def run() -> None:
     xirr_block = {}
     if all_entries is not None:
         try:
+            if current_month:
+                reconstructed_total = reconstruct_outstanding(all_entries, today_date) + _wallet_balance_as_of(all_entries, today_date)
+                if abs(reconstructed_total - total) > LEDGER_RECONCILIATION_TOLERANCE_EUR:
+                    raise RuntimeError(
+                        f"Reconstructed ledger total {reconstructed_total:.2f} EUR != live total {total:.2f} EUR "
+                        f"(gap {reconstructed_total - total:+.2f} EUR) - a wallet-transactions kind is probably "
+                        "misclassified: XIRR block not updated."
+                    )
             xirr_block = compute_xirr_block_as_of(
                 all_entries, today_date,
                 avg_invested_balance=avg_invested_prev_month, avg_non_invested_balance=avg_non_invested_prev_month,
