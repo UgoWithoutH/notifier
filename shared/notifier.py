@@ -865,6 +865,19 @@ def _send_plain_email(subject: str, body: str, label: str) -> bool:
         return False
 
 
+def send_unknown_flow_types_email(platform: str, unknown: dict) -> bool:
+    """Sent by shared/flow_types.py when a platform statement contains transaction types the
+    diversification script doesn't classify (XIRR / gross return may be skewed). True if sent."""
+    subject = f"[{platform}][NOUVEAUTÉ] {len(unknown)} type(s) de flux inconnu(s)"
+    body = "\n".join([
+        f"Le relevé {platform} contient des types de flux que le script de diversification ne sait pas classer.",
+        "Le XIRR, le rendement brut et la cascade peuvent être faussés tant qu'ils ne sont pas pris en compte :",
+        "",
+        *[f"- {flow_type} : {detail}" for flow_type, detail in unknown.items()],
+    ])
+    return _send_plain_email(subject, body, f"{platform} unknown flow types")
+
+
 def send_okx_sync_email(issues: list, notices: list | None = None, error: str | None = None) -> bool:
     """Sent by scripts/sync_okx_journal.py : crash (error), anything it could not import or classify (issues),
     or what it created on its own in the "Journal crypto" sheet (notices). True if the email was sent."""

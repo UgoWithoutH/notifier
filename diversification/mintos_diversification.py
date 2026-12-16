@@ -254,6 +254,20 @@ withholding tax) and "XIRR Frais" - Mintos has no distinct platform-fee
 concept beyond that withholding tax, so "XIRR Frais" is hardcoded to 0.0,
 not computed via Shapley.
 
+UPDATE 2026-12-16 (full audit of the 165 statement types Mintos lists, live
+ledger of 10 223 rows): the old keyword matching ("inter"/"prime"/...) is
+replaced by classify_statement_label(), an explicit classification of
+the type labels (interest on loans/bonds, tax, bonus, fee, principal,
+deposit/withdrawal). It fixes "Tax withheld" (missed as tax),
+"Décote/prime sur le marché secondaire obligataire" (was a bonus), "Activation
+Campaign" (missed as bonus) and the accounting types whose name contains
+"inter" (accumulation/charge-off/reversal rows, counted as interest).
+Investor-side fee types (service, secondary market, FX, inactivity, Smart
+Cash, Core, closure...) are now summed as "fees" and feed "Frais brut %"/"XIRR
+Frais" (none seen so far). Any other type with a non-zero amount is
+reported as unknown (log.warning + e-mail, see shared/flow_types.py) and left
+out of the interest/tax/fee/bonus sums instead of being silently dropped.
+
 
 run() accepts an optional pre-built `requests.Session` (see
 mintos_get_session.py) for a one-shot "log in by hand, then let this take
@@ -281,6 +295,7 @@ import requests
 from dotenv import load_dotenv
 
 from shared.duration_status_history import BUYBACK_WINDOW_DAYS
+from shared.flow_types import report_unknown_flow_types
 from shared.google_sheet import (
     buyback_days_for,
     fill_current_month_amounts_with_labels,
@@ -912,34 +927,33 @@ def fetch_statement_totals(session: requests.Session, from_date: date, to_date: 
     gross_interest_received_obligations = 0.0
     withholding_tax = 0.0
     withholding_tax_bonus = 0.0
+    fees = 0.0
+    unknown_types: dict = {}
     for type_id, raw_amount in groups.items():
-        label = (types.get(type_id) or "").lower()
+        label = types.get(type_id) or ""
         try:
             amount = float(raw_amount)
         except (TypeError, ValueError):
             continue
-        is_interest = "intér" in label or "inter" in label
-        is_obligation = "obligata" in label or "obligation" in label
-        if is_interest and is_obligation:
-            # e.g. "Revenus des intérêts sur les obligations", "Intérêts
-            # obligataires sur le rapprochement du transit" (type ids 151/143).
+        kind = classify_statement_label(label)
+        if kind == "interest_bonds":
             gross_interest_received_obligations += amount
-        elif is_interest:
-            # Everything else interest-labelled (loans, loan buyback,
-            # pending-payment interest, real estate, Smart Cash - see
-            # module docstring) is bucketed as loan interest, so
-            # 'intérêts brut prêts' + 'intérêts brut obligations' always
-            # adds up to the full gross interest for this period.
+        elif kind == "interest_loans":
+            # Loans, loan buyback, pending-payment interest, real estate,
+            # Smart Cash... (see module docstring) are all bucketed as loan
+            # interest, so 'intérêts brut prêts' + 'intérêts brut
+            # obligations' always adds up to the full gross interest.
             gross_interest_received_loans += amount
-        elif (
-            "prélèvement à la source" in label
-            or "prelevement a la source" in label
-            or "tax withholding" in label
-            or "withholding" in label
-        ):
+        elif kind == "tax":
             withholding_tax += abs(amount)
             if _is_bonus(label):
                 withholding_tax_bonus += abs(amount)
+        elif kind == "fee":
+            # Fee rows are negative; a reversed fee is positive and offsets.
+            fees -= amount
+        elif kind is None and abs(amount) >= 0.005:
+            unknown_types[label or f"type {type_id}"] = f"{amount:+.2f} EUR sur {from_date} -> {to_date} - ignoré dans XIRR/rendement"
+    report_unknown_flow_types(PLATFORM_LABEL, unknown_types)
 
     gross_interest_received = gross_interest_received_loans + gross_interest_received_obligations
 
@@ -950,6 +964,7 @@ def fetch_statement_totals(session: requests.Session, from_date: date, to_date: 
         "withholding_tax": round(withholding_tax, 2),
         "withholding_tax_bonus": round(withholding_tax_bonus, 2),
         "withholding_tax_interest": round(withholding_tax - withholding_tax_bonus, 2),
+        "fees": round(fees, 2),
     }
 
 
@@ -984,13 +999,82 @@ def _is_withdrawal(label: str) -> bool:
 
 
 def _is_bonus(label: str) -> bool:
-    """No 'Bonus'-style transaction has ever occurred on this account
-    (verified live 2026-08-14 against its full 2025-01-01-to-date history)
-    - kept as a defensive keyword-only catch-all (French 'bonus'/'prime'/
-    'parrainage', English 'cashback') in case Mintos ever introduces one,
-    same conservative-but-untested pattern as PeerBerry's REFERRAL_FEE."""
+    """Bonus/cashback/campaign types (Refer a friend, Affiliate partner,
+    Cashback, Activation Campaign, Bonus de bienvenue, Bonus, Referred by a
+    friend, and their "Reversed ..." counterparts, which are negative). None
+    has ever occurred on this account (verified live 2026-12-16 on its full
+    2025-01-01-to-date history). "prime" is deliberately NOT a keyword:
+    "Décote/prime sur le marché secondaire obligataire" is a secondary-market
+    price adjustment, not a bonus."""
     l = label.lower()
-    return "bonus" in l or "prime" in l or "cashback" in l or "parrainage" in l
+    return "bonus" in l or "activation campaign" in l or "cashback" in l or "parrainage" in l
+
+
+# Explicit (lower-case) type labels, from the 165 types Mintos lists in the
+# account-statement summary (audited live 2026-12-16). A ledger action label
+# carries a "<reason>: " prefix ("Agreement Amendment: ...", "Autre: ...") that
+# classify_statement_label() strips first.
+_LOAN_INTEREST_LABELS = {
+    "intérêt perçu", "intérêts perçus sur le rachat de prêt", "delayed interest income on transit rebuy",
+    "delayed interest", "default interest received", "default interest income on rebuy",
+    "intérêts perçus sur les paiements en attente", "interest received - mintos smart cash",
+    "pending payment interest incoming from lender", "pending payment interest income on transit reconciliation",
+    "real estate interest income", "real estate interest income on transit reconciliation",
+    "frais de retard perçus", "investment late payment fee transit reconciliation",
+}
+_BOND_INTEREST_LABELS = {"revenus des intérêts sur les obligations", "intérêts obligataires sur le rapprochement du transit"}
+_TAX_LABELS = {"tax withholding", "tax withheld", "prélèvement à la source sur les obligations", "real estate tax withholding"}
+_FEE_LABELS = {
+    "frais de service", "frais du marché secondaire", "frais de conversion de devises", "bank commission fee",
+    "frais d'inactivité", "frais du marché secondaire obligataire", "real estate secondary market fee",
+    "mintos smart cash fee", "mintos core fee", "mintos custom loans fee", "account closure fee",
+    "incoming client payment service fee", "reversed incoming client payment service fee",
+    "service fee on transit reconciliation",
+}
+# Capital moving between the wallet and the invested portfolio (no income).
+_PRINCIPAL_LABELS = {
+    "investissement", "principal perçu", "principal perçu sur le rachat de prêt",
+    "principal perçu sur le rachat de parts de petits prêts", "augmentation du capital des investissements obligataires",
+    "remboursement du principal des investissements obligataires",
+    "rapprochement du transit du capital des investissements obligataires",
+    "investment share purchase", "bond investment share purchase", "real estate investment share purchase",
+    "real estate investment principal increase", "real estate investment principal repayment",
+    "real estate investment principal transit reconciliation",
+}
+
+
+def classify_statement_label(label: str) -> str | None:
+    """"deposit" | "withdrawal" | "tax" | "bonus" | "fee" | "interest_loans" | "interest_bonds" | "principal",
+    or None for a label that is not known (reported by the callers as an unknown flow type)."""
+    if _is_deposit(label):
+        return "deposit"
+    if _is_withdrawal(label):
+        return "withdrawal"
+    base = label.rsplit(": ", 1)[-1].strip().lower()
+    if base in _TAX_LABELS:
+        return "tax"
+    if _is_bonus(base):
+        return "bonus"
+    if base in _FEE_LABELS:
+        return "fee"
+    if base in _BOND_INTEREST_LABELS:
+        return "interest_bonds"
+    if base in _LOAN_INTEREST_LABELS:
+        return "interest_loans"
+    if base in _PRINCIPAL_LABELS:
+        return "principal"
+    return None
+
+
+def _report_unknown_ledger_labels(entries: list) -> None:
+    """Alert (log + e-mail) on ledger rows whose action label is not classified by classify_statement_label()."""
+    unknown: dict = {}
+    for entry in entries or []:
+        label = _extract_action_label(entry.get("details") or "")
+        amount = _entry_amount(entry)
+        if classify_statement_label(label) is None and abs(amount) >= 0.005:
+            unknown[label] = f"{amount:+.2f} EUR le {entry.get('date')} - compté comme mouvement de capital selon son signe"
+    report_unknown_flow_types(PLATFORM_LABEL, unknown)
 
 
 def fetch_transaction_ledger_page(session: requests.Session, csrf_token: str, cursor: str | None) -> dict:
@@ -1161,15 +1245,12 @@ def _outstanding_delta_for_entry(label: str, turnover: float) -> float:
     """
     if _is_deposit(label) or _is_withdrawal(label):
         return 0.0
-    # Withholding tax debits the wallet but never funds an investment (live audit 2026-10-04: counting it overstated outstanding by ~5.6 EUR).
-    lowered = label.lower()
-    if "withholding" in lowered or "prélèvement" in lowered or "prelevement" in lowered:
+    # Tax, fees, bonus and interest move only the wallet, never the invested balance (live audit 2026-10-04: counting withholding tax overstated outstanding by ~5.6 EUR).
+    if classify_statement_label(label) in ("tax", "fee", "bonus", "interest_loans", "interest_bonds"):
         return 0.0
     if turnover < 0:
         return abs(turnover)
     if turnover > 0:
-        if _is_bonus(label) or "intér" in label.lower() or "inter" in label.lower() or "withholding" in label.lower() or "prélèvement" in label.lower() or "prelevement" in label.lower():
-            return 0.0
         return -abs(turnover)
     return 0.0
 
@@ -1415,7 +1496,7 @@ def compute_xirr_block_as_of(session: requests.Session, all_entries: list, end_d
                 ("Intérêts brut %", month_statement_totals["gross_interest_received"] + missed_earnings_month),
                 ("Cash drag brut %", -missed_earnings_month),
                 ("Bonus brut %", month_bonus_backfill),
-                ("Frais brut %", 0.0),
+                ("Frais brut %", -month_statement_totals["fees"]),
                 ("Taxes brut %", -month_statement_totals["withholding_tax"]),
             ]
             monthly_yield_shares = compute_monthly_yield_shares(
@@ -1461,12 +1542,13 @@ def compute_xirr_block_as_of(session: requests.Session, all_entries: list, end_d
     # missed_earnings right after - each euro counted exactly once, so
     # the shares sum EXACTLY to XIRR real (checked at runtime via a
     # warning log). Mintos has a genuine withholding-tax split (5% rate,
-    # see module docstring) but no distinct platform-fee concept - "XIRR
-    # Frais" is hardcoded to 0.0, skipped from the steps below.
+    # see module docstring); "XIRR Frais" covers the platform fee types
+    # (see classify_statement_label()).
     steps = [
         ("XIRR Intérêts", lifetime_gross_interest + missed_earnings),
         ("XIRR Cash drag", -missed_earnings),
         ("XIRR Bonus", lifetime_bonus_as_of),
+        ("XIRR Frais", -lifetime_statement_totals["fees"]),
         ("XIRR Taxes", -lifetime_withholding_tax),
     ]
     waterfall_shares = compute_waterfall_xirr_shares(
@@ -1476,7 +1558,7 @@ def compute_xirr_block_as_of(session: requests.Session, all_entries: list, end_d
     for name, value in waterfall_shares.items():
         if value is not None:
             result[name] = value
-    result["XIRR Frais"] = 0.0
+    result["XIRR Frais"] = waterfall_shares.get("XIRR Frais") or 0.0
     log.info(
         "XIRR Waterfall shares as of %s (since-inception, missed earnings ~%.2f EUR): %r",
         end_date, missed_earnings, {k: round(v * 100, 4) for k, v in waterfall_shares.items() if v is not None},
@@ -1576,6 +1658,9 @@ def run(session: requests.Session | None = None) -> None:
     except Exception:
         log.exception("Failed to fetch the account-statement ledger - XIRR/Cash drag will not be updated.")
         all_entries = None
+
+    if all_entries:
+        _report_unknown_ledger_labels(all_entries)
 
     xirr_value = None
     signed_cashflows = None
@@ -1708,17 +1793,16 @@ def run(session: requests.Session | None = None) -> None:
         # since-inception XIRR waterfall below. Linear (see
         # shared/monthly_yield_waterfall.py's module docstring), so no
         # IRR-solving needed: each step's EUR delta / avg_total_balance.
-        # Mintos has no platform-fee concept (XIRR Frais hardcoded 0.0
-        # below, same here) and no live bonus/cashback feature today
-        # (month_bonus stays 0.0 unless _is_bonus() ever matches a real
-        # entry this month).
+        # Mintos has no live bonus/cashback feature today (month_bonus
+        # stays 0.0 unless a bonus type ever shows up this month); fees
+        # come from the summary's fee types.
         avg_total_balance_month = avg_invested_prev_month + avg_non_invested_prev_month
         missed_earnings_month = cash_drag_brut_value * avg_total_balance_month
         monthly_yield_steps = [
             ("Intérêts brut %", statement_totals["gross_interest_received"] + missed_earnings_month),
             ("Cash drag brut %", -missed_earnings_month),
             ("Bonus brut %", month_bonus),
-            ("Frais brut %", 0.0),
+            ("Frais brut %", -statement_totals["fees"]),
             ("Taxes brut %", -statement_totals["withholding_tax"]),
         ]
         monthly_yield_shares = compute_monthly_yield_shares(
@@ -1759,13 +1843,13 @@ def run(session: requests.Session | None = None) -> None:
                 # missed_earnings right after - each euro counted exactly
                 # once, so the shares sum EXACTLY to XIRR real (checked at
                 # runtime via a warning log). Mintos has a genuine
-                # withholding-tax split (5% rate, see module docstring)
-                # but no distinct platform-fee concept - "XIRR Frais" is
-                # hardcoded to 0.0, skipped from the steps below.
+                # withholding-tax split (5% rate, see module docstring);
+                # "XIRR Frais" covers the platform fee types.
                 steps = [
                     ("XIRR Intérêts", lifetime_gross_interest + missed_earnings),
                     ("XIRR Cash drag", -missed_earnings),
                     ("XIRR Bonus", lifetime_bonus),
+                    ("XIRR Frais", -lifetime_statement_totals["fees"]),
                     ("XIRR Taxes", -lifetime_withholding_tax),
                 ]
                 waterfall_shares = compute_waterfall_xirr_shares(
@@ -1775,7 +1859,7 @@ def run(session: requests.Session | None = None) -> None:
                 bonus_xirr_contribution = waterfall_shares.get("XIRR Bonus")
                 cash_drag_xirr_contribution = waterfall_shares.get("XIRR Cash drag")
                 taxes_xirr_contribution = waterfall_shares.get("XIRR Taxes")
-                frais_xirr_contribution = 0.0
+                frais_xirr_contribution = waterfall_shares.get("XIRR Frais") or 0.0
                 interest_xirr_contribution = waterfall_shares.get("XIRR Intérêts")
                 log.info(
                     "XIRR Waterfall shares (since-inception, avg idle cash %.2f EUR, missed earnings ~%.2f EUR): %r",

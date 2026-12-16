@@ -108,6 +108,16 @@ tax transaction type NOR a distinct platform-fee transaction type at all,
 so BOTH are hardcoded to 0.0, not computed via Shapley (neither is part of
 the game).
 
+UPDATE 2026-12-16 (full trans_type audit, 35 dropdown values): fee types
+(FEE_TRANS_TYPES; none ever seen) are now summed as "fees" and feed
+"Frais brut %"/"XIRR Frais", `late_fee` and
+`structured_product_interest_received` count as interest, and only the exact
+`withdraw` type is a withdrawal (the old "withdraw" substring also matched
+withdraw requests/cancellations/fees). Any trans_type not listed in the
+constants near the top (e.g. currency exchange, secondary-market discounts,
+iuvoSAVE renewals with interest) is reported as unknown (log.warning +
+e-mail, see shared/flow_types.py) instead of being silently dropped.
+
 UPDATE 2026-09-07 (implemented after all - backward reconstruction,
 supersedes the "NOT IMPLEMENTED" finding below): forward-reconstructing
 `total_invested` (the live `balance_data["total"] - available_funds`
@@ -202,6 +212,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 log = logging.getLogger("iuvo_diversification")
 
 from shared.google_sheet import country_name_key, french_country_name, with_countries
+from shared.flow_types import report_unknown_flow_types
 
 ORIGINATORS_PAGE_URL = "https://iuvo-group.com/en/originators/"
 _ORIGINATOR_ROW_RE = re.compile(
@@ -251,15 +262,36 @@ REPORT_TIMEZONE = ZoneInfo("Europe/Paris")
 
 # Verified 2026-07-27 against the real `trans_type` filter dropdown's
 # option values and the account statement transaction rows' `value`
-# attributes (see module docstring).
-INTEREST_TRANS_TYPES = {"payment_interest", "payment_interest_buyback", "payment_interest_early"}
+# attributes (see module docstring). Dropdown re-audited live 2026-12-16
+# (35 values) - every value is either listed below or reported as unknown.
+# `structured_product_interest_received` = iuvoSAVE interest; `late_fee` =
+# late fees received on loans (income).
+INTEREST_TRANS_TYPES = {
+    "payment_interest", "payment_interest_buyback", "payment_interest_early",
+    "structured_product_interest_received", "late_fee",
+}
 BONUS_TRANS_TYPES = {"bonus"}
 # Verified live 2026-08-14 (full-history dump): a deposit shows up as
-# `value="deposit"` with a positive-turnover amount. No withdrawal has ever
-# happened on this test account - matched via a case-insensitive "withdraw"
-# substring as a forward-looking safety net, same convention used elsewhere
-# in this repo (e.g. Swaper's WITHDRAW*-type matching).
+# `value="deposit"` with a positive-turnover amount. Withdrawals are the
+# exact `withdraw` type (-921.53 seen live 2026-12-16); the other
+# `withdraw_*` types are requests/cancellations/fees, NOT withdrawals.
 DEPOSIT_TRANS_TYPES = {"deposit"}
+WITHDRAWAL_TRANS_TYPES = {"withdraw"}
+# Platform fees (negative turnover), never seen on this account yet.
+FEE_TRANS_TYPES = {
+    "withdraw_fee", "withdraw_request_fee", "withdraw_cancelled_fee", "withdraw_rejected_fee",
+    "secondary_market_sell_brokerage_fee", "structured_product_early_withdraw_fee",
+}
+# Capital moving between the wallet and loans/iuvoSAVE: no effect on the
+# account's total value, so not a return nor an external cashflow.
+CAPITAL_TRANS_TYPES = {
+    "payment_principal", "payment_principal_buyback", "payment_principal_early",
+    "primary_market_auto_invest", "primary_market_invest",
+    "secondary_market_invest", "secondary_market_sale",
+    "structured_product_contribution", "structured_product_investment", "structured_product_maturity",
+    "structured_product_early_withdraw", "structured_product_final_early_withdraw",
+    "reinvestment_invested_amount_only",
+}
 
 IUVO_EMAIL = os.environ.get("IUVO_EMAIL")
 IUVO_PASSWORD = os.environ.get("IUVO_PASSWORD")
@@ -596,6 +628,8 @@ def fetch_statement_summary(session: requests.Session, session_token: str, inves
     bonus_cashback_contest = 0.0
     deposits = 0.0
     withdrawals = 0.0
+    fees = 0.0
+    unknown_types: dict = {}
     for trans_type, amount_text in rows:
         amount = _parse_amount(amount_text)
         if amount is None:
@@ -606,8 +640,13 @@ def fetch_statement_summary(session: requests.Session, session_token: str, inves
             bonus_cashback_contest += amount
         elif trans_type in DEPOSIT_TRANS_TYPES:
             deposits += amount
-        elif "withdraw" in trans_type.lower():
+        elif trans_type in WITHDRAWAL_TRANS_TYPES:
             withdrawals += abs(amount)
+        elif trans_type in FEE_TRANS_TYPES:
+            fees += abs(amount)
+        elif trans_type not in CAPITAL_TRANS_TYPES:
+            unknown_types[trans_type] = f"{amount:+.2f} EUR sur {date_from} -> {date_to} - ignoré dans XIRR/rendement"
+    report_unknown_flow_types("Iuvo", unknown_types)
 
     result = {
         "gross_interest_received": round(gross_interest_received, 2),
@@ -616,6 +655,7 @@ def fetch_statement_summary(session: requests.Session, session_token: str, inves
         "bonus_cashback_contest": round(bonus_cashback_contest, 2),
         "deposits": round(deposits, 2),
         "withdrawals": round(withdrawals, 2),
+        "fees": round(fees, 2),
         "opening_balance": round(opening_balance or 0.0, 2),
         "closing_balance": round(closing_balance or 0.0, 2),
         # A range without any transaction row comes back with opening/closing = 0.0 (not the real wallet) -
@@ -740,7 +780,7 @@ def _invested_balance_at_month_end(monthly_summaries: dict, live_total: float, m
     if net_deposited_through < 0.005:
         return 0.0
     value_change_since = sum(
-        s["deposits"] - s["withdrawals"] + s["gross_interest_received"] + s["bonus_cashback_contest"]
+        s["deposits"] - s["withdrawals"] + s["gross_interest_received"] + s["bonus_cashback_contest"] - s.get("fees", 0.0)
         for k, s in monthly_summaries.items() if k > month_key
     )
     total_account_value = live_total - value_change_since
@@ -792,7 +832,7 @@ def fetch_daily_record(session: requests.Session, session_token: str, investor_a
     net_deposit = s["deposits"] - s["withdrawals"]
     return {
         "net_deposit": round(net_deposit, 2),
-        "value_change": round(net_deposit + s["gross_interest_received"] + s["bonus_cashback_contest"], 2),
+        "value_change": round(net_deposit + s["gross_interest_received"] + s["bonus_cashback_contest"] - s["fees"], 2),
         "wallet_open": s["opening_balance"] if s["has_rows"] else None,
         "wallet_close": s["closing_balance"] if s["has_rows"] else None,
     }
@@ -937,7 +977,7 @@ def run() -> None:
             # figure) - sidesteps ever needing a past outstanding-balance
             # history (see module docstring).
             value_change_since = sum(
-                s["deposits"] - s["withdrawals"] + s["gross_interest_received"] + s["bonus_cashback_contest"]
+                s["deposits"] - s["withdrawals"] + s["gross_interest_received"] + s["bonus_cashback_contest"] - s.get("fees", 0.0)
                 for k, s in monthly_summaries.items() if k > today_month_key
             )
             total_account_value = balance_data["total"] - value_change_since
@@ -978,6 +1018,7 @@ def run() -> None:
             )
 
             lifetime_bonus_total = sum(s["bonus_cashback_contest"] for s in monthly_summaries_as_of.values())
+            lifetime_fees_total = sum(s.get("fees", 0.0) for s in monthly_summaries_as_of.values())
             # XIRR Intérêts: lifetime net interest = lifetime gross
             # interest here (no withholding tax on Iuvo at all), summed
             # across every cached monthly summary. Actual waterfall call
@@ -1132,13 +1173,14 @@ def run() -> None:
         # (both brut % hardcoded 0.0, same reasoning as
         # taxes_xirr_contribution/frais_xirr_contribution above).
         monthly_bonus = (monthly_summaries_as_of.get(today_month_key) or {}).get("bonus_cashback_contest", 0.0)
+        monthly_fees = (monthly_summaries_as_of.get(today_month_key) or {}).get("fees", 0.0)
         avg_total_balance_month = avg_invested_prev_month + avg_non_invested_prev_month
         missed_earnings_month = cash_drag_brut_value * avg_total_balance_month
         monthly_yield_steps = [
             ("Intérêts brut %", monthly_gross_interest + missed_earnings_month),
             ("Cash drag brut %", -missed_earnings_month),
             ("Bonus brut %", monthly_bonus),
-            ("Frais brut %", 0.0),
+            ("Frais brut %", -monthly_fees),
             ("Taxes brut %", 0.0),
         ]
         monthly_yield_shares = compute_monthly_yield_shares(
@@ -1170,20 +1212,22 @@ def run() -> None:
 
         # Waterfall decomposition (switched from Shapley 2026-09-09,
         # see shared/xirr_waterfall.py's module docstring for why) -
-        # Taxes/Frais excluded from the steps (both hardcoded 0.0,
-        # Iuvo has no withholding-tax nor distinct fee transaction
-        # type at all, see module docstring). No withholding tax
+        # Taxes excluded from the steps (hardcoded 0.0, Iuvo has no
+        # withholding tax). No withholding tax
         # here, so lifetime_gross_interest already is the net figure.
+        # Fees (FEE_TRANS_TYPES) are a real, if never seen yet, step.
         steps = [
             ("XIRR Intérêts", lifetime_gross_interest + missed_earnings),
             ("XIRR Cash drag", -missed_earnings),
             ("XIRR Bonus", lifetime_bonus_total),
+            ("XIRR Frais", -lifetime_fees_total),
         ]
         waterfall_shares = compute_waterfall_xirr_shares(
             signed_cashflows[:-1], today_date, total_account_value, steps,
             log=log, log_context="Iuvo",
         )
         bonus_xirr_contribution = waterfall_shares.get("XIRR Bonus")
+        frais_xirr_contribution = waterfall_shares.get("XIRR Frais") or 0.0
         cash_drag_xirr_contribution = waterfall_shares.get("XIRR Cash drag")
         interest_xirr_contribution = waterfall_shares.get("XIRR Intérêts")
         log.info(

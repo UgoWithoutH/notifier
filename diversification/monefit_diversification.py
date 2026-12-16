@@ -138,6 +138,7 @@ from dotenv import load_dotenv
 
 from shared.google_sheet import fill_current_month_amounts, fill_current_month_bonus_breakdown, fill_geographic_repartition_amounts, fill_remaining_duration_amounts
 from shared.rate_sheet import fill_rate_amounts
+from shared.flow_types import report_unknown_flow_types
 from shared.remaining_duration import RateWeights, base_term_between, remaining_months_and_days
 from shared.report_date import get_report_now, is_current_month
 from shared.retry import retry_call
@@ -195,6 +196,11 @@ XIRR_CACHE_SCHEMA_VERSION = 3
 # account's real inception year (see _find_first_active_year()) - well
 # before Monefit SmartSaver existed, just a safety bound on the scan length.
 XIRR_HISTORY_FALLBACK_START_YEAR = 2015
+# account/summary fields that are read, or are a duplicate/sub-total of one that is.
+_HANDLED_SUMMARY_KEYS = {
+    "from", "to", "openingBalance", "closingBalance", "depositSum", "withdrawalSum", "interestIncome",
+    "bonus", "maturedVaults", "fees", "totalEarnings", "earnedInPeriod", "vaultEarnings", "taxableEarnings",
+}
 
 _HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
@@ -325,6 +331,14 @@ def fetch_statement_summary(session: requests.Session, start_date: date, end_dat
     `withdrawalSum`/`fees`/`openingBalance` - real fields, verified live
     2026-08-14 over a wide multi-year range (`depositSum=5000.00,
     withdrawalSum=38.42, fees=0`).
+
+    UPDATE 2026-12-16 (live audit): `earnedInPeriod` = interestIncome + bonus +
+    vaultEarnings exactly, and closing = opening + deposits - withdrawals +
+    earnedInPeriod - fees. Fields never seen non-zero (monthlyPayoutVaults,
+    pointsSum, forfeitedEarnings) or any new key, plus an `earnedInPeriod`
+    that no longer equals that sum, are reported (log.warning + e-mail, see
+    shared/flow_types.py) because the vault interest is derived as a residual
+    and would otherwise silently absorb them.
     """
     params = {"dateFrom": start_date.isoformat(), "dateTo": end_date.isoformat()}
     log_level = logging.DEBUG if quiet else logging.INFO
@@ -348,6 +362,18 @@ def fetch_statement_summary(session: requests.Session, start_date: date, end_dat
             return float(result.get(key) or 0.0)
         except (TypeError, ValueError):
             return 0.0
+
+    unknown_fields = {}
+    for key, value in result.items():
+        if key not in _HANDLED_SUMMARY_KEYS and abs(_raw(key)) >= 0.005:
+            unknown_fields[key] = f"{value} EUR sur {start_date} -> {end_date} - non pris en compte dans XIRR/rendement"
+    if "earnedInPeriod" in result:
+        unexplained = _raw("earnedInPeriod") - _raw("interestIncome") - _raw("bonus") - _raw("vaultEarnings")
+        if abs(unexplained) >= 0.02:
+            unknown_fields["earnedInPeriod (écart avec interestIncome+bonus+vaultEarnings)"] = (
+                f"{unexplained:.2f} EUR sur {start_date} -> {end_date}"
+            )
+    report_unknown_flow_types("Monefit", unknown_fields)
 
     # Vault interest accrues inside the vault balance and is absent from interestIncome/bonus -
     # derive it from the wealth change (maturities/payouts only move money between vaults and cash).

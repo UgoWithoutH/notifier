@@ -72,6 +72,11 @@ Data endpoints (all under api.nectaro.eu, `Authorization: Bearer` auth):
     PRINCIPAL, INTEREST, TAXATION (tax on interest), REWARD (bonus, gross),
     REWARD_TAXATION (tax on a REWARD, ~5%; a separate type, confirmed live
     2026-10-02).
+    UPDATE 2026-12-16: the API's type filter advertises 13 types; the 5 never
+    seen (SMART_REINVEST_PRINCIPAL, CORRECTION_IN/OUT, TRANSFER_IN/OUT) would
+    move cash without touching the XIRR/yield maths. Any type outside
+    KNOWN_TRANSACTION_TYPES is now reported (log.warning + e-mail, see
+    shared/flow_types.py) so it gets classified.
     `direction` is a clean, generic "IN credits the cash wallet, OUT
     debits it" scheme (confirmed against every observed type) - much
     simpler than Afranga's CSS-class-based direction-in/direction-out
@@ -145,6 +150,7 @@ from shared.google_sheet import (
     default_after_late_days,
 )
 from shared.rate_sheet import fill_rate_amounts
+from shared.flow_types import report_unknown_flow_types
 from shared.remaining_duration import BUYBACK_TRIGGER_DAYS, RateWeights, overdue_months_and_days, remaining_months_and_days
 from shared.report_date import get_report_date, is_current_month
 from shared.retry import retry_call
@@ -186,6 +192,13 @@ _HEADERS = {
 # `direction` field (read directly, never inferred from `type`) - this
 # list is informational/for reference only, not actually branched on.
 STATEMENT_PAGE_SIZE = 500
+
+# Every statement `type` seen live on the account or already handled by the
+# maths below; anything else is reported by run() (see shared/flow_types.py).
+KNOWN_TRANSACTION_TYPES = {
+    "DEPOSIT", "WITHDRAWAL", "INVESTMENT", "PRINCIPAL", "INTEREST",
+    "TAXATION", "REWARD", "REWARD_TAXATION",
+}
 
 # XIRR is a since-inception money-weighted return - this start date is
 # early enough to cover any real account's full history (Nectaro itself
@@ -675,6 +688,20 @@ def _parse_transaction_date(raw: str) -> date:
     return datetime.strptime(raw, "%d %b %Y %H:%M").date()
 
 
+def _report_unknown_transaction_types(transactions: list) -> None:
+    unknown_types: dict = {}
+    for t in transactions:
+        ttype = t.get("type")
+        if ttype not in KNOWN_TRANSACTION_TYPES:
+            entry = unknown_types.setdefault(ttype, [0, 0.0])
+            entry[0] += 1
+            entry[1] += t.get("amount") or 0.0
+    report_unknown_flow_types("Nectaro", {
+        k: f"{count} ligne(s), {total:.2f} EUR - compté comme simple mouvement de cash, hors XIRR/rendement"
+        for k, (count, total) in unknown_types.items()
+    })
+
+
 def _cash_delta(transaction: dict) -> float:
     """Signed delta to the uninvested cash wallet for one statement
     transaction - direction "IN" credits it, "OUT" debits it (a clean,
@@ -799,6 +826,8 @@ def run() -> None:
         log.exception("Failed to fetch the since-inception statement history - XIRR/Cash drag will not be updated.")
 
     if all_transactions is not None:
+        _report_unknown_transaction_types(all_transactions)
+
         cash_events = []
         invested_events = []
         for t in all_transactions:

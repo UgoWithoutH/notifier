@@ -226,6 +226,7 @@ from shared.google_sheet import (
     default_after_late_days,
 )
 from shared.rate_sheet import fill_rate_amounts
+from shared.flow_types import report_unknown_flow_types
 from shared.remaining_duration import (
     RateWeights,
     base_term_between,
@@ -848,11 +849,9 @@ def _outstanding_delta_for_entry(entry: dict) -> float:
     if ttype in (_OUTSTANDING_INVESTMENT_TYPE, _OUTSTANDING_PRINCIPAL_TYPE):
         return -_entry_amount(entry)
     if ttype not in (DEPOSIT_TYPE, WITHDRAWAL_TYPE, INTEREST_TYPE, BONUS_TYPE):
-        log.warning(
-            "Unrecognized transaction_type %r while reconstructing the invested-principal (outstanding) balance - "
-            "treating it as having NO effect on outstanding. Verify and classify it explicitly above if this "
-            "actually represents an investment or a principal repayment.",
-            ttype,
+        report_unknown_flow_types(
+            "Loanch",
+            {str(ttype): f"transaction_type, {_entry_amount(entry):.2f} EUR - sans effet supposé sur l'encours investi"},
         )
     return 0.0
 

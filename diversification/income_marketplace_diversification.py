@@ -79,6 +79,12 @@ Data endpoints (all under api.getincome.com, `Authorization: Bearer` auth):
       exists at all - `withholding_tax` is hardcoded 0.0 (a genuinely
       verified absence, not a placeholder - re-check with a wider date
       dump if a future run's diagnostics ever show tax being withheld).
+    UPDATE 2026-12-16: any account_type outside CASH_IN_TYPES/CASH_OUT_TYPES is
+    now reported (log.warning + e-mail, see shared/flow_types.py) rather than
+    only logged. Live re-check (full history): 2199026 "Withdrawals" (13 rows,
+    all negative) and 2199027 enforced-buyback principal (23 rows, all
+    positive) HAVE now been observed, confirming the sign assumptions above;
+    still only these 7 categories exist.
       PAGINATION GOTCHA (found live 2026-09-08): the trailing `{page}`
       path segment does NOT paginate safely past page 0 - requesting page
       1 returns a PDF blob (`%PDF-1.4...`) instead of a JSON "empty next
@@ -160,6 +166,7 @@ from shared.google_sheet import (
     french_country_name,
 )
 from shared.rate_sheet import fill_rate_amounts
+from shared.flow_types import report_unknown_flow_types
 from shared.remaining_duration import (
     BUYBACK_GRACE_DAYS,
     RateWeights,
@@ -764,7 +771,10 @@ def _cash_delta_for_type(account_type: str, amount: float) -> float:
     assumed negative" caveat."""
     if account_type in CASH_IN_TYPES or account_type in CASH_OUT_TYPES:
         return amount
-    log.warning("Unrecognized statement account_type %r - treated as a neutral (0) cash delta.", account_type)
+    report_unknown_flow_types(
+        "Income Marketplace",
+        {str(account_type): f"account_type, {amount:.2f} EUR - compté comme delta de cash nul, hors XIRR/rendement"},
+    )
     return 0.0
 
 

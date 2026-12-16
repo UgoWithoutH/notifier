@@ -65,11 +65,12 @@ reconstruct_outstanding()/compute_xirr_block_as_of() pattern: outstanding
 replaying every account-entries row's effect on invested principal
 (reconstruct_outstanding()/_outstanding_delta_for_entry()), and the
 terminal value is that reconstructed outstanding + the account-entries
-API's own closing_balance for that date. "XIRR Bonus" is DELIBERATELY
-still current-month-only - fetch_referral_bonus_earned() has no per-date
-breakdown (a single lifetime total), so it can't be reconstructed "as of"
-a past date without risking a wrong number - see
-compute_xirr_block_as_of()'s docstring.
+API's own closing_balance for that date. Updated 2026-12-16: the referral
+bonus now appears in account-entries as `REFER_FRIEND_BONUS` (+20 EUR on
+2026-11-23, a cash credit, not interest - the API's `earnedInterest`
+excludes it), so "XIRR Bonus" / "Bonus brut %" are computed from those dated
+ledger rows for any month, and the bonus page figure is only a fallback /
+cross-check.
 
 Added 2026-09-09: switched the XIRR Bonus/Cash drag/Intérêts shares from
 isolated counterfactuals (cancel ONE factor, XIRR_real - XIRR_without that
@@ -107,6 +108,7 @@ import requests
 from dotenv import load_dotenv
 
 from shared.duration_status_history import BUYBACK_WINDOW_DAYS
+from shared.flow_types import report_unknown_flow_types
 from shared.google_sheet import (
     buyback_days_for,
     country_name_key,
@@ -700,7 +702,49 @@ _CASH_CREDIT_TRANSACTION_TYPES = {
     "BUYBACK_PRINCIPAL", "BUYBACK_INTEREST", "EXTENSION_INTEREST",
     # Secondary-market sale of a loan share: cash comes back in (see _OUTSTANDING_DECREASE_TYPES).
     "INVESTMENT_SELL",
+    # Referral bonus credited to the wallet (seen 2026-11-23, +20 EUR).
+    "REFER_FRIEND_BONUS",
 }
+# Credits that are bonus income (not interest, not an external deposit).
+_BONUS_TRANSACTION_TYPES = {"REFER_FRIEND_BONUS"}
+
+
+def _bonus_in_range(entries: list, start_date, end_date) -> float:
+    """Sum of the bonus rows (see _BONUS_TRANSACTION_TYPES) booked in
+    [start_date, end_date] (`date` objects; `start_date=None` = since inception)."""
+    total = 0.0
+    for entry in entries:
+        if (entry.get("transactionType") or "").strip().upper() not in _BONUS_TRANSACTION_TYPES:
+            continue
+        try:
+            entry_date = datetime.strptime(entry["bookingDate"], "%Y-%m-%d").date()
+            amount = float(entry["amount"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if (start_date is None or entry_date >= start_date) and entry_date <= end_date:
+            total += abs(amount)
+    return total
+
+
+def _report_unknown_transaction_types(entries: list) -> None:
+    """Alert (log + e-mail) on transactionTypes the cash/outstanding/XIRR
+    classifiers above don't know - they would be silently treated as cash-neutral."""
+    known = _CASH_CREDIT_TRANSACTION_TYPES | _CASH_DEBIT_TRANSACTION_TYPES
+    unknown: dict = {}
+    for entry in entries:
+        transaction_type = (entry.get("transactionType") or "").strip()
+        upper = transaction_type.upper()
+        if not transaction_type or upper in known or "WITHDRAW" in upper:
+            continue
+        count, total = unknown.get(transaction_type, (0, 0.0))
+        try:
+            total += float(entry.get("amount") or 0.0)
+        except (TypeError, ValueError):
+            pass
+        unknown[transaction_type] = (count + 1, total)
+    report_unknown_flow_types("Swaper", {
+        t: f"{count} ligne(s), {total:+.2f} EUR - traité(s) comme neutres pour le cash" for t, (count, total) in unknown.items()
+    })
 
 
 def _cash_delta_for_entry(transaction_type: str, amount: float) -> float:
@@ -890,15 +934,10 @@ def fetch_referral_bonus_earned(page) -> float:
 
     IMPORTANT CAVEAT: unlike the interest/statement figures elsewhere in
     this file, this page shows a LIFETIME cumulative total ("Earned from
-    referral"), not a "this calendar month" figure - Swaper doesn't expose
-    a monthly breakdown for referral bonuses anywhere (no date filter on
-    this page, and referral-type transactions never appear in the
-    account-entries API regardless of date range). The lifetime total is
-    used as-is (currently 0.00 EUR - no referral has ever been credited on
-    this account), which is the best real data available; it will need
-    revisiting if/when a first referral bonus is ever earned, since this
-    total would then stay elevated in every subsequent month's report
-    rather than reflecting only that month's new bonus.
+    referral"), not a "this calendar month" figure. Since 2026-11-23 the
+    referral bonus also shows up in account-entries as `REFER_FRIEND_BONUS`
+    (dated), which run() now uses for the monthly/as-of bonus; this page
+    value is kept as the fallback and as a cross-check of the ledger.
     """
     log.info("Reading 'Earned from referral' off the Refer Friends bonus page...")
     read_script = """
@@ -1110,14 +1149,10 @@ def compute_xirr_block_as_of(page, all_entries: list, xirr_cashflow_entries: lis
     XIRR Cash drag/XIRR Intérêts are a 2-factor Shapley decomposition (see
     shared/xirr_shapley.py) - additive by construction.
 
-    "XIRR Bonus" is DELIBERATELY OMITTED here (unlike every other
-    platform's backfill support) - fetch_referral_bonus_earned() has NO
-    date breakdown at all (a single lifetime cumulative total, see that
-    function's own docstring) - reusing TODAY's lifetime value for a past
-    end_date would silently include any bonus earned AFTER end_date, which
-    could misrepresent that month's real XIRR Bonus share once a real
-    referral bonus is ever earned (currently 0.00 EUR on this account, so
-    harmless today, but not safe to generalize). "XIRR Taxes" and "XIRR
+    Bonus ("Bonus brut %" / "XIRR Bonus") comes from the ledger's own
+    REFER_FRIEND_BONUS rows (see _BONUS_TRANSACTION_TYPES), which are dated -
+    so, unlike the lifetime-only fetch_referral_bonus_earned() page figure,
+    it is correct for any past end_date. "XIRR Taxes" and "XIRR
     Frais" are both hardcoded 0.0 (Swaper has never had any withholding
     tax nor a distinct fee concept, same as the live/current-month path).
 
@@ -1215,17 +1250,15 @@ def compute_xirr_block_as_of(page, all_entries: list, xirr_cashflow_entries: lis
         # since-inception XIRR waterfall below. See
         # shared/monthly_yield_waterfall.py's module docstring for why
         # this is a plain division (no IRR-solving needed). "Bonus brut
-        # %" is hardcoded 0.0 here (same reasoning as "XIRR Bonus" being
-        # omitted from the backfill steps above - fetch_referral_bonus_
-        # earned() has no date breakdown at all, currently 0.00 EUR on
-        # this account). Swaper has no withholding-tax or distinct
+        # %" is the ledger's bonus rows (REFER_FRIEND_BONUS) booked this month.
+        # Swaper has no withholding-tax or distinct
         # platform-fee concept (both brut % hardcoded 0.0 too).
         avg_total_balance_month = avg_invested_month + avg_non_invested_month
         missed_earnings_month = result["Cash drag brut"] * avg_total_balance_month
         monthly_yield_steps = [
             ("Intérêts brut %", month_statement_totals["earned_interest"] + missed_earnings_month),
             ("Cash drag brut %", -missed_earnings_month),
-            ("Bonus brut %", 0.0),
+            ("Bonus brut %", _bonus_in_range(all_entries, month_start_date, end_date)),
             ("Frais brut %", 0.0),
             ("Taxes brut %", 0.0),
         ]
@@ -1263,13 +1296,14 @@ def compute_xirr_block_as_of(page, all_entries: list, xirr_cashflow_entries: lis
     lifetime_gross_interest = lifetime_statement_totals_as_of["earned_interest"]
 
     # Waterfall decomposition (switched from Shapley 2026-09-09, see
-    # shared/xirr_waterfall.py's module docstring for why) - only 2 steps
-    # here (no Bonus, deliberately excluded for backfilled months - see
-    # this function's own docstring; no Taxes/Frais, hardcoded 0.0 above -
-    # Swaper has neither withholding tax nor a distinct fee concept).
+    # shared/xirr_waterfall.py's module docstring for why) - Bonus comes from
+    # the ledger's REFER_FRIEND_BONUS rows up to end_date; no Taxes/Frais,
+    # hardcoded 0.0 above - Swaper has neither withholding tax nor a
+    # distinct fee concept.
     steps = [
         ("XIRR Intérêts", lifetime_gross_interest + missed_earnings),
         ("XIRR Cash drag", -missed_earnings),
+        ("XIRR Bonus", _bonus_in_range(all_entries, None, end_date)),
     ]
     waterfall_shares = compute_waterfall_xirr_shares(
         base_cashflows, end_date, total_value_as_of, steps,
@@ -1379,7 +1413,7 @@ def run(headless: bool = True) -> None:
         try:
             log.info("Fetching the since-inception XIRR cashflows + all account entries (cached where possible)...")
             xirr_cashflow_entries, all_account_entries = get_cached_account_cashflows(page, today_date)
-
+            _report_unknown_transaction_types(all_account_entries)
             if current_month:
                 funding_dates = [
                     e["date"] for e in xirr_cashflow_entries
@@ -1431,7 +1465,24 @@ def run(headless: bool = True) -> None:
         log.info("  %s: %.2f EUR", o["originator"], o["outstanding"])
 
     log.info("This month's Interest Received: %.2f EUR", interest_received)
-    log.info("Referral bonus earned (lifetime total): %.2f EUR", referral_bonus_earned)
+    log.info("Referral bonus earned (lifetime total, from the bonus page): %.2f EUR", referral_bonus_earned)
+
+    # The ledger (REFER_FRIEND_BONUS rows) is dated, so it gives this month's
+    # bonus and the lifetime bonus as of the report date; the bonus page
+    # (lifetime only) is the fallback if the ledger couldn't be fetched.
+    month_bonus_earned = referral_bonus_earned
+    lifetime_bonus_earned = referral_bonus_earned
+    if all_account_entries is not None:
+        bonus_end_date = get_report_now(REPORT_TIMEZONE).date()
+        month_bonus_earned = _bonus_in_range(all_account_entries, bonus_end_date.replace(day=1), bonus_end_date)
+        lifetime_bonus_earned = _bonus_in_range(all_account_entries, None, bonus_end_date)
+        if current_month and abs(lifetime_bonus_earned - referral_bonus_earned) > 0.01:
+            log.warning(
+                "Lifetime referral bonus differs between the ledger (%.2f EUR) and the bonus page (%.2f EUR) - "
+                "a bonus type may be missing from _BONUS_TRANSACTION_TYPES.",
+                lifetime_bonus_earned, referral_bonus_earned,
+            )
+        log.info("Bonus from the ledger: %.2f EUR this month, %.2f EUR lifetime.", month_bonus_earned, lifetime_bonus_earned)
 
     # Swaper's account-entries API has no gross/net/withholding-tax
     # breakdown (unlike Afranga/Bienpreter) - interest_received is mapped to
@@ -1455,7 +1506,7 @@ def run(headless: bool = True) -> None:
         "gross_interest_received": interest_received,
         "net_interest_received": interest_received,
         "withholding_tax": 0.0,
-        "bonus_cashback_contest": referral_bonus_earned,
+        "bonus_cashback_contest": month_bonus_earned,
         "interest_received": interest_received,
     }
 
@@ -1502,9 +1553,10 @@ def run(headless: bool = True) -> None:
     elif not current_month and xirr_backfill_block is not None:
         # Backfilled (past) month: xirr_backfill_block was already computed
         # above (inside the Playwright session) by compute_xirr_block_as_of() -
-        # just read the values out of it here. "XIRR Bonus" is deliberately
-        # never set for a backfilled month (see that function's docstring).
+        # just read the values out of it here ("XIRR Bonus" comes from the
+        # ledger's dated bonus rows, see that function's docstring).
         xirr_value = xirr_backfill_block.get("XIRR")
+        bonus_xirr_contribution = xirr_backfill_block.get("XIRR Bonus")
         if xirr_value is None:
             log.warning("Could not compute XIRR as of the report date from the reconstructed cashflows.")
 
@@ -1631,18 +1683,16 @@ def run(headless: bool = True) -> None:
         # since-inception XIRR waterfall below. See
         # shared/monthly_yield_waterfall.py's module docstring for why
         # this is a plain division (no IRR-solving needed). "Bonus brut
-        # %" is hardcoded 0.0 (referral_bonus_earned is a LIFETIME
-        # cumulative total with no monthly breakdown available, see
-        # fetch_referral_bonus_earned()'s own docstring - using it here
-        # would wildly overstate this single month's bonus). Swaper has
-        # no withholding-tax or distinct platform-fee concept (both brut
+        # %" is the ledger's bonus (REFER_FRIEND_BONUS) booked this month
+        # (month_bonus_earned) - not the lifetime page figure. Swaper has
+        # no withholding-tax or distinct fee concept (both brut
         # % hardcoded 0.0 too).
         avg_total_balance_month = avg_invested_prev_month + avg_non_invested_prev_month
         missed_earnings_month = cash_drag_brut_value * avg_total_balance_month
         monthly_yield_steps = [
             ("Intérêts brut %", interest_received + missed_earnings_month),
             ("Cash drag brut %", -missed_earnings_month),
-            ("Bonus brut %", 0.0),
+            ("Bonus brut %", month_bonus_earned),
             ("Frais brut %", 0.0),
             ("Taxes brut %", 0.0),
         ]
@@ -1699,7 +1749,7 @@ def run(headless: bool = True) -> None:
                     steps = [
                         ("XIRR Intérêts", lifetime_gross_interest + missed_earnings),
                         ("XIRR Cash drag", -missed_earnings),
-                        ("XIRR Bonus", referral_bonus_earned),
+                        ("XIRR Bonus", lifetime_bonus_earned),
                     ]
                     waterfall_shares = compute_waterfall_xirr_shares(
                         signed_cashflows[:-1], today_date, total_account_value, steps,
@@ -1737,7 +1787,7 @@ def run(headless: bool = True) -> None:
     # Taxes/Frais") for this new value to actually land somewhere - this
     # script fills an existing row by label, it doesn't insert new
     # labelled rows into this block.
-    bonus_breakdown = {"Bonus": referral_bonus_earned}
+    bonus_breakdown = {"Bonus": month_bonus_earned}
     if xirr_value is not None:
         bonus_breakdown["XIRR"] = xirr_value
     if rendement_brut_value is not None:

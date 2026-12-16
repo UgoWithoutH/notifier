@@ -191,6 +191,7 @@ from shared.google_sheet import (
     default_after_late_days,
 )
 from shared.rate_sheet import fill_rate_amounts
+from shared.flow_types import report_unknown_flow_types
 from shared.remaining_duration import RateWeights, base_term_between, base_term_from_days, overdue_months_and_days, remaining_months_and_days
 from shared.report_date import get_report_now, is_current_month
 from shared.retry import retry_call
@@ -731,11 +732,9 @@ def _outstanding_delta_for_entry(entry: dict) -> float:
     if details in _OUTSTANDING_AFFECTING_DETAILS:
         return -_entry_amount(entry)
     if details not in _KNOWN_TRANSACTION_DETAILS:
-        log.warning(
-            "Unrecognized transaction 'details' value %r while reconstructing the invested-principal (outstanding) "
-            "balance - treating it as having NO effect on outstanding. Verify and classify it explicitly above if "
-            "this actually represents an investment or a principal repayment.",
-            details,
+        report_unknown_flow_types(
+            "PeerBerry",
+            {str(details): f"details, {_entry_amount(entry):.2f} EUR - sans effet supposé sur l'encours investi"},
         )
     return 0.0
 

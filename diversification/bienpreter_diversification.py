@@ -193,6 +193,16 @@ single "XIRR Taxes/Frais" share into "XIRR Taxes" (withholding tax, i.e.
 concept distinct from withholding tax (no such operation type was ever
 observed on this account), so "XIRR Frais" is hardcoded to 0.0, not
 computed via Shapley. Note "XIRR Cash drag" here is the LIFETIME (since-
+
+UPDATE 2026-12-16 (live audit of the 964 operations): the real labels are
+"Dépôt de fonds", "Retrait de fonds", "Bonus", "Prélèvements fiscaux",
+"Remboursement mensuel/anticipé total/anticipé partiel", "Intention de prêt
+acceptée" (not "Investissement"), "Rétractation de l'intention de prêt" and
+"Vente de prêt" (CASH_FLOW_LABELS/REALLOCATION_LABELS). Any other label is
+reported (log.warning + e-mail, see shared/flow_types.py) instead of being
+silently ignored, and so is a current-month repayment with cents but without
+the "Capital remboursé / Intérêts remboursés" panel (16 such rows, ~1.7 EUR
+of interest missing, no way to split them). Note "XIRR Cash drag" here is the LIFETIME (since-
 inception) share, distinct from the plain monthly "Cash drag" row above,
 which is unchanged.
 
@@ -233,6 +243,7 @@ from shared.report_date import get_report_now, is_current_month
 from shared.retry import retry_call
 from shared.session_cache import get_or_refresh_session, save_session_state
 from shared.notifier import send_bienpreter_geo_issues_email
+from shared.flow_types import report_unknown_flow_types
 from shared.state import load_state, save_state
 from shared.weighted_average import INVESTED_BALANCE_LABEL, NON_INVESTED_BALANCE_LABEL, compute_time_weighted_average
 from shared.monthly_yield_waterfall import compute_monthly_yield_shares
@@ -1104,6 +1115,53 @@ def _balance_as_of(rows: list, as_of_date: date) -> float:
     return balance
 
 
+# Operation labels seen on /u/operations (audited live 2026-12-16, 964 rows). Cash-flow/earnings labels move the
+# TOTAL account value (see _total_account_value_delta_for_row()); the others are cash <-> invested-capital
+# reallocations, net zero on the total. Any "Remboursement ..." label is a repayment (interest panel parsed
+# in _fetch_operations_page()). Anything else is reported as an unknown flow type.
+CASH_FLOW_LABELS = {"Dépôt de fonds", "Retrait de fonds", "Bonus", "Prélèvements fiscaux"}
+REALLOCATION_LABELS = {"Intention de prêt acceptée", "Rétractation de l'intention de prêt", "Vente de prêt"}
+
+
+def _is_known_operation_label(label: str) -> bool:
+    label = html.unescape(label or "")
+    return label in CASH_FLOW_LABELS or label in REALLOCATION_LABELS or label.startswith("Remboursement")
+
+
+def _report_unknown_operation_labels(rows: list) -> None:
+    """Alert (log + e-mail) on operation labels that are not classified above: their effect on the total
+    account value is unknown, so they are ignored in the XIRR/yield figures."""
+    unknown: dict = {}
+    for row in rows or []:
+        label = html.unescape(row.get("label") or "")
+        if not label or _is_known_operation_label(label):
+            continue
+        amount = _parse_amount(row.get("amountText")) or 0.0
+        count, total, _ = unknown.get(label, (0, 0.0, None))
+        unknown[label] = (count + 1, total + amount, row.get("date"))
+    report_unknown_flow_types(
+        "Bienprêter",
+        {label: f"{count} ligne(s), {total:+.2f} EUR, dernière le {last} - ignoré dans XIRR/rendement" for label, (count, total, last) in unknown.items()},
+    )
+
+
+def _report_repayments_without_details(rows: list) -> None:
+    """Some repayment rows have no 'Capital remboursé / Intérêts remboursés' panel (live audit 2026-12-16: 16 of
+    592 repayments, ~1.7 EUR of interest missing from the gross-interest/XIRR totals, no way to split them), so
+    a repayment with cents and no panel (a whole-euro one is a pure capital row) is reported."""
+    missing = [
+        row for row in rows or []
+        if (row.get("label") or "").startswith("Remboursement") and not row.get("interestTexts")
+        and (amount := abs(_parse_amount(row.get("amountText")) or 0.0)) and abs(amount - round(amount)) > 0.005
+    ]
+    if missing:
+        total = sum(abs(_parse_amount(r.get("amountText")) or 0.0) for r in missing)
+        report_unknown_flow_types(
+            "Bienprêter",
+            {"Remboursement sans détail capital/intérêts": f"{len(missing)} ligne(s), {total:.2f} EUR - intérêts éventuels non comptés (sans panel de détail)"},
+        )
+
+
 def _total_account_value_delta_for_row(row: dict) -> float:
     """Signed change in TOTAL account value (solde disponible + capital à
     recevoir) caused by a single /u/operations row - real external
@@ -1196,6 +1254,7 @@ def fetch_current_month_interest_totals(session: requests.Session) -> dict:
     end_date = now.strftime("%Y-%m-%d")
 
     rows = fetch_all_operations(session, start_date, end_date)
+    _report_repayments_without_details(rows)
 
     gross_interest_received = 0.0
     withholding_tax = 0.0
@@ -1310,6 +1369,8 @@ def run() -> None:
     except Exception:
         log.exception("Failed to fetch the operations history - XIRR/Cash drag will not be updated.")
         all_operations = None
+
+    _report_unknown_operation_labels(all_operations)
 
     total_invested = balances["capital_to_receive"]
     avg_invested_balance = None

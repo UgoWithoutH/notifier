@@ -1,4 +1,4 @@
-﻿"""Bricks (app.bricks.co) portfolio balance fetcher.
+"""Bricks (app.bricks.co) portfolio balance fetcher.
 
 Same family as bienpreter_diversification.py / monefit_diversification.py:
 Bricks is a French real-estate crowdfunding platform (immobilier), not
@@ -149,6 +149,10 @@ with BRICKS_EMAIL/PASSWORD) while opening the "Mon solde" ("wallet") page:
         _wallet_balance_as_of()/compute_average_idle_cash() below simply
         sum `value` for every CONFIRMED row regardless of kind.
 
+    Live re-check 2026-12-16 (390 rows): every kind above, and no other, is
+    present. A confirmed row of any other kind is now reported
+    (_report_unknown_kinds: log.warning + e-mail, see shared/flow_types.py).
+
     Because the ledger is fetched back to account inception (like
     Loanch), reconstruct_outstanding()/_wallet_balance_as_of() start
     accumulating from a true 0, and - UNLIKE every other platform in this
@@ -225,6 +229,7 @@ except ModuleNotFoundError:
     from shared.report_date import get_report_now, is_current_month
 
 from shared.rate_sheet import fill_rate_amounts
+from shared.flow_types import report_unknown_flow_types
 from shared.remaining_duration import RateWeights, overdue_months_and_days, remaining_months_and_days
 from shared.session_cache import get_or_refresh_session
 from shared.state import load_state, save_state
@@ -269,6 +274,9 @@ LEDGER_RECONCILIATION_TOLERANCE_EUR = 1.0
 _INTEREST_KIND = "recurring_revenue"
 _TAX_KIND = "withholding_tax"
 _BONUS_KINDS = {"boosted_balance_gain", "refer_referee"}
+_KNOWN_KINDS = (
+    _DEPOSIT_KINDS | {_WITHDRAWAL_KIND, _INTEREST_KIND, _TAX_KIND} | _OUTSTANDING_KINDS | _REFUND_KINDS | _BONUS_KINDS
+)
 # Sentinel "since the dawn of time" start date for lifetime/since-inception
 # range sums below - the ledger itself never has anything before account
 # inception, so this is just a convenient lower bound.
@@ -722,6 +730,23 @@ def _entry_value(entry: dict) -> float:
         return 0.0
 
 
+def _report_unknown_kinds(all_entries: list) -> None:
+    """Confirmed ledger rows whose `kind` no calculation above knows: their value still moves the
+    reconstructed wallet balance, but they are not counted as interest, tax, bonus or capital."""
+    unknown = {}
+    for entry in all_entries:
+        kind = entry.get("kind")
+        if entry.get("status") != "confirmed" or kind in _KNOWN_KINDS:
+            continue
+        stats = unknown.setdefault(kind, [0, 0.0])
+        stats[0] += 1
+        stats[1] += _entry_value(entry)
+    report_unknown_flow_types("Bricks", {
+        k: f"{count} ligne(s), {total:.2f} EUR - compté dans le cash mais ni intérêts/taxes/bonus ni capital"
+        for k, (count, total) in unknown.items()
+    })
+
+
 def _is_confirmed(entry: dict) -> bool:
     return entry.get("status") == "confirmed" and entry.get("kind") not in _REFUND_KINDS
 
@@ -1118,6 +1143,7 @@ def run() -> None:
     avg_invested_balance = None
     avg_non_invested_balance = None
     if all_entries is not None:
+        _report_unknown_kinds(all_entries)
         month_start_date = today_date.replace(day=1)
         avg_invested_balance, avg_non_invested_balance = compute_average_balances(
             all_entries, month_start_date, today_date,

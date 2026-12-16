@@ -177,6 +177,7 @@ from shared.google_sheet import (
     with_countries,
 )
 from shared.rate_sheet import fill_rate_amounts
+from shared.flow_types import report_unknown_flow_types
 from shared.remaining_duration import (
     RateWeights,
     base_term_between,
@@ -229,6 +230,13 @@ DAILY_STATE_FILE = Path(__file__).parent / "lendermarket_daily_state.json"
 # account's real inception year (see _find_first_active_year()) - well
 # before Lendermarket existed, just a safety bound on the scan length.
 XIRR_HISTORY_FALLBACK_START_YEAR = 2015
+# Summary "...Amount" fields read by fetch_statement_summary(); any other
+# non-zero one (e.g. investorMigrationAmount, 0.00 today) is reported.
+_HANDLED_SUMMARY_KEYS = {
+    "investorDepositsAmount", "investorInvestmentAmount", "investorReceivedPrincipalAmount",
+    "investorReceivedInterestsAmount", "investorReceivedDelayedInterestsAmount",
+    "investorWithdrawalsAmount", "investorBonusesAmount", "investorFeeAmount",
+}
 
 
 def fetch_investments(session: requests.Session, investor_id: str) -> list:
@@ -492,6 +500,11 @@ def fetch_statement_summary(session: requests.Session, investor_id: str, start_d
                      "investorReceivedInterestsAmount": "161.79", "investorReceivedDelayedInterestsAmount": "13.48",
                      "investorWithdrawalsAmount": "0.00", "investorBonusesAmount": "17.00",
                      "investorFeeAmount": "0.00", "closingBalance": "8.05", ...}}
+
+    UPDATE 2026-12-16: the live payload also carries "investorMigrationAmount"
+    (0.00 so far), never read before. Any "...Amount" field outside
+    _HANDLED_SUMMARY_KEYS that is non-zero is now reported (log.warning +
+    e-mail, see shared/flow_types.py).
     """
     start_str = start_date.strftime("%Y-%m-%d")
     end_str = end_date.strftime("%Y-%m-%d")
@@ -519,6 +532,11 @@ def fetch_statement_summary(session: requests.Session, investor_id: str, start_d
             return 0.0
 
     interest_received = _amount("investorReceivedInterestsAmount") + _amount("investorReceivedDelayedInterestsAmount")
+    unknown_amounts = {}
+    for key in data:
+        if key.endswith("Amount") and key not in _HANDLED_SUMMARY_KEYS and abs(_amount(key)) >= 0.005:
+            unknown_amounts[key] = f"{data.get(key)} EUR sur {start_str} -> {end_str} - ignoré dans XIRR/rendement"
+    report_unknown_flow_types("Lendermarket", unknown_amounts)
     bonuses = _amount("investorBonusesAmount")
     fees = _amount("investorFeeAmount")
     opening_balance = _amount("openingBalance")

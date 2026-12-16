@@ -126,6 +126,13 @@ after it (see run()).
     `amount` is used as-is, since every type observed so far follows this
     same signed-amount convention) - logged for visibility only.
 
+    UPDATE 2026-12-16 (live audit, 83 rows): types seen are DEPOSIT, WITHDRAWAL,
+    INTEREST_REPAYMENT, INTEREST_BOOST_REPAYMENT, AFFILIATE, CASHBACK, TAX,
+    SUBSCRIPTION, INVESTMENT (KNOWN_TRANSACTION_TYPES). Any other type, and any
+    non-zero summary fee/principal/coupon field that the code never reads
+    (_UNREAD_SUMMARY_KEYS), is now reported (log.warning + e-mail, see
+    shared/flow_types.py).
+
 Added 2026-09-09: switched the XIRR Bonus/Cash drag/Taxes/Intérêts shares
 from isolated counterfactuals (cancel ONE factor, XIRR_real - XIRR_without
 that factor) to a proper Shapley-value decomposition (see
@@ -178,6 +185,7 @@ from shared.google_sheet import (
     with_countries,
 )
 from shared.rate_sheet import fill_rate_amounts
+from shared.flow_types import report_unknown_flow_types
 from shared.remaining_duration import (
     RateWeights,
     base_term_between,
@@ -234,6 +242,17 @@ XIRR_CACHE_SCHEMA_VERSION = 2
 XIRR_CASHFLOWS_STATE_DEFAULT = {"transactions": [], "last_fetched_date": None, "schema_version": None}
 # Rows can be posted days after their own date, so re-fetch this many days before the cache frontier.
 XIRR_CACHE_OVERLAP_DAYS = 30
+
+# Every transaction type seen live (see module docstring); anything else is reported by run().
+KNOWN_TRANSACTION_TYPES = {
+    "DEPOSIT", "WITHDRAWAL", "INTEREST_REPAYMENT", "INTEREST_BOOST_REPAYMENT", "AFFILIATE",
+    "CASHBACK", "TAX", "SUBSCRIPTION", "INVESTMENT",
+}
+# transactions-summary fields never read by the code (all 0 on the real account).
+_UNREAD_SUMMARY_KEYS = (
+    "totalFeeDeb", "premiumServiceFee", "totalPremiumServiceFee", "totalLoyaltyDebs",
+    "couponEur", "couponRemovalEur", "principal", "totalBuybackRepaidEur", "debsSoldEur", "debsBoughtEur",
+)
 
 
 def login(session: requests.Session) -> str:
@@ -529,7 +548,35 @@ def fetch_transactions_summary(session: requests.Session, headers: dict, start_d
         }
     r = session.post(TRANSACTIONS_SUMMARY_URL, json=body, headers=headers, timeout=20)
     r.raise_for_status()
-    return r.json()
+    summary = r.json()
+    _report_unreadable_summary_fields(summary)
+    return summary
+
+
+def _report_unreadable_summary_fields(summary: dict) -> None:
+    unknown = {}
+    for key in _UNREAD_SUMMARY_KEYS:
+        try:
+            value = float(summary.get(key) or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if abs(value) >= 0.005:
+            unknown[key] = f"{value:.2f} EUR dans le résumé des transactions - non pris en compte dans XIRR/rendement"
+    report_unknown_flow_types("Debitum", unknown)
+
+
+def _report_unknown_transaction_types(transactions: list) -> None:
+    unknown = {}
+    for t in transactions:
+        ttype = t.get("transactionType")
+        if ttype not in KNOWN_TRANSACTION_TYPES:
+            entry = unknown.setdefault(ttype, [0, 0.0])
+            entry[0] += 1
+            entry[1] += t.get("amount") or 0.0
+    report_unknown_flow_types("Debitum", {
+        k: f"{count} ligne(s), {total:.2f} EUR - montant compté tel quel dans le cash, hors XIRR/rendement"
+        for k, (count, total) in unknown.items()
+    })
 
 
 def _fetch_all_transactions_page(session: requests.Session, headers: dict, start_date: date, end_date: date, page: int) -> dict:
@@ -758,6 +805,7 @@ def run() -> None:
         log.exception("Failed to fetch the since-inception transaction history - XIRR/Cash drag will not be updated.")
 
     if all_transactions is not None:
+        _report_unknown_transaction_types(all_transactions)
         # The summary's totalTax covers interest AND bonus tax - split them.
         month_bonus_tax = _bonus_tax_for_period(all_transactions, month_start_date, today_date)
         month_interest_tax = amounts["withholding_tax"] - month_bonus_tax

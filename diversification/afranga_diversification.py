@@ -1,4 +1,4 @@
-﻿"""Afranga portfolio diversification (by loan originator) fetcher.
+"""Afranga portfolio diversification (by loan originator) fetcher.
 
 Logs into afranga.com via pure HTTP (email/password + a single-field Google
 Authenticator TOTP code, form-urlencoded POSTs against a Laravel CSRF `_token`
@@ -122,6 +122,12 @@ Frais" is hardcoded to 0.0 here, not computed via Shapley. Note "XIRR Cash
 drag" here is the LIFETIME (since-inception) share, distinct from the
 plain monthly "Cash drag" row above, which is unchanged.
 
+UPDATE 2026-12-16 (live audit, 110 Details rows + the lifetime summary):
+every label seen is classified (see _OUTSTANDING_NEUTRAL_LABELS and
+_SUMMARY_NEUTRAL_LABELS). A Details or Transaction Summary label that is not
+(e.g. "Cancellation fee", a fee, a new bonus type) is now reported (log.warning
++ e-mail, see shared/flow_types.py) instead of being silently dropped.
+
 Required env vars:
     AFRANGA_EMAIL, AFRANGA_PASSWORD    -> Afranga account credentials
 Optional:
@@ -162,6 +168,7 @@ from shared.google_sheet import (
     with_countries,
 )
 from shared.rate_sheet import fill_rate_amounts
+from shared.flow_types import report_unknown_flow_types
 from shared.html_forms import extract_hidden_inputs
 from shared.remaining_duration import (
     RateWeights,
@@ -649,6 +656,7 @@ def fetch_statement_totals(session: requests.Session, start_date: date, end_date
     opening_balance = 0.0
     closing_balance = 0.0
     bonus_total = 0.0
+    unknown_labels: dict = {}
     for row in parsed_rows:
         label = row.get("label") or ""
         if label.startswith("Gross interest received"):
@@ -663,6 +671,9 @@ def fetch_statement_totals(session: requests.Session, start_date: date, end_date
             closing_balance = _parse_amount(row.get("value"))
         elif label in ("Bonus received", "Cashback bonus", "Registration Bonus"):
             bonus_total += _parse_amount(row.get("value"))
+        elif label not in _SUMMARY_NEUTRAL_LABELS and abs(_parse_amount(row.get("value"))) >= 0.005:
+            unknown_labels[label] = f"{row.get('value')} sur {start_date} -> {end_date} - ignoré dans XIRR/rendement"
+    report_unknown_flow_types("Afranga", unknown_labels)
 
     log.info(
         "Parsed statement totals: gross_interest_received=%.2f, withholding_tax=%.2f, "
@@ -976,6 +987,12 @@ _OUTSTANDING_NEUTRAL_LABELS = {
     "Interest received", "Interest received from early repayment", "Bonus received", "Cashback bonus",
     "Registration Bonus",
 }
+# Summary-panel labels (after stripping the "(net ...)" suffix) that only move
+# capital or cash and therefore don't enter the interest/tax/bonus totals.
+_SUMMARY_NEUTRAL_LABELS = {
+    "Deposited funds", "Withdrawn funds", "Investments in loans", "Secondary market sales",
+    "Principal received", "Principal received from early repayment",
+}
 
 
 def _outstanding_delta_for_label(label: str, net_amount: float) -> float:
@@ -1012,12 +1029,9 @@ def _outstanding_delta_for_label(label: str, net_amount: float) -> float:
         return -abs(net_amount or 0.0)
     if label in _OUTSTANDING_NEUTRAL_LABELS:
         return 0.0
-    log.warning(
-        "Unrecognized transaction label %r while reconstructing the invested-principal (outstanding) balance - "
-        "treating it as having NO effect on outstanding. If this label actually represents an investment or a "
-        "repayment/refund of principal, any outstanding reconstruction (and XIRR computed from it for a past "
-        "date) covering a period containing this row will be WRONG - verify and classify it explicitly above.",
-        label,
+    report_unknown_flow_types(
+        "Afranga",
+        {label: f"ligne du détail du relevé, {net_amount} EUR - sans effet supposé sur l'encours investi"},
     )
     return 0.0
 

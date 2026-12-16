@@ -177,8 +177,10 @@ Corrected 2026-09-09: the "unclassified" catch-all (any future/
 unrecognized label) used to be folded into "XIRR Taxes" - dropped, since
 that's not a confirmed real tax and mislabelling it as one is incorrect.
 It has never been non-zero on this account; if it ever is, `run()` now
-just logs a warning (lifetime_unclassified) instead of silently
-attributing it to Taxes.
+reports each such label (log.warning + e-mail via
+_report_unclassified_labels(), see shared/flow_types.py) instead of silently
+attributing it to Taxes. Live re-check 2026-12-16 (244 rows): only the 7
+known labels are present.
 
 run() accepts an optional pre-built `requests.Session` (see
 lande_get_session.py) for a one-shot "log in by hand, then let this take
@@ -215,6 +217,7 @@ from shared.google_sheet import (
     fill_remaining_duration_amounts,
 )
 from shared.rate_sheet import fill_rate_amounts
+from shared.flow_types import report_unknown_flow_types
 from shared.remaining_duration import RateWeights, base_term_from_days, overdue_months_and_days, remaining_months_and_days
 from shared.report_date import get_report_date, is_current_month
 from shared.retry import retry_call
@@ -434,6 +437,22 @@ def _is_known_internal_movement(label: str) -> bool:
     compute_average_idle_cash(), never external cashflows for XIRR."""
     l = label.lower()
     return "principal" in l or "investissement" in l
+
+
+def _report_unclassified_labels(entries: list) -> None:
+    unknown = {}
+    for e in entries:
+        label = e["label"]
+        if (_is_interest(label) or _is_deposit(label) or _is_withdrawal(label) or _is_bonus(label)
+                or _is_known_internal_movement(label)):
+            continue
+        stats = unknown.setdefault(label, [0, 0.0])
+        stats[0] += 1
+        stats[1] += e["amount"]
+    report_unknown_flow_types("Lande", {
+        k: f"{count} ligne(s), {total:.2f} EUR - non attribué à un poste XIRR/rendement"
+        for k, (count, total) in unknown.items()
+    })
 
 
 def compute_average_idle_cash(entries: list, start_date, end_date) -> float:
@@ -1020,16 +1039,7 @@ def run(session: requests.Session | None = None) -> None:
             # module docstring).
             if since_inception_date is not None:
                 lifetime_interest = sum(e["amount"] for e in all_entries if _is_interest(e["label"]))
-
-                def _is_classified(label: str) -> bool:
-                    return _is_interest(label) or _is_deposit(label) or _is_withdrawal(label) or _is_bonus(label) or _is_known_internal_movement(label)
-
-                lifetime_unclassified = sum(e["amount"] for e in all_entries if not _is_classified(e["label"]))
-                if lifetime_unclassified:
-                    log.warning(
-                        "Lande: %.2f EUR of unclassified transaction(s) since inception - not attributed to any XIRR share, investigate.",
-                        lifetime_unclassified,
-                    )
+                _report_unclassified_labels(all_entries)
 
                 # Waterfall decomposition (switched from Shapley
                 # 2026-09-09, see shared/xirr_waterfall.py's module
@@ -1134,15 +1144,7 @@ def run(session: requests.Session | None = None) -> None:
             cash_drag_lifetime_total = cash_weight_lifetime * lifetime_yield_rate
             missed_earnings = cash_drag_lifetime_total * (avg_idle_cash_lifetime + avg_invested_lifetime)
 
-            def _is_classified(label: str) -> bool:
-                return _is_interest(label) or _is_deposit(label) or _is_withdrawal(label) or _is_bonus(label) or _is_known_internal_movement(label)
-
-            lifetime_unclassified = sum(e["amount"] for e in all_entries if not _is_classified(e["label"]))
-            if lifetime_unclassified:
-                log.warning(
-                    "Lande: %.2f EUR of unclassified transaction(s) since inception - not attributed to any XIRR share, investigate.",
-                    lifetime_unclassified,
-                )
+            _report_unclassified_labels(all_entries)
 
             # Waterfall decomposition (switched from Shapley 2026-09-09,
             # see shared/xirr_waterfall.py's module docstring for why) -

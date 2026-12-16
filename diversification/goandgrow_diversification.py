@@ -64,6 +64,21 @@ discovered by grepping that SPA's JS bundle for the string "api.prd.goandgrow":
     extra bearer-token/CORS workaround needed (same as most other
     *_diversification.py's directly-called JSON APIs).
 
+UPDATE 2026-12-16 (verified live): `GET .../statements` now only returns the
+latest 10 rows, all zero-amount "Return"s (`pageSize` capped at 10,
+`pageNumber>1` -> HTTP 422, no date/index filter has any effect), so it can no
+longer give the history. The full history is only available as a spreadsheet:
+    - `GET .../statements/file?startDate=YYYY-MM-DD&endDate=YYYY-MM-DD
+      &fileType=spreadSheet&reportType=accountStatement` -> an .xlsx
+      ("All Goals" sheet; columns Date (M/D/YYYY), Payment type, In, Out,
+      Balance), parsed by `_parse_statement_xlsx()` into the same entry shape
+      as the JSON API (`Type`, `Amount`, `Date`, `Balance`). Payment types
+      seen: "SEPA payment" (= Deposit), "Go & Grow returns" (= Return),
+      "Withdrawal to bank account" (= Withdrawal). Days with a 0.00 return
+      are not listed. The JSON endpoint is kept as a fallback only.
+    Any Type/label not recognised by `_classify_entry_type()` is reported
+    (log.warning + e-mail, see shared/flow_types.py).
+
 Added 2026-09-09: switched the XIRR Bonus/Frais/Intérêts shares from
 isolated counterfactuals (cancel ONE factor, XIRR_real - XIRR_without that
 factor) to a proper Shapley-value decomposition (see
@@ -104,7 +119,10 @@ logging in again if the persisted session stops working.
 import os
 import re
 import sys
+import io
+import zipfile
 import logging
+import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta
 from html.parser import HTMLParser
 from pathlib import Path
@@ -116,6 +134,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from shared.google_sheet import fill_current_month_amounts, fill_current_month_bonus_breakdown, fill_geographic_repartition_amounts, fill_remaining_duration_amounts
+from shared.flow_types import report_unknown_flow_types
 from shared.remaining_duration import RateWeights
 from shared.rate_sheet import fill_rate_amounts
 from shared.report_date import get_report_now, is_current_month
@@ -132,6 +151,15 @@ log = logging.getLogger("goandgrow_diversification")
 LOGIN_URL = "https://app.goandgrow.eu/en/gogrow"
 GOALS_API_URL = "https://api.prd.goandgrow.eu/investor/api/v2/gogrow"
 STATEMENTS_API_URL = "https://api.prd.goandgrow.eu/investor/api/v2/statements"
+STATEMENTS_FILE_URL = STATEMENTS_API_URL + "/file"
+STATEMENTS_FILE_START_DATE = "2015-01-01"
+# Payment type labels of the xlsx account statement -> Type of the JSON API.
+XLSX_PAYMENT_TYPES = {
+    "SEPA payment": "Deposit",
+    "Withdrawal to bank account": "Withdrawal",
+    "Go & Grow returns": "Return",
+}
+INTERNAL_TYPES = {"internaltransfer", "goaltransferdeposit", "goaltransferwithdrawal"}
 SESSION_STATE_FILE = Path(__file__).parent / "goandgrow_diversification_session_state.json"
 PLATFORM_LABEL = "Go & Grow"
 REPORT_TIMEZONE = ZoneInfo("Europe/Paris")
@@ -242,16 +270,94 @@ def fetch_total_balance(goals: list) -> float:
     return round(total, 2)
 
 
+def _classify_entry_type(entry_type: str) -> str:
+    """"deposit" | "withdrawal" | "interest" | "bonus" | "internal" | "unknown"."""
+    lowered = (entry_type or "").strip().lower()
+    if lowered in INTERNAL_TYPES:
+        return "internal"
+    if lowered == "deposit":
+        return "deposit"
+    if lowered == "return":
+        return "interest"
+    if lowered == "bonus":
+        return "bonus"
+    if "withdraw" in lowered:
+        return "withdrawal"
+    return "unknown"
+
+
+def _parse_statement_xlsx(content: bytes) -> list:
+    """Parse the `reportType=accountStatement` spreadsheet (see module
+    docstring) into JSON-API-shaped entries. Entries get a time-of-day equal
+    to their row order so same-day rows keep the file's (chronological)
+    order downstream."""
+    ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    root = ET.fromstring(zipfile.ZipFile(io.BytesIO(content)).read("xl/worksheets/sheet1.xml"))
+    entries = []
+    for row in root.iter(ns + "row"):
+        cells = {}
+        for cell in row.findall(ns + "c"):
+            column = re.match(r"[A-Z]+", cell.get("r")).group()
+            text = cell.find(f"{ns}is/{ns}t")
+            value = cell.find(ns + "v")
+            cells[column] = (text.text if text is not None else value.text if value is not None else "") or ""
+        if not re.fullmatch(r"\d{1,2}/\d{1,2}/\d{4}", cells.get("A", "")):
+            continue
+        entry_date = datetime.strptime(cells["A"], "%m/%d/%Y")
+        label = cells.get("B", "").strip()
+        amount_in = float(cells.get("C") or 0.0)
+        amount_out = float(cells.get("D") or 0.0)
+        entries.append({
+            "Type": XLSX_PAYMENT_TYPES.get(label, label),
+            "Amount": amount_in - amount_out,
+            "Date": (entry_date + timedelta(seconds=len(entries))).isoformat(),
+            "Balance": float(cells["E"]) if cells.get("E") else None,
+        })
+    return entries
+
+
+def _report_unknown_entry_types(entries: list) -> None:
+    unknown = {}
+    for entry in entries:
+        entry_type = (entry.get("Type") or "").strip()
+        if _classify_entry_type(entry_type) != "unknown":
+            continue
+        count, total = unknown.get(entry_type, (0, 0.0))
+        unknown[entry_type] = (count + 1, total + float(entry.get("Amount") or 0.0))
+    report_unknown_flow_types(PLATFORM_LABEL, {
+        entry_type: f"{count} ligne(s), {total:+.2f} EUR - compté(s) comme bonus"
+        for entry_type, (count, total) in unknown.items()
+    })
+
+
 def fetch_all_statement_entries(session: requests.Session) -> list:
-    """Fetch the FULL statement ledger (no date-range param exists on this
-    endpoint - see module docstring) once, so both the current-month
+    """Fetch the FULL statement ledger once, so both the current-month
     totals AND the since-inception XIRR block below can share the same
-    single fetch instead of re-requesting it twice."""
-    log.info("Requesting the full statements API...")
-    resp = session.get(STATEMENTS_API_URL, timeout=30, headers={"Accept": "application/json"})
-    resp.raise_for_status()
-    entries = resp.json() or []
+    single fetch instead of re-requesting it twice. The history comes from
+    the xlsx export (see module docstring); the JSON endpoint, which now only
+    returns the latest 10 zero-amount rows, is a degraded fallback."""
+    log.info("Requesting the account statement spreadsheet...")
+    try:
+        resp = session.get(
+            STATEMENTS_FILE_URL,
+            params={
+                "startDate": STATEMENTS_FILE_START_DATE,
+                "endDate": datetime.now(REPORT_TIMEZONE).date().isoformat(),
+                "fileType": "spreadSheet",
+                "reportType": "accountStatement",
+            },
+            timeout=60,
+        )
+        resp.raise_for_status()
+        entries = _parse_statement_xlsx(resp.content)
+    except (requests.RequestException, zipfile.BadZipFile, KeyError, ET.ParseError, ValueError, AttributeError):
+        log.exception("Could not get the statement spreadsheet - falling back to the JSON API, "
+                      "which only returns the latest 10 entries: XIRR and lifetime totals will be incomplete!")
+        resp = session.get(STATEMENTS_API_URL, timeout=30, headers={"Accept": "application/json"})
+        resp.raise_for_status()
+        entries = resp.json() or []
     log.info("Fetched %d statement entr(y/ies).", len(entries))
+    _report_unknown_entry_types(entries)
     return entries
 
 
@@ -309,23 +415,24 @@ def fetch_current_month_statement_totals(session: requests.Session, entries: lis
             continue
 
         entry_type = (entry.get("Type") or "").strip()
-        entry_type_lower = entry_type.lower()
         try:
             amount = float(entry.get("Amount") or 0.0)
         except (TypeError, ValueError):
             amount = 0.0
 
-        if entry_type == "Return":
+        flow_kind = _classify_entry_type(entry_type)
+        if flow_kind == "interest":
             interest_received += amount
-        elif entry_type == "Deposit":
+        elif flow_kind == "deposit":
             continue  # capital movement, not income
-        elif "withdraw" in entry_type_lower:
+        elif flow_kind == "withdrawal":
             withdrawal_count += 1
             continue  # capital movement, not income (fee handled separately below)
+        elif flow_kind == "internal":
+            continue  # transfer between goals, cash-neutral for the account total
         else:
-            # No bonus/cashback/contest-labelled entry Type has been seen
-            # yet on this account (see module docstring) - treat anything
-            # else as bonus/cashback/contest income by default.
+            # "Bonus", or an unrecognised Type (already reported by
+            # _report_unknown_entry_types()) - counted as bonus by default.
             bonus_cashback_contest += amount
             unknown_types.add(entry_type)
 
@@ -397,19 +504,21 @@ def build_xirr_cashflows(entries: list, end_date: date | None = None) -> dict:
             inception_date = entry_date
 
         entry_type = (entry.get("Type") or "").strip()
-        entry_type_lower = entry_type.lower()
         try:
             amount = float(entry.get("Amount") or 0.0)
         except (TypeError, ValueError):
             amount = 0.0
 
-        if entry_type == "Deposit":
+        flow_kind = _classify_entry_type(entry_type)
+        if flow_kind == "deposit":
             cashflows.append((entry_date, -amount))
-        elif "withdraw" in entry_type_lower:
+        elif flow_kind == "withdrawal":
             withdrawal_count += 1
             cashflows.append((entry_date, abs(amount) - WITHDRAWAL_FEE_EUR))
-        elif entry_type == "Return":
+        elif flow_kind == "interest":
             lifetime_interest += amount
+        elif flow_kind == "internal":
+            continue  # transfer between goals, cash-neutral for the account total
         else:
             lifetime_bonus += amount
 
