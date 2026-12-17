@@ -73,7 +73,7 @@ COLUMNS = [
     "CA brut (devise)", "CA brut (€)", "Résultat net (devise)",
     "Total actif (devise)", "Trésorerie (devise)", "Total dettes (devise)",
     "Capitaux propres (devise)", "Dépréciations (devise)", "Charges d'exploitation (devise)",
-    "Marge (%)", "ROE (%)", "Dettes/CP",
+    "Marge (%)", "ROE (%)", "Dettes/CP", "Dettes nettes/CP",
     "Rentabilité (%)", "Fonds propres (%)", "Impayés (%)", "Trésorerie (%)", "Trésorerie (mois)",
     "Score rentabilité", "Score fonds propres", "Score impayés", "Score trésorerie", "Score fiabilité",
     "Détail de la note", "Note /5", "Alertes", "PDF 1", "PDF 2", "PDF 3", "Analyse IA", "Mis à jour le",
@@ -131,8 +131,8 @@ KNOWN_LINK_KEYS = {"plateforme_id", "societe_pret_id"}
 COUNTRY_NAMES_FR = {
     "AE": "Émirats arabes unis", "AL": "Albanie", "AM": "Arménie", "AR": "Argentine", "AT": "Autriche",
     "AU": "Australie", "BG": "Bulgarie", "BW": "Botswana", "CA": "Canada", "CH": "Suisse",
-    "CO": "Colombie", "CY": "Chypre", "CZ": "République tchèque", "EE": "Estonie", "ES": "Espagne",
-    "FI": "Finlande", "FR": "France", "GB": "Royaume-Uni", "GE": "Géorgie", "HR": "Croatie",
+    "CO": "Colombie", "CY": "Chypre", "CZ": "République tchèque", "DK": "Danemark", "EE": "Estonie", "ES": "Espagne",
+    "FI": "Finlande", "FR": "France", "GB": "Royaume-Uni", "GE": "Géorgie", "HK": "Hong Kong", "HR": "Croatie",
     "ID": "Indonésie", "IE": "Irlande", "IS": "Islande", "IT": "Italie", "KE": "Kenya", "KY": "Îles Caïmans",
     "KZ": "Kazakhstan", "LT": "Lituanie", "LU": "Luxembourg", "LV": "Lettonie", "MD": "Moldavie",
     "MK": "Macédoine du Nord", "MT": "Malte", "MU": "Maurice", "MX": "Mexique", "MY": "Malaisie", "NA": "Namibie",
@@ -255,7 +255,10 @@ def fetch_analyses(rows: list[dict]) -> bool:
 def restore_analyses(rows: list[dict], existing: list[list[str]]) -> None:
     """Reprend l'« Analyse IA » déjà présente dans le Sheet, repérée par l'identifiant du bilan
     (lien PDF) ou, à défaut, par (propriétaire, exercice)."""
-    idx = {c: 1 + i for i, c in enumerate(COLUMNS)}
+    # Colonnes lues dans l'en-tête du Sheet (et non dans COLUMNS) : sa disposition peut précéder un ajout de colonne.
+    idx = {str(c).strip(): i for i, c in enumerate(existing[0] if existing else [])}
+    if not all(c in idx for c in ("Analyse IA", "PDF 1", "PDF 2", "PDF 3")):
+        return
     by_id, by_owner = {}, {}
     for owner, exercice, raw in bilan_entries(existing):
         analysis = str(raw[idx["Analyse IA"]]).strip() if len(raw) > idx["Analyse IA"] else ""
@@ -376,6 +379,14 @@ def money(value):
     return "" if value is None else value
 
 
+def net_debt_to_equity(row: dict):
+    """(Dettes − trésorerie) ÷ capitaux propres : le site l'affiche mais ne le fournit pas dans ses données."""
+    debts, cash, equity = row.get("total_dettes"), row.get("tresorerie"), row.get("total_capitaux_propres")
+    if debts is None or cash is None or not equity:
+        return ""
+    return num((debts - cash) / equity)
+
+
 def bilan_line(row: dict, weights: dict = WEIGHTS) -> list:
     computed = row.get("computed") or {}
     ratios, scores = computed.get("ratios") or {}, computed.get("scores") or {}
@@ -404,6 +415,7 @@ def bilan_line(row: dict, weights: dict = WEIGHTS) -> list:
         "Marge (%)": pct(ratios.get("marge")),
         "ROE (%)": pct(ratios.get("roe")),
         "Dettes/CP": num(ratios.get("dettes_sur_cp")),
+        "Dettes nettes/CP": net_debt_to_equity(row),
         "Rentabilité (%)": pct(ratios.get("rentabilite")),
         "Fonds propres (%)": pct(ratios.get("fonds_propres")),
         "Impayés (%)": pct(ratios.get("impayes")),
