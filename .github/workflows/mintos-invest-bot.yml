@@ -1,0 +1,133 @@
+name: Mintos Invest Bot
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "live = real purchases (default, also for scheduled runs), dry = plan only"
+        required: false
+        default: live
+        type: choice
+        options: [live, dry]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mintos-invest-bot
+  cancel-in-progress: false
+
+jobs:
+  mintos:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Restore persisted state (mail gates + cart safety + cron schedule + session)
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            monitors/mintos_invest_state.json
+            monitors/mintos_cron_schedule_state.json
+            monitors/mintos_invest_session_state.json
+          key: mintos-state-${{ github.run_id }}
+          restore-keys: |
+            mintos-state-
+
+      - name: Run Mintos invest bot
+        id: bot
+        env:
+          MINTOS_BOT_MODE: ${{ github.event.inputs.mode || 'live' }}
+          CRON_JOB_API_KEY: ${{ secrets.CRON_JOB_API_KEY }}
+          MINTOS_CRON_JOB_ID: ${{ secrets.MINTOS_CRON_JOB_ID }}
+          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+          GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+        run: |
+          set +e
+          python -m monitors.mintos_invest_bot
+          code=$?
+          echo "need_login=$([ $code -eq 75 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          [ $code -eq 75 ] && exit 0
+          exit $code
+
+      # Only when the persisted session is gone: same real-Chrome login as the
+      # diversification report. A reCAPTCHA puzzle is never solved: the bot then
+      # emails an alert and the next scheduled run tries again on a new runner.
+      - name: Install Xvfb (virtual display for a non-headless Chrome)
+        if: steps.bot.outputs.need_login == 'true'
+        run: |
+          sudo apt-get update || true
+          sudo apt-get install -y xvfb xdotool
+          google-chrome --version
+
+      - name: Install and connect Cloudflare WARP
+        if: steps.bot.outputs.need_login == 'true'
+        run: |
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ jammy main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+          sudo apt-get update
+          sudo apt-get install -y cloudflare-warp
+          sleep 3
+          warp-cli --accept-tos registration new
+          warp-cli --accept-tos connect
+          for i in $(seq 1 20); do
+            warp-cli --accept-tos status | grep -q Connected && break
+            sleep 2
+          done
+          warp-cli --accept-tos status
+
+      - name: Run Mintos invest bot (with login)
+        if: steps.bot.outputs.need_login == 'true'
+        env:
+          MINTOS_BOT_MODE: ${{ github.event.inputs.mode || 'live' }}
+          CRON_JOB_API_KEY: ${{ secrets.CRON_JOB_API_KEY }}
+          MINTOS_CRON_JOB_ID: ${{ secrets.MINTOS_CRON_JOB_ID }}
+          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+          GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          MINTOS_LOGIN_PASS: "1"
+          MINTOS_EMAIL: ${{ secrets.MINTOS_EMAIL }}
+          MINTOS_PASSWORD: ${{ secrets.MINTOS_PASSWORD }}
+          MINTOS_TOTP_SECRET: ${{ secrets.MINTOS_TOTP_SECRET }}
+        run: xvfb-run -a --server-args="-screen 0 1280x960x24" python -m monitors.mintos_invest_bot
+
+      - name: Upload login screenshot
+        if: failure() && steps.bot.outputs.need_login == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: mintos-challenge
+          path: diversification/mintos_challenge.png
+          if-no-files-found: ignore
+
+      - name: Save persisted state (mail gates + cart safety + cron schedule + session) for the next run
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            monitors/mintos_invest_state.json
+            monitors/mintos_cron_schedule_state.json
+            monitors/mintos_invest_session_state.json
+          key: mintos-state-${{ github.run_id }}

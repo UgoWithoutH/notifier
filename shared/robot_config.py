@@ -55,6 +55,12 @@ suivante) :
   ligne de chaque loan) : "x" = la durée restante min / max se compte jusqu'à
   la date de rachat anticipé du prêt (comme le filtre "Remaining Term" du
   site) ; vide = jusqu'à l'échéance réelle. Colonne absente = échéance réelle.
+- Exposition max prêts en retard (colonne facultative, propre à Mintos, lue sur
+  la ligne de chaque loan, en %) : les notes dont l'exposition aux prêts en
+  retard du loan originator dépasse ce seuil sont ignorées. Vide = pas de borne.
+- Score risque min (colonne facultative, propre à Mintos, lue sur la ligne de
+  chaque loan) : les notes dont le score de risque du loan originator est
+  inférieur sont ignorées. Vide = pas de borne.
 """
 
 import logging
@@ -105,6 +111,8 @@ _OPTIONAL_COLUMN_PREFIXES = {
     "keep_uninvested": "garder non investi",
     "include_extendable": "inclure prets extensibles",
     "early_buyback": "early buyback",
+    "max_late_exposure": "exposition max prets en retard",
+    "min_risk_score": "score risque min",
 }
 
 
@@ -210,6 +218,8 @@ class LoanConfig:
     include_extendable: bool = True
     early_buyback: bool = False
     max_loan_amount: float | None = None
+    max_late_exposure: float | None = None
+    min_risk_score: float | None = None
 
     @property
     def has_cap(self) -> bool:
@@ -430,7 +440,9 @@ def get_platform_config(platform: str) -> PlatformConfig:
             include_extendable=(
                 "include_extendable" not in columns or cell(row, "include_extendable").lower() == "x"
             ),
-                            early_buyback=cell(row, "early_buyback").lower() == "x",
+            early_buyback=cell(row, "early_buyback").lower() == "x",
+            max_late_exposure=_parse_number(cell(row, "max_late_exposure")),
+            min_risk_score=_parse_number(cell(row, "min_risk_score")),
         )
 
     log.info(

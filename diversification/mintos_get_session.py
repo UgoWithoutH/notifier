@@ -244,7 +244,10 @@ def build_session_from_cookies(cookies: dict) -> requests.Session:
     return session
 
 
-def main() -> None:
+def login_and_get_cookies() -> dict:
+    """Logs into Mintos in real Chrome (see the module docstring) and returns
+    the {"PHPSESSID", "MW_SESSION_ID"} cookies. Exits (SystemExit) when the
+    login cannot be completed, e.g. a CAPTCHA puzzle on a runner."""
     _ensure_real_chrome_running()
     with sync_playwright() as p:
         browser = p.chromium.connect_over_cdp(CDP_URL)
@@ -303,6 +306,11 @@ def main() -> None:
         log.error("Could not find PHPSESSID/MW_SESSION_ID cookies after login - got: %r", list(wanted.keys()))
         sys.exit(1)
 
+    return wanted
+
+
+def main() -> None:
+    wanted = login_and_get_cookies()
     session = build_session_from_cookies(wanted)
     report_dates = get_report_date_list()
     log.info("Session captured - reusing it for %d month(s) (no re-login needed)...", len(report_dates))

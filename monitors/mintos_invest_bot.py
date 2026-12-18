@@ -1,0 +1,652 @@
+"""Mintos primary-market auto-invest bot (loan Notes only, never bonds).
+
+Driven by the "config robots" Google Sheet like the other invest bots
+(Mintos platform row + one row per lending company, e.g. "Evergreen Finance"),
+plus two Mintos-only columns: "Exposition max prêts en retard (Mintos)" and
+"Score risque min (Mintos)". The remaining invest rules (rate, amount, caps,
+equal split, remaining term) are the shared ones of shared/robot_config.py.
+
+Pure HTTP on the same authenticated session as the diversification report
+(cookies PHPSESSID / MW_SESSION_ID + `Anti-Csrf-Token` header).
+Authentication works in two passes, like the diversification workflow's login
+(real Chrome + MINTOS_EMAIL / MINTOS_PASSWORD / MINTOS_TOTP_SECRET, which needs
+a virtual display and WARP on a runner):
+  1. normal run: reuses the persisted session (the cookie slides forward at
+     every call). With no valid session it exits with NEED_LOGIN_EXIT_CODE;
+  2. MINTOS_LOGIN_PASS=1: logs in through
+     diversification.mintos_get_session.login_and_get_cookies, then invests.
+Mintos' reCAPTCHA is never solved programmatically (repo policy): when the
+login is blocked the bot emails an alert (at most once every
+SESSION_ALERT_INTERVAL_SECONDS).
+
+Endpoints (marketplace-api/v1, all under https://www.mintos.com/webapp/api):
+    GET    lenders                      lending companies (id, group, name, risk score)
+    POST   note-series/primary          primary-market listing, filtered by lenderCompanies
+    GET    cart/note-series             current cart
+    POST   cart/note-series             add notes: [{"isin", "amount": "<EUR as string>"}]
+    DELETE cart/note-series             empty the cart
+    POST   cart/note-series/confirm     buy EVERYTHING in the cart: {"reference": <uuid>}
+
+The first five were verified against the live site (read-only, nothing was
+ever bought while building this bot). The confirm endpoint was inferred from
+the site's JavaScript bundles and has NOT been exercised yet, so every
+purchase attempt writes its full request/response to the diagnostics file,
+which is attached to the summary email. After a failed purchase the bot stops
+buying for PURCHASE_BLOCK_SECONDS so a wrong assumption cannot loop.
+
+Safety: the confirm buys the whole cart, so the bot never confirms a cart that
+contains notes it did not add itself (it skips the run instead), and always
+empties its own cart afterwards.
+
+Optional env vars: MINTOS_BOT_MODE (live|dry, default live),
+MINTOS_MIN_INVESTMENT_AMOUNT (default 10), MINTOS_CRON_JOB_ID.
+"""
+
+import json
+import logging
+import os
+import sys
+import time
+import traceback
+import uuid
+from datetime import date, datetime, timezone
+from math import floor
+from pathlib import Path
+
+import requests
+from dotenv import load_dotenv
+
+from diversification.mintos_diversification import (
+    LENDERS_URL,
+    SESSION_EXPIRED_MESSAGE,
+    _check_authenticated,
+    fetch_account_summary,
+    fetch_loan_investments,
+    get_csrf_token,
+)
+from shared.cron_schedule import apply_startup_jitter, ensure_schedule_interval
+from shared.google_sheet import get_geo_platform_snapshot
+from shared.missing_loans import report_missing_loans
+from shared.notifier import send_mintos_invest_summary_email
+from shared.robot_config import (
+    Candidate,
+    LoanConfig,
+    PlatformConfig,
+    _norm,
+    begin_run,
+    build_tracker,
+    get_platform_config,
+    plan_allocations,
+    resolve_schedule_minutes,
+)
+from shared.session_cache import get_or_refresh_session, save_session_state
+from shared.state import load_state, save_state
+
+load_dotenv()
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+log = logging.getLogger("mintos_invest_bot")
+
+MINTOS_CRON_JOB_ID = os.environ.get("MINTOS_CRON_JOB_ID")
+
+API_BASE = "https://www.mintos.com/webapp/api/marketplace-api/v1"
+PRIMARY_URL = f"{API_BASE}/note-series/primary"
+CART_URL = f"{API_BASE}/cart/note-series"
+CONFIRM_URL = f"{CART_URL}/confirm"
+
+STATE_FILE = Path(__file__).parent / "mintos_invest_state.json"
+SESSION_STATE_FILE = Path(__file__).parent / "mintos_invest_session_state.json"
+CRON_SCHEDULE_STATE_FILE = Path(__file__).parent / "mintos_cron_schedule_state.json"
+INVEST_DIAGNOSTICS_FILE = Path(__file__).parent / "mintos_invest_diagnostics.log"
+
+MIN_INVESTMENT_AMOUNT = float(os.environ.get("MINTOS_MIN_INVESTMENT_AMOUNT", "10"))
+DRY_RUN = os.environ.get("MINTOS_BOT_MODE", "live").strip().lower() == "dry"
+LOGIN_PASS = os.environ.get("MINTOS_LOGIN_PASS") == "1"
+NEED_LOGIN_EXIT_CODE = 75
+
+MAX_PASSES = 3
+LISTING_PAGE_SIZE = 30
+MAX_LISTING_PAGES = 30
+SESSION_ALERT_INTERVAL_SECONDS = 6 * 3600
+PURCHASE_BLOCK_SECONDS = 6 * 3600
+MAX_INVEST_DIAGNOSTICS_EMAIL_CHARS = 2_000_000
+DAYS_PER_MONTH = 30.4375
+
+DEFAULT_STATE = {
+    "missing_gates": {},
+    "bot_cart_isins": [],
+    "purchase_blocked_until": 0,
+    "session_alert_at": 0,
+}
+
+
+def _log_invest_diagnostics(tag: str, **fields) -> None:
+    """Append one JSON line to INVEST_DIAGNOSTICS_FILE (never to the console;
+    only this run's lines are attached to the summary email)."""
+    entry = {"timestamp": datetime.now(timezone.utc).isoformat(), "tag": tag, **fields}
+    try:
+        with INVEST_DIAGNOSTICS_FILE.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, default=str, ensure_ascii=False) + "\n")
+    except OSError:
+        log.exception("Could not write to invest diagnostics file %s", INVEST_DIAGNOSTICS_FILE)
+
+
+def _collect_run_invest_diagnostics(since: datetime) -> str | None:
+    if not INVEST_DIAGNOSTICS_FILE.exists():
+        return None
+    lines = []
+    try:
+        with INVEST_DIAGNOSTICS_FILE.open("r", encoding="utf-8") as f:
+            for line in f:
+                line = line.rstrip("\n")
+                if not line:
+                    continue
+                try:
+                    entry_time = datetime.fromisoformat(json.loads(line)["timestamp"])
+                except (json.JSONDecodeError, KeyError, ValueError):
+                    continue
+                if entry_time >= since:
+                    lines.append(line)
+    except OSError:
+        log.exception("Could not read invest diagnostics file %s.", INVEST_DIAGNOSTICS_FILE)
+        return None
+    if not lines:
+        return None
+    text = "\n".join(lines)
+    if len(text) > MAX_INVEST_DIAGNOSTICS_EMAIL_CHARS:
+        text = "(truncated, showing the last part only)\n" + text[-MAX_INVEST_DIAGNOSTICS_EMAIL_CHARS:]
+    return text
+
+
+# ---------------------------------------------------------------- pure helpers
+
+def _to_float(value) -> float | None:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def resolve_lender_ids(sheet_name: str, lenders: list) -> list:
+    """Ids of the Mintos lending companies designated by a sheet name: exact
+    (normalised) match on the company name, group identifier or display title,
+    else a containment match; every company of the matched group(s) is returned
+    (e.g. "Evergreen Finance" -> all Evergreen companies)."""
+    value = _norm(sheet_name)
+    if not value:
+        return []
+
+    def labels(lender: dict) -> list:
+        return [
+            _norm(label) for label in (
+                lender.get("name"), lender.get("lenderGroupIdentifier"), (lender.get("image") or {}).get("title"),
+            ) if label
+        ]
+
+    matched = [lender for lender in lenders if value in labels(lender)]
+    if not matched:
+        matched = [
+            lender for lender in lenders
+            if any(len(label) >= 3 and (label in value or value in label) for label in labels(lender))
+        ]
+    groups = {str(lender.get("groupId")) for lender in matched if lender.get("groupId") is not None}
+    ids = {lender["id"] for lender in matched}
+    ids |= {lender["id"] for lender in lenders if str(lender.get("groupId")) in groups}
+    return sorted(int(i) for i in ids)
+
+
+def note_available_eur(note: dict) -> int:
+    """Whole EUR still available on a note (0 if not in EUR)."""
+    available = note.get("availableForInvestmentAmount") or {}
+    if available.get("currency") != "EUR":
+        return 0
+    amount = _to_float(available.get("amount"))
+    return floor(amount + 1e-9) if amount else 0
+
+
+def note_remaining_months(note: dict, today: date) -> float | None:
+    try:
+        maturity = date.fromisoformat(str(note.get("maturityDate"))[:10])
+    except ValueError:
+        return None
+    return (maturity - today).days / DAYS_PER_MONTH
+
+
+def note_rejection_reason(note: dict, loan: LoanConfig, today: date) -> str | None:
+    """None if the note satisfies the Mintos-specific rules of its lending
+    company row (the rate bounds are checked by plan_allocations()). An unknown
+    value under a configured bound rejects the note."""
+    if not note.get("manualInvestmentAllowed"):
+        return "investissement manuel non autorisé"
+    if (note.get("availableForInvestmentAmount") or {}).get("currency") != "EUR":
+        return "note non disponible en EUR"
+    months = note_remaining_months(note, today)
+    score = _to_float((note.get("lendingCompanyRiskScore") or {}).get("score"))
+    for label, value, low, high in (
+        ("durée restante", months, loan.min_months, loan.max_months),
+        ("exposition aux prêts en retard", _to_float(note.get("lateLoanExposure")), None, loan.max_late_exposure),
+        ("score de risque", score, loan.min_risk_score, None),
+    ):
+        if low is None and high is None:
+            continue
+        if value is None:
+            return f"{label} inconnu(e)"
+        if low is not None and value < low:
+            return f"{label} {value:.2f} < min {low}"
+        if high is not None and value > high:
+            return f"{label} {value:.2f} > max {high}"
+    return None
+
+
+def whole_euro_plan(plan: dict, lookup: dict, config: PlatformConfig) -> dict:
+    """Round each planned amount down to whole EUR (Mintos amounts are sent as
+    integers) and drop what falls under the loan's minimum."""
+    result = {}
+    for isin, amount in plan.items():
+        loan = config.loans[lookup[isin][0]]
+        minimum = loan.min_amount if loan.min_amount is not None else MIN_INVESTMENT_AMOUNT
+        whole = floor(amount + 1e-9)
+        if whole >= 1 and whole >= minimum:
+            result[isin] = whole
+    return result
+
+
+def _cart_isins(payload) -> set:
+    """Every `isin` found anywhere in a cart/confirm payload."""
+    found = set()
+    if isinstance(payload, dict):
+        for key, value in payload.items():
+            if key == "isin" and isinstance(value, str):
+                found.add(value)
+            else:
+                found |= _cart_isins(value)
+    elif isinstance(payload, list):
+        for item in payload:
+            found |= _cart_isins(item)
+    return found
+
+
+def parse_confirm_response(payload, planned: set) -> tuple | None:
+    """(succeeded isins, {failed isin: reason}) from the confirm response
+    (`successfulItems` / `failedItems`), None when it has no such lists."""
+    if not isinstance(payload, dict) or not (
+        isinstance(payload.get("successfulItems"), list) or isinstance(payload.get("failedItems"), list)
+    ):
+        return None
+    succeeded = set()
+    for item in payload.get("successfulItems") or []:
+        succeeded |= _cart_isins(item) & planned
+    failed = {}
+    for item in payload.get("failedItems") or []:
+        text = " ".join(json.dumps(item, ensure_ascii=False).split())[:300]
+        for isin in _cart_isins(item) & planned:
+            failed[isin] = text
+    return succeeded, failed
+
+
+# ------------------------------------------------------------------- HTTP part
+
+def fetch_lenders(session: requests.Session) -> list:
+    r = session.get(LENDERS_URL, timeout=20)
+    _check_authenticated(r)
+    if not r.ok:
+        raise RuntimeError(f"Lenders endpoint returned status {r.status_code}")
+    return (r.json() or {}).get("items") or []
+
+
+def fetch_primary_notes(session: requests.Session, headers: dict, company_ids: list) -> list | None:
+    """Primary-market loan Notes of the given lending companies (all pages,
+    best rate first). None if the listing could not be read completely."""
+    notes = []
+    for page in range(1, MAX_LISTING_PAGES + 1):
+        body = {
+            "pledgeTypeGroups": None, "countries": None, "lenderCompanies": company_ids, "lenderGroups": None,
+            "minLendingCompanyRiskScore": None, "maxLendingCompanyRiskScore": None, "lateLoanExposure": None,
+            "scheduleTypes": None, "isin": None, "minInterestRate": None, "maxInterestRate": None,
+            "termFrom": None, "termTo": None,
+            "sorting": {"sortField": "interestRate", "sortOrder": "DESC"},
+            "pagination": {"maxResults": LISTING_PAGE_SIZE, "page": page},
+            "minAmount": None,
+        }
+        r = session.post(PRIMARY_URL, json=body, headers=headers, timeout=30)
+        _check_authenticated(r)
+        if not r.ok:
+            log.error("Mintos primary listing returned HTTP %s (page %d).", r.status_code, page)
+            return None
+        data = r.json() or {}
+        notes += [n for n in data.get("items") or [] if n.get("assetType", "loans") == "loans"]
+        if not (data.get("pagination") or {}).get("hasNextPage"):
+            return notes
+    log.warning("Mintos primary listing truncated after %d pages.", MAX_LISTING_PAGES)
+    return notes
+
+
+def _log_http(tag: str, r: requests.Response | None, **fields) -> None:
+    _log_invest_diagnostics(
+        tag, status=r.status_code if r is not None else None,
+        response_body=r.text[:5000] if r is not None else None, **fields,
+    )
+
+
+def _clear_cart(session: requests.Session, headers: dict) -> bool:
+    r = session.delete(CART_URL, headers=headers, timeout=20)
+    _log_http("cart_clear", r)
+    return r.ok
+
+
+def _read_cart(session: requests.Session, headers: dict) -> set | None:
+    r = session.get(CART_URL, headers=headers, timeout=20)
+    _check_authenticated(r)
+    if not r.ok:
+        _log_http("cart_read_failed", r)
+        return None
+    return _cart_isins(r.json())
+
+
+def _balance_available(session: requests.Session) -> float | None:
+    try:
+        return fetch_account_summary(session)["available"]
+    except Exception:
+        log.exception("Could not read the Mintos balance.")
+        return None
+
+
+class CartBusyError(RuntimeError):
+    """The cart holds notes the bot did not add: it must not be confirmed."""
+
+
+def buy_notes(session: requests.Session, headers: dict, plan: dict, state: dict) -> tuple:
+    """Add the planned notes to an empty cart and confirm it. Returns
+    (succeeded {isin: amount}, failed {isin: reason}, fatal), `fatal` meaning
+    the purchase flow itself failed (nothing can be trusted, buying is paused).
+    Raises CartBusyError (nothing touched) if the cart is not the bot's own."""
+    planned = set(plan)
+    in_cart = _read_cart(session, headers)
+    if in_cart is None:
+        return {}, {i: "panier illisible" for i in planned}, True
+    if in_cart:
+        if not in_cart <= set(state.get("bot_cart_isins") or []):
+            _log_invest_diagnostics("cart_not_empty_skipped", cart_isins=sorted(in_cart))
+            raise CartBusyError(f"{len(in_cart)} note(s) ajoutée(s) manuellement au panier Mintos")
+        _clear_cart(session, headers)
+
+    state["bot_cart_isins"] = sorted(planned)
+    save_state(STATE_FILE, state)
+    items = [{"amount": str(amount), "isin": isin} for isin, amount in plan.items()]
+    try:
+        r = session.post(CART_URL, json=items, headers=headers, timeout=30)
+        _log_http("cart_add", r, request=items)
+        if not r.ok:
+            return {}, {i: f"ajout au panier refusé (HTTP {r.status_code})" for i in planned}, True
+        cart_now = _read_cart(session, headers)
+        if cart_now != planned:
+            _log_invest_diagnostics("cart_mismatch", expected=sorted(planned), actual=sorted(cart_now or []))
+            return {}, {i: "le panier ne correspond pas au plan" for i in planned}, True
+
+        before = _balance_available(session)
+        reference = str(uuid.uuid4())
+        r = session.post(CONFIRM_URL, json={"reference": reference}, headers=headers, timeout=60)
+        _log_http("cart_confirm", r, request={"reference": reference}, balance_before=before, plan=plan)
+        if not r.ok:
+            return {}, {i: f"confirmation refusée (HTTP {r.status_code})" for i in planned}, True
+
+        try:
+            parsed = parse_confirm_response(r.json(), planned)
+        except ValueError:
+            parsed = None
+        if parsed is not None:
+            succeeded, failed = parsed
+            for isin in planned - succeeded - set(failed):
+                failed[isin] = "absent de la réponse de confirmation"
+            return {i: plan[i] for i in succeeded}, failed, False
+
+        # Unknown response shape: the balance tells whether the money was spent.
+        spent = 0.0
+        for _ in range(3):
+            time.sleep(3)
+            after = _balance_available(session)
+            if before is not None and after is not None:
+                spent = before - after
+                if spent > 0.005:
+                    break
+        _log_invest_diagnostics("cart_confirm_unparsed", balance_spent=spent, planned_total=sum(plan.values()))
+        if abs(spent - sum(plan.values())) < 0.01:
+            return dict(plan), {}, False
+        reason = f"réponse de confirmation non exploitable ({spent:.2f} € débités sur {sum(plan.values())} € prévus)"
+        return {}, {i: reason for i in planned}, True
+    finally:
+        # The confirm buys the whole cart: never leave anything behind.
+        try:
+            leftover = _read_cart(session, headers)
+            if leftover:
+                _clear_cart(session, headers)
+        except Exception:
+            log.exception("Could not verify/empty the Mintos cart after the purchase.")
+        state["bot_cart_isins"] = []
+        save_state(STATE_FILE, state)
+
+
+# ------------------------------------------------------------------- main step
+
+def invest_primary_notes(session: requests.Session, balance: float, config: PlatformConfig,
+                         geo_snapshot: dict | None, state: dict) -> dict:
+    stats = {
+        "balance_before": balance, "balance_after": balance, "invested": [], "failures": 0,
+        "failed_attempts": [], "invest_attempts": 0,
+    }
+    tracker = build_tracker(config, balance, geo_snapshot)
+    try:
+        tracker.sync_live_invested((i["originator"], i["amount"]) for i in fetch_loan_investments(session))
+    except Exception:
+        log.exception("Could not read the live investments - caps use the (possibly stale) geographic sheet this run.")
+
+    headers = {"Anti-Csrf-Token": get_csrf_token(session)}
+    lenders = fetch_lenders(session)
+    today = date.today()
+    excluded: set = set()
+
+    for pass_number in range(1, MAX_PASSES + 1):
+        first_pass = pass_number == 1
+        open_names = tracker.investable_names(MIN_INVESTMENT_AMOUNT)
+        ids_by_name = {name: resolve_lender_ids(name, lenders) for name in open_names}
+        if first_pass:
+            report_missing_loans(
+                "Mintos", {name: bool(ids) for name, ids in ids_by_name.items()},
+                state.setdefault("missing_gates", {}), all_names=open_names,
+            )
+
+        candidates, lookup, raw = [], {}, {}
+        for name, ids in ids_by_name.items():
+            if not ids:
+                continue
+            notes = fetch_primary_notes(session, headers, ids)
+            if notes is None:
+                continue
+            rejected = 0
+            for note in notes:
+                isin = note.get("isin")
+                if not isin or isin in excluded:
+                    continue
+                if note_rejection_reason(note, config.loans[name], today) is not None:
+                    rejected += 1
+                    continue
+                available = note_available_eur(note)
+                if available <= 0:
+                    continue
+                rate = _to_float(note.get("interestRate"))
+                candidates.append(Candidate(isin, name, available, rate))
+                lookup[isin] = (name, rate)
+                raw[isin] = note
+            log.info("%s: %d primary note(s), %d rejected by the sheet rules.", name, len(notes), rejected)
+
+        if not candidates:
+            log.info("No eligible Mintos note - nothing to invest this run.")
+            break
+        budget = config.investable_balance(stats["balance_after"])
+        plan = whole_euro_plan(plan_allocations(candidates, tracker, budget, MIN_INVESTMENT_AMOUNT), lookup, config)
+        if not plan:
+            log.info("%d candidate note(s), nothing fundable (investable=%.2f EUR).", len(candidates), budget)
+            break
+        log.info("Investment plan (ISIN -> EUR): %s", plan)
+        if DRY_RUN:
+            log.info("Dry run - nothing bought.")
+            break
+        if time.time() < float(state.get("purchase_blocked_until") or 0):
+            log.warning("Purchases paused after a failed purchase flow, skipping.")
+            break
+
+        try:
+            succeeded, failed, fatal = buy_notes(session, headers, plan, state)
+        except CartBusyError as exc:
+            log.warning("%s: not touching the cart, purchase skipped this run.", exc)
+            break
+        stats["invest_attempts"] += len(plan)
+        for isin, amount in succeeded.items():
+            name, rate = lookup[isin]
+            stats["invested"].append({"loan": name, "amount": float(amount), "rate": rate, "market": "primaire"})
+            stats["balance_after"] -= amount
+            tracker.add(name, amount)
+        for isin, reason in failed.items():
+            name, _rate = lookup[isin]
+            excluded.add(isin)
+            stats["failures"] += 1
+            stats["failed_attempts"].append({"label": f"{name} ({isin})", "amount": plan[isin], "reason": reason})
+        if fatal:
+            state["purchase_blocked_until"] = time.time() + PURCHASE_BLOCK_SECONDS
+            _log_invest_diagnostics("purchase_flow_failed", failed=failed, note="confirm endpoint inferred from the site JS, unverified")
+            break
+        if not failed or config.investable_balance(stats["balance_after"]) < MIN_INVESTMENT_AMOUNT:
+            break
+    return stats
+
+
+# ------------------------------------------------------------------------- run
+
+class LoginRequired(Exception):
+    """No valid persisted session: a real browser login is needed."""
+
+
+def open_session() -> tuple:
+    """(session, account summary): the persisted session when it still works
+    (the cookie slides forward at every call), else a real Chrome login with
+    MINTOS_EMAIL/PASSWORD/TOTP_SECRET like the diversification report - only
+    in the second pass (MINTOS_LOGIN_PASS=1), since it needs a virtual display.
+    The first pass raises LoginRequired instead."""
+    session = requests.Session()
+
+    def login():
+        if not LOGIN_PASS:
+            raise LoginRequired()
+        # Imported here: pulls Playwright, only needed for a real login.
+        from diversification.mintos_get_session import build_session_from_cookies, login_and_get_cookies
+
+        try:
+            cookies = login_and_get_cookies()
+        except SystemExit:
+            raise RuntimeError(
+                "Connexion à Mintos impossible depuis ce runner (CAPTCHA ou échec de connexion), "
+                "voir les logs et la capture mintos_challenge.png du workflow."
+            )
+        session.cookies.clear()
+        session.cookies.update(build_session_from_cookies(cookies).cookies)
+        session.headers.update({"User-Agent": "Mozilla/5.0"})
+        return None, {}
+
+    summary, _extra = get_or_refresh_session(
+        session, SESSION_STATE_FILE, fetch_fn=lambda extra: fetch_account_summary(session),
+        login_fn=login, platform_name="Mintos",
+    )
+    return session, summary
+
+
+def _alert_once(state: dict, message: str, robot_config=None) -> None:
+    if time.time() - float(state.get("session_alert_at") or 0) < SESSION_ALERT_INTERVAL_SECONDS:
+        return
+    state["session_alert_at"] = time.time()
+    send_mintos_invest_summary_email({}, error=message, robot_config=robot_config)
+
+
+def run() -> None:
+    run_started_at = datetime.now(timezone.utc)
+    state = load_state(STATE_FILE, DEFAULT_STATE)
+    if not LOGIN_PASS:
+        # Second pass (after a login) skips these: already done by the first one.
+        disabled, wait_range = begin_run("Mintos", MINTOS_CRON_JOB_ID, CRON_SCHEDULE_STATE_FILE)
+        if disabled:
+            return
+        apply_startup_jitter(CRON_SCHEDULE_STATE_FILE, wait_range)
+
+    session, balance, config = None, None, None
+    try:
+        session, summary = open_session()
+        balance = summary["available"]
+        log.info("Account balance: %.2f €", balance)
+    except LoginRequired:
+        log.info("No valid Mintos session: exiting with code %d so the workflow retries with a real login.", NEED_LOGIN_EXIT_CODE)
+        sys.exit(NEED_LOGIN_EXIT_CODE)
+    except Exception as exc:
+        log.exception("Could not open a Mintos session.")
+        _alert_once(state, str(exc))
+
+    if session is None or balance is None:
+        log.info("Skipping auto-invest: no authenticated session/balance available this run.")
+    elif balance < MIN_INVESTMENT_AMOUNT:
+        log.info("Auto-invest bot stopping: balance (%.2f EUR) is below the minimum investment amount (%.2f EUR).", balance, MIN_INVESTMENT_AMOUNT)
+    else:
+        try:
+            config = get_platform_config("Mintos")
+        except Exception:
+            log.exception("Could not read the Mintos configuration from the 'config robots' sheet.")
+
+        if config is None:
+            pass
+        elif not config.active_names():
+            log.info("Skipping auto-invest: no Mintos lending company is active in the 'config robots' sheet.")
+        elif config.investable_balance(balance) < MIN_INVESTMENT_AMOUNT:
+            log.info("Auto-invest bot stopping: balance (%.2f EUR) minus the amount kept uninvested (%.2f EUR) is below the minimum.", balance, config.keep_uninvested)
+        else:
+            geo_snapshot = None
+            try:
+                geo_snapshot = get_geo_platform_snapshot("Mintos", "Nectaro")
+            except Exception:
+                log.exception("Could not read the Mintos geographic snapshot, caps are computed from the balance only this run.")
+
+            invest_error = None
+            try:
+                stats = invest_primary_notes(session, balance, config, geo_snapshot, state)
+            except Exception as exc:
+                invest_error = str(exc)
+                stats = {"balance_after": balance, "invest_attempts": 0, "invested": [], "failures": 0}
+                _log_invest_diagnostics("run_error", error=invest_error, traceback=traceback.format_exc())
+                log.exception("Unexpected error during the Mintos auto-invest step.")
+            balance = stats.get("balance_after", balance)
+
+            if stats.get("invest_attempts", 0) > 0 or invest_error:
+                log.info("Auto-invest run finished: %s", stats)
+                send_mintos_invest_summary_email(
+                    stats, error=invest_error,
+                    diagnostics_text=_collect_run_invest_diagnostics(run_started_at), robot_config=config,
+                )
+            else:
+                log.info("Auto-invest: no fundable note found this run for the selected lending companies.")
+
+    if session is not None:
+        try:
+            save_session_state(session, SESSION_STATE_FILE)
+        except OSError:
+            log.exception("Could not persist the Mintos session.")
+
+    if balance is not None:
+        investable = config.investable_balance(balance) if config else balance
+        sufficient = investable >= 10
+        minutes = resolve_schedule_minutes("Mintos", sufficient, config)
+        if minutes is not None:
+            ensure_schedule_interval(
+                minutes, cron_job_id=MINTOS_CRON_JOB_ID, state_file=CRON_SCHEDULE_STATE_FILE, sufficient=sufficient,
+            )
+
+    save_state(STATE_FILE, state)
+
+
+if __name__ == "__main__":
+    run()

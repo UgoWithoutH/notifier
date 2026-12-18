@@ -51,6 +51,10 @@ def _robot_config_lines(config) -> list:
         if loan.secondary_active:
             parts.append(f"durée restante {_fmt_bounds(loan.min_months, loan.max_months, ' mois')}")
             parts.append(f"décote/prime {_fmt_bounds(loan.min_premium, loan.max_premium, '%')}")
+        if getattr(loan, "max_late_exposure", None) is not None:
+            parts.append(f"exposition retard max {loan.max_late_exposure:g}%")
+        if getattr(loan, "min_risk_score", None) is not None:
+            parts.append(f"score risque min {loan.min_risk_score:g}")
         country = f" ({loan.country})" if loan.country else ""
         lines.append(f"- {loan.name}{country} [{markets}] : " + " | ".join(parts))
     if len(lines) == 3:
@@ -370,6 +374,30 @@ def send_income_marketplace_invest_summary_email(stats: dict, error: str | None 
         attachment = ("income_marketplace_invest_bot_diagnostics_this_run.log", diagnostics_text)
     _send_invest_summary_email(
         "Income Marketplace", invested, failures=stats.get("failures", 0), error=error,
+        robot_config=robot_config, attachment=attachment, failed=stats.get("failed_attempts"),
+    )
+
+
+def send_mintos_invest_summary_email(stats: dict, error: str | None = None, diagnostics_text: str | None = None, robot_config=None) -> None:
+    """Recap of monitors/mintos_invest_bot.py (same email format as the other
+    invest bots). Only purchases confirmed by Mintos (`stats["invested"]`) are
+    listed; the diagnostics are attached whenever there is something to check."""
+    grouped = {}
+    for item in stats.get("invested") or []:
+        entry = grouped.setdefault(item["loan"], {"amount": 0.0, "rates": [], "amounts": []})
+        entry["amount"] += item["amount"]
+        entry["amounts"].append(item["amount"])
+        if item.get("rate") is not None:
+            entry["rates"].append(item["rate"])
+    invested = [
+        {"label": loan, "amount": entry["amount"], "rates": entry["rates"], "amounts": entry["amounts"]}
+        for loan, entry in grouped.items()
+    ]
+    attachment = None
+    if diagnostics_text:
+        attachment = ("mintos_invest_bot_diagnostics_this_run.log", diagnostics_text)
+    _send_invest_summary_email(
+        "Mintos", invested, failures=stats.get("failures", 0), error=error,
         robot_config=robot_config, attachment=attachment, failed=stats.get("failed_attempts"),
     )
 
