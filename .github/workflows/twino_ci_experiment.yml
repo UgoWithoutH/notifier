@@ -78,6 +78,8 @@ jobs:
           TWINO_PASSWORD: ${{ secrets.TWINO_PASSWORD }}
           TWINO_TOTP_SECRET: ${{ secrets.TWINO_TOTP_SECRET }}
           TWINO_SESSION_ONLY: "1"
+          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+          GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
           TWINO_CHROME_EXTRA_FLAGS: ${{ matrix.flags }}
         run: xvfb-run -a --server-args="-screen 0 1280x960x24" python -m diversification.twino_get_session
 
