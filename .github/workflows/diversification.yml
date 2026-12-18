@@ -95,15 +95,16 @@ on:
         type: boolean
         required: false
         default: true
-      # Mintos: reCAPTCHA Enterprise puzzle shown from some runner IPs (never
-      # solved/bypassed): an attempt that meets it fails with a screenshot and
-      # is retried on new runners (mintos_retry, mintos_retry_2). Off by default
-      # until a real run has succeeded.
+      # Mintos: reCAPTCHA Enterprise puzzle shown from plain runner IPs (7
+      # attempts out of 7 on 2026-12-18, never solved/bypassed); passes from a
+      # Cloudflare WARP IP (every attempt connects to WARP). An attempt that
+      # still meets the puzzle fails with a screenshot and is retried on a new
+      # runner (mintos_retry, mintos_retry_2).
       run_mintos:
         description: "Mintos"
         type: boolean
         required: false
-        default: false
+        default: true
       # Set the default to true to re-enable the recap email (also applies
       # to the cron-job.org trigger, which relies on defaults).
       send_recap_email:
@@ -1457,6 +1458,22 @@ jobs:
           sudo apt-get install -y xvfb xdotool
           google-chrome --version
 
+      - name: Install and connect Cloudflare WARP
+        run: |
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ jammy main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+          sudo apt-get update
+          sudo apt-get install -y cloudflare-warp
+          sleep 3
+          warp-cli --accept-tos registration new
+          warp-cli --accept-tos connect
+          for i in $(seq 1 20); do
+            warp-cli --accept-tos status | grep -q Connected && break
+            sleep 2
+          done
+          warp-cli --accept-tos status
+          curl -s https://www.cloudflare.com/cdn-cgi/trace | grep -E '^(loc|colo|warp)='
+
       - name: Restore persisted state
         uses: actions/cache/restore@v6
         with:
@@ -1528,6 +1545,22 @@ jobs:
           sudo apt-get update || true
           sudo apt-get install -y xvfb xdotool
           google-chrome --version
+
+      - name: Install and connect Cloudflare WARP
+        run: |
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ jammy main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+          sudo apt-get update
+          sudo apt-get install -y cloudflare-warp
+          sleep 3
+          warp-cli --accept-tos registration new
+          warp-cli --accept-tos connect
+          for i in $(seq 1 20); do
+            warp-cli --accept-tos status | grep -q Connected && break
+            sleep 2
+          done
+          warp-cli --accept-tos status
+          curl -s https://www.cloudflare.com/cdn-cgi/trace | grep -E '^(loc|colo|warp)='
 
       - name: Restore persisted state
         uses: actions/cache/restore@v6

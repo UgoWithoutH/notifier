@@ -12,9 +12,8 @@ shared.google_sheet.get_geographic_repartition_uninvested_amounts() - one
 extra Sheet read at the end of the run, after every platform job has
 already written its own "non investi" row.
 
-Only lists the platforms actually part of this workflow: Mintos is
-manual-login-only (reCAPTCHA, run separately via run_manual_platform.ps1), and
-Monefit/Go & Grow have no "non investi" row at all (their whole balance is
+Only lists the platforms actually part of this workflow: Monefit/Go & Grow
+have no "non investi" row at all (their whole balance is
 already "invested" - see fill_geographic_repartition_uninvested_amount()'s
 docstring in shared/google_sheet.py).
 
@@ -43,7 +42,7 @@ STATE_PATH = Path(__file__).resolve().parent.parent / "diversification" / "uninv
 
 WORKFLOW_PLATFORMS = [
     "Swaper", "Iuvo", "Afranga", "Bienprêter", "Lendermarket",
-    "Loanch", "Peerberry", "Bricks", "Nectaro", "Debitum", "Income Marketplace", "Twino", "Lande",
+    "Loanch", "Peerberry", "Bricks", "Nectaro", "Debitum", "Income Marketplace", "Twino", "Lande", "Mintos",
 ]
 
 
