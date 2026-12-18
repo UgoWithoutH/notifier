@@ -83,6 +83,8 @@ CHROME_CANDIDATES = [
 # Persistent (not TEMP) so cookies/history survive between runs and Cloudflare sees a lived-in profile.
 PROFILE_DIR = os.path.join(os.path.expanduser("~"), ".twino_get_session_chrome_profile")
 CHALLENGE_TITLES = ("un instant", "just a moment", "attention required", "performing", "www.twino.eu")
+# Centre of the "Verify you are human" checkbox in the page's viewport (1280 px wide window), see _click_challenge_checkbox.
+CHALLENGE_CHECKBOX_VIEWPORT_POS = (213, 337)
 
 TWINO_EMAIL = os.environ.get("TWINO_EMAIL")
 TWINO_PASSWORD = os.environ.get("TWINO_PASSWORD")
@@ -131,8 +133,29 @@ def _page_displayed() -> bool:
     return bool(targets) and not targets[0].get("title", "").lower().startswith(CHALLENGE_TITLES)
 
 
+def _click_challenge_checkbox() -> None:
+    """CI only: Cloudflare shows a "Verify you are human" checkbox (seen in the screenshot of the failed runs) at a fixed
+    spot of the page, left-aligned. Chrome runs on a virtual display without window manager, so the height of its toolbar
+    is unknown: real X clicks (xdotool, not CDP, which Turnstile detects) are tried on a few candidate offsets - on the
+    blank challenge page the wrong ones are harmless."""
+    if not shutil.which("xdotool"):
+        log.warning("xdotool not installed - cannot click the Cloudflare checkbox.")
+        return
+    for toolbar_offset in range(60, 181, 20):
+        if _page_displayed():
+            return
+        y = CHALLENGE_CHECKBOX_VIEWPORT_POS[1] + toolbar_offset
+        subprocess.run(["xdotool", "mousemove", "--sync", str(CHALLENGE_CHECKBOX_VIEWPORT_POS[0]), str(y)], check=False)
+        time.sleep(0.4)
+        subprocess.run(["xdotool", "click", "1"], check=False)
+        time.sleep(1.5)
+    log.info("Clicked the Cloudflare checkbox candidates.")
+
+
 def _wait_for_page(timeout: float, settle: float = 2) -> bool:
-    deadline = time.time() + timeout
+    start = time.time()
+    deadline = start + timeout
+    clicks = 0
     log.info("Waiting for the Cloudflare check to pass (solve it by hand in Chrome if it asks)...")
     while time.time() < deadline:
         if _page_displayed():
@@ -140,6 +163,9 @@ def _wait_for_page(timeout: float, settle: float = 2) -> bool:
             if _page_displayed():
                 log.info("Twino page displayed - continuing automatically.")
                 return True
+        if IN_CI and clicks < 3 and time.time() - start > 15 + 25 * clicks:
+            clicks += 1
+            _click_challenge_checkbox()
         time.sleep(0.5)
     log.error("Tabs seen when giving up: %r", [(t.get("title"), t.get("url")) for t in _page_titles()])
     return False
@@ -214,7 +240,7 @@ def main() -> None:
         *_chrome_ci_flags(),
         LOGIN_URL,
     ])
-    for _ in range(20):
+    for _ in range(60):
         if _debug_port_open():
             break
         time.sleep(0.5)

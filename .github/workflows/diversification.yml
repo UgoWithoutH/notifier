@@ -1152,7 +1152,7 @@ jobs:
       - name: Install Xvfb (virtual display for a non-headless Chrome)
         run: |
           sudo apt-get update || true
-          sudo apt-get install -y xvfb
+          sudo apt-get install -y xvfb xdotool
           google-chrome --version
 
       - name: Restore XIRR cashflow cache

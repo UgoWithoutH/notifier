@@ -49,7 +49,7 @@ jobs:
       - name: Install Xvfb
         run: |
           sudo apt-get update || true
-          sudo apt-get install -y xvfb
+          sudo apt-get install -y xvfb xdotool
           google-chrome --version
 
       - name: Show the runner's public IP
