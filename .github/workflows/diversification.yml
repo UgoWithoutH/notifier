@@ -79,6 +79,16 @@ on:
         type: boolean
         required: false
         default: true
+      # Twino sits behind a Cloudflare challenge that is only passed by a real
+      # Chrome (see diversification/twino_get_session.py), UNVERIFIED from a
+      # GitHub runner's IP. Default false so the cron-job.org trigger (which
+      # relies on defaults) doesn't turn red: run it manually once, and set
+      # the default to true if it works.
+      run_twino:
+        description: "Twino"
+        type: boolean
+        required: false
+        default: false
       # Set the default to true to re-enable the recap email (also applies
       # to the cron-job.org trigger, which relies on defaults).
       send_recap_email:
@@ -89,6 +99,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   swaper:
@@ -1114,8 +1125,103 @@ jobs:
             diversification/incomemarketplace_rate_history_state.json
           key: income-marketplace-diversification-state-${{ github.run_id }}
 
-  recap_email:
+  twino:
     needs: income_marketplace
+    if: ${{ always() && inputs.run_twino }}
+    runs-on: ubuntu-22.04
+    concurrency:
+      group: twino-diversification
+      cancel-in-progress: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      # Twino's Cloudflare challenge blocks every Playwright-launched browser
+      # (tested), so diversification/twino_get_session.py starts the runner's
+      # own Google Chrome as a plain process (NOT headless) on a virtual
+      # display and only attaches over CDP once the login page is shown.
+      - name: Install Xvfb (virtual display for a non-headless Chrome)
+        run: |
+          sudo apt-get update || true
+          sudo apt-get install -y xvfb
+          google-chrome --version
+
+      - name: Restore XIRR cashflow cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            diversification/twino_xirr_cashflows_state.json
+            diversification/twino_duration_status_state.json
+            diversification/twino_rate_history_state.json
+          key: twino-diversification-state-${{ github.run_id }}
+          restore-keys: |
+            twino-diversification-state-
+
+      # One login for the whole range: twino_get_session.py reads
+      # REPORT_DATE_MONTHS (last day of every month, JJ/MM/AAAA).
+      - name: Run Twino diversification report
+        env:
+          TWINO_EMAIL: ${{ secrets.TWINO_EMAIL }}
+          TWINO_PASSWORD: ${{ secrets.TWINO_PASSWORD }}
+          TWINO_TOTP_SECRET: ${{ secrets.TWINO_TOTP_SECRET }}
+          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+          GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          START_MONTH: ${{ github.event.inputs.start_month }}
+          END_MONTH: ${{ github.event.inputs.end_month }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$START_MONTH" || -n "$END_MONTH" ]]; then
+            START_MONTH="${START_MONTH:-$END_MONTH}"
+            END_MONTH="${END_MONTH:-$START_MONTH}"
+            month_re='^(0[1-9]|1[0-2])/[0-9]{4}$'
+            if [[ ! "$START_MONTH" =~ $month_re || ! "$END_MONTH" =~ $month_re ]]; then
+              echo "start_month/end_month must be in MM/AAAA format." >&2
+              exit 1
+            fi
+            current="${START_MONTH##*/}-${START_MONTH%%/*}-01"
+            end="${END_MONTH##*/}-${END_MONTH%%/*}-01"
+            if [[ $(date -d "$current" +%s) -gt $(date -d "$end" +%s) ]]; then
+              echo "start_month ($START_MONTH) is after end_month ($END_MONTH)." >&2
+              exit 1
+            fi
+            months=""
+            while [[ $(date -d "$current" +%s) -le $(date -d "$end" +%s) ]]; do
+              months="${months:+$months,}$(date -d "$current +1 month -1 day" +%d/%m/%Y)"
+              current=$(date -d "$current +1 month" +%Y-%m-%d)
+            done
+            export REPORT_DATE_MONTHS="$months"
+            echo "Twino: REPORT_DATE_MONTHS=$REPORT_DATE_MONTHS"
+          fi
+          xvfb-run -a --server-args="-screen 0 1280x960x24" python -m diversification.twino_get_session
+
+      - name: Save XIRR cashflow cache for the next run
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            diversification/twino_xirr_cashflows_state.json
+            diversification/twino_duration_status_state.json
+            diversification/twino_rate_history_state.json
+          key: twino-diversification-state-${{ github.run_id }}
+
+  recap_email:
+    needs: twino
     if: ${{ always() && inputs.send_recap_email }}
     runs-on: ubuntu-22.04
     steps:
@@ -1163,3 +1269,36 @@ jobs:
         with:
           path: diversification/uninvested_recap_state.json
           key: uninvested-recap-state-${{ github.run_id }}
+
+  # Last job, always runs: emails the failed jobs of this run (see
+  # scripts/send_workflow_failure_email.py). Nothing is sent when all
+  # jobs succeeded or were skipped.
+  failure_alert:
+    needs: recap_email
+    if: ${{ always() }}
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Email the failed jobs
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ALERT_JOB_NAME: failure_alert
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+        run: python -m scripts.send_workflow_failure_email

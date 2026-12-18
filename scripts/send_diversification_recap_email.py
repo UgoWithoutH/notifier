@@ -43,7 +43,7 @@ STATE_PATH = Path(__file__).resolve().parent.parent / "diversification" / "uninv
 
 WORKFLOW_PLATFORMS = [
     "Swaper", "Iuvo", "Afranga", "Bienprêter", "Lendermarket",
-    "Loanch", "Peerberry", "Bricks", "Nectaro", "Debitum", "Income Marketplace",
+    "Loanch", "Peerberry", "Bricks", "Nectaro", "Debitum", "Income Marketplace", "Twino",
 ]
 
 

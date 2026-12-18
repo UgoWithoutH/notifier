@@ -20,14 +20,12 @@ import logging
 from shared import rate_history as history
 from shared.amount_rounding import round_to_total
 from shared.google_sheet import (
-    GEO_SECTION_BOUNDARY_LABELS,
     _DURATION_AMOUNT_FORMAT,
     _DURATION_MONTH_CELL_FORMAT,
     _DURATION_ORIGINATOR_FORMAT,
     _DURATION_RATE_FORMAT,
     _DURATION_RATE_HEADER,
     _DURATION_ROW_FORMAT,
-    _DURATION_SECTION_LABELS,
     _TAUX_AMOUNT_COL as _DURATION_AMOUNT_COL,
     _TAUX_FIRST_MONTH_COL as _DURATION_FIRST_MONTH_COL,
     _TAUX_RATE_COL as _DURATION_RATE_COL,
@@ -36,7 +34,10 @@ from shared.google_sheet import (
     _duration_month_columns,
     _duration_own_section,
     _duration_sections,
+    _label_kinds,
+    _load_grid,
     get_worksheet_by_name,
+    _ensure_platform_row,
 )
 from shared.remaining_duration import months_to_term
 from shared.report_date import get_report_date
@@ -148,12 +149,12 @@ def _ensure_layout(worksheet, grid: list) -> list:
         if not text:
             values[_DURATION_AMOUNT_COL] = _DEFAULT_HORIZON
         format_row(row_idx, _SECTION_FORMATS, values)
-    platform_labels = {label.casefold() for label in GEO_SECTION_BOUNDARY_LABELS} - set(_DURATION_SECTION_LABELS) - {"bourse"}
+    platform_labels, _ = _label_kinds(grid)
     for row_idx, row in enumerate(grid, 1):
         if row and row[0].strip().casefold() in platform_labels:
             format_row(row_idx, _PLATFORM_FORMATS, {})
     _call_with_retry(worksheet.client.batch_update, worksheet.spreadsheet_id, {"requests": requests})
-    return _call_with_retry(worksheet.get_all_values)
+    return _load_grid(worksheet)
 
 
 def _horizon_months(sections: list, platform_row: int) -> int:
@@ -189,7 +190,7 @@ def fill_rate_amounts(
       et de "répartition géographique"). Sans total connu, la somme des prêts fait foi.
     Le bloc va jusqu'à la prochaine plateforme/section et est réécrit en entier à chaque exécution."""
     worksheet = get_worksheet_by_name(RATE_SHEET_NAME)
-    grid = _call_with_retry(worksheet.get_all_values)
+    grid = _load_grid(worksheet)
     grid = _ensure_layout(worksheet, grid)
 
     def cell(row_idx: int, col: int = 0) -> str:
@@ -198,9 +199,12 @@ def fill_rate_amounts(
 
     platform_row = next((i for i in range(1, len(grid) + 1) if cell(i).casefold() == platform.casefold()), None)
     if platform_row is None:
+        grid, _ = _ensure_platform_row(worksheet, grid, platform)
+        platform_row = next((i for i in range(1, len(grid) + 1) if cell(i).casefold() == platform.casefold()), None)
+    if platform_row is None:
         logger.warning("Plateforme '%s' non trouvée dans l'onglet '%s' - rien écrit.", platform, RATE_SHEET_NAME)
         return
-    boundaries = {label.casefold() for label in GEO_SECTION_BOUNDARY_LABELS} | {"crowdlending"}
+    boundaries = set().union(*_label_kinds(grid))
     boundaries.discard(platform.casefold())
     end_row = platform_row + 1
     while end_row <= len(grid) and cell(end_row).casefold() not in boundaries:
@@ -356,7 +360,7 @@ def fill_rate_amounts(
                 "range": _range(worksheet, final_row, final_row, _DURATION_FIRST_MONTH_COL, end_column),
                 "rows": [{"values": header_cells}], "fields": "userEnteredValue,userEnteredFormat",
             }})
-    platform_labels = {label.casefold() for label in GEO_SECTION_BOUNDARY_LABELS} - set(_DURATION_SECTION_LABELS) - {"bourse"}
+    platform_labels, _ = _label_kinds(grid)
     if final_months:
         for row_idx, row in enumerate(grid, 1):
             if row and row[0].strip().casefold() in platform_labels:

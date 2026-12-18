@@ -1,15 +1,15 @@
 <#
-Runs the LOCAL-ONLY manual-login helpers for Mintos and Lande, one after
-the other. Both open a real browser window and may need you to solve a
+Runs the LOCAL-ONLY manual-login helpers for Mintos, Lande and Twino, one
+after the other. They open a real browser window and may need you to solve a
 CAPTCHA/Turnstile challenge by hand - just follow the on-screen prompts.
-Each platform still runs even if the other one fails.
+Each platform still runs even if another one fails.
 
 By default (nothing passed, or everything left blank at the prompt),
 fetches the CURRENT month. To backfill a single past/future month, or a
 range of several months (mirrors the "Diversification Reports" GitHub
 workflow's start_month/end_month inputs), pass -StartMonth/-EndMonth
-(MM/AAAA, inclusive range) - Mintos and Lande each log in/open the
-browser only ONCE, then reuse that same session for every month in the
+(MM/AAAA, inclusive range) - each platform logs in/opens the
+browser only ONCE, then reuses that same session for every month in the
 range (REPORT_DATE set to the LAST day of each month in turn). Passing
 just one of the two treats it as a single month.
 
@@ -44,6 +44,10 @@ function Invoke-Platforms {
     Write-Host "`n=== Lande ===" -ForegroundColor Cyan
     .\.venv\Scripts\python.exe -m diversification.lande_get_session
     $script:landeExit = $LASTEXITCODE
+
+    Write-Host "`n=== Twino ===" -ForegroundColor Cyan
+    .\.venv\Scripts\python.exe -m diversification.twino_get_session
+    $script:twinoExit = $LASTEXITCODE
 }
 
 if (-not $StartMonth -and -not $EndMonth) {
@@ -53,6 +57,7 @@ if (-not $StartMonth -and -not $EndMonth) {
     Write-Host "`n=== Summary ===" -ForegroundColor Cyan
     Write-Host ("Mintos: {0}" -f $(if ($mintosExit -eq 0) { "OK" } else { "FAILED (exit $mintosExit)" }))
     Write-Host ("Lande:  {0}" -f $(if ($landeExit -eq 0) { "OK" } else { "FAILED (exit $landeExit)" }))
+    Write-Host ("Twino:  {0}" -f $(if ($twinoExit -eq 0) { "OK" } else { "FAILED (exit $twinoExit)" }))
     exit 0
 }
 
@@ -96,3 +101,4 @@ Remove-Item Env:\REPORT_DATE -ErrorAction SilentlyContinue
 Write-Host "`n=== Summary ===" -ForegroundColor Cyan
 Write-Host ("Mintos: {0}" -f $(if ($mintosExit -eq 0) { "OK" } else { "FAILED (exit $mintosExit)" }))
 Write-Host ("Lande:  {0}" -f $(if ($landeExit -eq 0) { "OK" } else { "FAILED (exit $landeExit)" }))
+Write-Host ("Twino:  {0}" -f $(if ($twinoExit -eq 0) { "OK" } else { "FAILED (exit $twinoExit)" }))

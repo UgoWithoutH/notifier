@@ -344,6 +344,104 @@ def find_first_cell_containing_below(grid, start_row, start_col, search_text: st
     return None
 
 
+_structure_alerts_sent: set = set()
+
+
+def _structure_email(message: str, alert: bool = True) -> None:
+    """Prévient par mail d'un problème (alert=True) ou d'une modification automatique (alert=False) de la structure du
+    Sheet, une seule fois par message et par exécution. N'échoue jamais."""
+    if (message, alert) in _structure_alerts_sent:
+        return
+    _structure_alerts_sent.add((message, alert))
+    try:
+        from shared.notifier import send_sheet_structure_email
+        send_sheet_structure_email([message], alert=alert)
+    except Exception:
+        logger.exception("Envoi du mail sur la structure du Sheet impossible.")
+
+
+class _StyledGrid(list):
+    """Grille de valeurs (get_all_values) qui sait aussi quelles lignes sont des plateformes ou des secteurs d'après la
+    MISE EN FORME de leur libellé, voir row_kinds(). Une liste ordinaire en tout point par ailleurs."""
+
+    def __init__(self, rows, worksheet=None):
+        super().__init__(rows)
+        self._worksheet = worksheet
+        self._kinds_by_col = {}
+
+    def row_kinds(self, col: int = 1):
+        """{ligne 1-based: "platform" | "section"} pour la colonne `col` (1-based), ou None si la mise en forme est
+        illisible ou ne contient aucune plateforme (l'appelant se rabat alors sur les listes de libellés).
+
+        Une ligne de secteur ("Crowdlending", "Crowdlending savings"...) est en gras, police >= 11. Une ligne de
+        plateforme est en gras, alignée à gauche, police <= 10, ni italique ni "Total ..." : les sociétés de prêt, les
+        statuts et les lignes de données ne sont jamais en gras (ou alors alignés à droite, comme les "Total ...")."""
+        if col in self._kinds_by_col:
+            return self._kinds_by_col[col]
+        kinds = None
+        if self._worksheet is not None and len(self):
+            try:
+                letter = _col_letter(col)
+                meta = _call_with_retry(
+                    self._worksheet.spreadsheet.fetch_sheet_metadata,
+                    {
+                        "includeGridData": True,
+                        "ranges": [f"'{self._worksheet.title}'!{letter}1:{letter}{len(self)}"],
+                        "fields": "sheets(data(rowData(values(formattedValue,effectiveFormat(textFormat(bold,fontSize,italic),horizontalAlignment)))))",
+                    },
+                )
+                row_data = meta["sheets"][0]["data"][0].get("rowData", [])
+                kinds = {}
+                for row_idx, row in enumerate(row_data, 1):
+                    cells = row.get("values", [])
+                    cell = cells[0] if cells else {}
+                    text = (cell.get("formattedValue") or "").strip()
+                    fmt = cell.get("effectiveFormat", {})
+                    text_format = fmt.get("textFormat", {})
+                    if not text or not text_format.get("bold"):
+                        continue
+                    if (text_format.get("fontSize") or 10) >= 11:
+                        kinds[row_idx] = "section"
+                    elif (
+                        fmt.get("horizontalAlignment") == "LEFT"
+                        and not text_format.get("italic")
+                        and not text.casefold().startswith("total")
+                    ):
+                        kinds[row_idx] = "platform"
+                if "platform" not in kinds.values():
+                    _structure_email(f"Aucune plateforme reconnue d'après la mise en forme de l'onglet '{self._worksheet.title}' (colonne {letter}) - repli sur les listes de libellés du code.")
+                    kinds = None
+            except Exception as exc:
+                logger.warning("Mise en forme de '%s' illisible (%s) - repli sur les listes de libellés.", self._worksheet.title, exc)
+                _structure_email(f"Mise en forme de l'onglet '{self._worksheet.title}' illisible ({exc}) - repli sur les listes de libellés du code.")
+                kinds = None
+        self._kinds_by_col[col] = kinds
+        return kinds
+
+
+def _load_grid(worksheet):
+    """worksheet.get_all_values() en une _StyledGrid (la mise en forme n'est lue qu'à la demande, voir row_kinds())."""
+    return _StyledGrid(_call_with_retry(worksheet.get_all_values), worksheet)
+
+
+def _label_kinds(grid, col: int = 1):
+    """(noms de plateformes, noms de secteurs) de la colonne `col` (1-based) de `grid`, en minuscules : détectés par la
+    mise en forme des libellés (aucune plateforme n'est à déclarer) ; à défaut, d'après les listes
+    GEO_SECTION_BOUNDARY_LABELS / _DURATION_SECTION_LABELS."""
+    kinds = grid.row_kinds(col) if isinstance(grid, _StyledGrid) else None
+    if kinds:
+        def label(row_idx):
+            row = grid[row_idx - 1]
+            text = row[col - 1].strip() if len(row) >= col else ""
+            return re.sub(r"\s*\(.*?\)\s*$", "", text).strip().casefold()
+        return (
+            {label(i) for i, kind in kinds.items() if kind == "platform"},
+            {label(i) for i, kind in kinds.items() if kind == "section"},
+        )
+    sections = set(_DURATION_SECTION_LABELS) | {"bourse"}
+    return {label.casefold() for label in GEO_SECTION_BOUNDARY_LABELS} - sections, sections
+
+
 def fill_current_month_amounts(
     platform: str, amounts: dict, section: str = "Crowdlending", skip_total: bool = False
 ):
@@ -367,7 +465,7 @@ def fill_current_month_amounts(
         return
 
     # 1 seul appel API pour charger toute la feuille
-    grid = _call_with_retry(worksheet.get_all_values)
+    grid = _load_grid(worksheet)
 
     section_pos = find_cell_by_value(grid, section)
     if not section_pos:
@@ -479,7 +577,7 @@ def fill_current_month_amounts_with_labels(
         logger.warning("Aucune feuille Dashboard de l'année - rien écrit pour %s.", platform)
         return
 
-    grid = _call_with_retry(worksheet.get_all_values)
+    grid = _load_grid(worksheet)
 
     section_pos = find_cell_by_value(grid, section)
     if not section_pos:
@@ -565,7 +663,7 @@ def fill_current_month_bonus_breakdown(platform: str, breakdown: dict, section: 
         return
 
     # 1 seul appel API pour charger toute la feuille
-    grid = _call_with_retry(worksheet.get_all_values)
+    grid = _load_grid(worksheet)
 
     section_pos = find_cell_by_value(grid, section)
     if not section_pos:
@@ -680,32 +778,14 @@ def find_rows_by_texts_below(grid, start_row, start_col, texts: list, max_rows: 
 
     return found
 
-# Labels susceptibles de marquer la fin du bloc de sociétés de prêt d'une
-# plateforme sous "Répartition géographique" - soit la ligne d'une AUTRE
-# plateforme, soit un en-tête de sous-section (ex. "Crowdlending savings").
-# Utilisé par fill_geographic_repartition_amounts() (paramètre `platform`)
-# pour détecter automatiquement la fin du bloc d'une plateforme sans que
-# chaque appelant ait besoin de préciser explicitement la borne de fin.
-# Layout réel vérifié le 2026-07-30 (ordre constaté : Afranga, Iuvo,
-# Lendermarket, Loanch, Mintos, Peerberry, Swaper, puis "Crowdlending
-# savings" [Monefit/Go & Grow], puis "Crowdlending agricole" [Lande]) -
-# mais la recherche ci-dessous ne dépend pas de cet ordre précis : elle
-# prend simplement la première de ces étiquettes trouvée sous la ligne de
-# la plateforme donnée, quelle que soit sa position dans cette liste.
-# BUG FIXÉ 2026-08-01 : "Bienprêter" manquait de cette liste - son bloc
-# (une ligne plateforme + jusqu'à 19 lignes emprunteur) se trouve entre
-# Afranga et Iuvo, donc _find_geo_block_end_row() pour Afranga ne
-# reconnaissait aucune ligne du bloc Bienprêter comme frontière et
-# continuait jusqu'à "Iuvo" - le zero-fill d'Afranga avalait alors TOUT le
-# bloc Bienprêter (sa propre ligne D + chaque emprunteur) en écrivant 0
-# partout, aucun de ces noms ne correspondant jamais à un loan originator
-# Afranga. Reproduit et confirmé en lecture seule (sans écriture réelle)
-# via _zero_fill_missing_geo_rows().
+# REPLI uniquement : la fin du bloc d'une plateforme est détectée par la mise en forme des libellés (gras = plateforme
+# ou secteur, voir _StyledGrid.row_kinds / _label_kinds) ; cette liste ne sert que si la mise en forme est illisible.
+# Historique : "Bienprêter" manquait de la liste (2026-08-01) et le zero-fill d'Afranga avalait tout son bloc - un
+# nouvel oubli de ce genre n'est plus possible avec la détection par mise en forme.
 GEO_SECTION_BOUNDARY_LABELS = [
     "Afranga", "Bienprêter", "Iuvo", "Lendermarket", "Loanch", "Mintos", "Peerberry",
     "Swaper", "Monefit", "Go & Grow", "Lande", "Bricks", "Nectaro", "Debitum",
-    "Income Marketplace",
-    "Crowdlending savings", "Crowdlending agricole", "Crowdfunding immobilier", "Bourse",
+    "Income Marketplace", "Twino", "Crowdlending agricole", "Crowdfunding immobilier", "Bourse",
 ]
 
 
@@ -716,7 +796,9 @@ def _section_reference_updates(grid, geo_col: int, geo_row: int, platform_row: i
     section_row = platform_row - 1
     section_cells = grid[section_row - 1] if section_row > geo_row else []
     section_name = section_cells[geo_col - 1].strip().casefold() if geo_col - 1 < len(section_cells) else ""
-    if not (section_name.startswith("crowd") and section_name in {label.casefold() for label in GEO_SECTION_BOUNDARY_LABELS}):
+    _, section_names = _label_kinds(grid, geo_col)
+    # Les sections "Crowdlending" (total général) et "Crowdlending savings" ont toujours été laissées telles quelles.
+    if not (section_name.startswith("crowd") and section_name in section_names - {"crowdlending", "crowdlending savings"}):
         return []
     updates = []
     for country_col in sorted(country_cols):
@@ -739,12 +821,19 @@ def _find_geo_block_end_row(grid, geo_row: int, geo_col: int, platform_row: int,
     """
     candidate_rows = []
 
-    for label in GEO_SECTION_BOUNDARY_LABELS:
-        if label == platform:
-            continue
-        row = find_first_cell_containing_below(grid, platform_row, geo_col, label)
-        if row and row > platform_row:
-            candidate_rows.append(row)
+    kinds = grid.row_kinds(geo_col) if isinstance(grid, _StyledGrid) else None
+    if kinds:
+        # Mise en forme : la fin du bloc est la ligne de plateforme ou de secteur suivante (gras), sans liste de noms.
+        next_row = next((row for row in sorted(kinds) if row > platform_row), None)
+        if next_row:
+            candidate_rows.append(next_row)
+    else:
+        for label in GEO_SECTION_BOUNDARY_LABELS:
+            if label == platform:
+                continue
+            row = find_first_cell_containing_below(grid, platform_row, geo_col, label)
+            if row and row > platform_row:
+                candidate_rows.append(row)
 
     blank_streak = 0
     for row_idx in range(platform_row + 1, len(grid) + 1):
@@ -839,7 +928,7 @@ def fill_geographic_repartition_uninvested_amount(platform: str, amount):
     logger.info("Début mise à jour 'non investi' pour %s (%s)", platform, amount)
 
     worksheet = get_worksheet_by_name("Répartition géographique")
-    grid = _call_with_retry(worksheet.get_all_values)
+    grid = _load_grid(worksheet)
 
     geo_pos = find_cell_by_value(grid, "Répartition géographique")
     if not geo_pos:
@@ -881,7 +970,7 @@ def get_geographic_repartition_uninvested_amounts(platforms: list) -> dict:
     du dict.
     """
     worksheet = get_worksheet_by_name("Répartition géographique")
-    grid = _call_with_retry(worksheet.get_all_values)
+    grid = _load_grid(worksheet)
 
     geo_pos = find_cell_by_value(grid, "Répartition géographique")
     if not geo_pos:
@@ -1042,7 +1131,7 @@ def _ensure_geo_country_columns(worksheet, grid, geo_row: int, geo_col: int, cou
     except Exception as exc:
         logger.exception("Création de colonne pays dans 'Répartition géographique' interrompue.")
         issues.append(f"Création d'une colonne pays interrompue ({exc}) - vérifier l'onglet 'répartition géographique'.")
-        return _call_with_retry(worksheet.get_all_values)
+        return _load_grid(worksheet)
     finally:
         if added_columns:
             _notify_geo_columns_added(added_columns, context)
@@ -1159,7 +1248,7 @@ def _create_geo_country_columns(worksheet, grid, geo_row: int, geo_col: int, cou
             _call_with_retry(worksheet.batch_update, widened_totals, value_input_option="USER_ENTERED")
         _extend_edge_banded_ranges(worksheet, dest, issues)
         added_columns.append((country, _col_letter(insert_col)))
-        grid = _call_with_retry(worksheet.get_all_values)
+        grid = _load_grid(worksheet)
 
     return grid
 
@@ -1442,7 +1531,7 @@ def _fill_geographic_repartition_amounts(loan_originators: list, platform: str |
     worksheet = get_worksheet_by_name("Répartition géographique")
 
     # 1 seul appel API pour charger toute la feuille
-    grid = _call_with_retry(worksheet.get_all_values)
+    grid = _load_grid(worksheet)
 
     geo_pos = find_cell_by_value(grid, "Répartition géographique")
 
@@ -1696,8 +1785,9 @@ def _duration_sections(grid: list, amount_col: int = _DURATION_AMOUNT_COL) -> li
     """Secteurs de l'onglet (lignes "Crowdlending", "Crowdlending savings", "Crowdlending agricole",
     "Crowdfunding immobilier") : [(ligne 1-based, texte de l'horizon en colonne des montants, horizon en mois ou None)]."""
     sections = []
+    _, section_names = _label_kinds(grid)
     for row_idx, row in enumerate(grid, 1):
-        if row and row[0].strip().casefold() in _DURATION_SECTION_LABELS:
+        if row and row[0].strip().casefold() in section_names:
             text = row[amount_col].strip() if len(row) > amount_col else ""
             sections.append((row_idx, text, status_history.parse_horizon_months(text)))
     return sections
@@ -1796,12 +1886,92 @@ def _duration_block_bounds(grid: list, platform: str):
     platform_row = next((i for i in range(1, len(grid) + 1) if name(i) == platform.strip().casefold()), None)
     if platform_row is None:
         return None
-    boundaries = {label.casefold() for label in GEO_SECTION_BOUNDARY_LABELS} | {"crowdlending"}
+    boundaries = set().union(*_label_kinds(grid))
     boundaries.discard(platform.strip().casefold())
     end_row = platform_row + 1
     while end_row <= len(grid) and name(end_row) not in boundaries:
         end_row += 1
     return platform_row, end_row
+
+
+# Secteur ("durée" / "taux") sous lequel une plateforme absente de l'onglet est créée ; "Crowdlending" par défaut.
+PLATFORM_SECTIONS = {
+    "monefit": "crowdlending savings", "go & grow": "crowdlending savings",
+    "lande": "crowdlending agricole", "bricks": "crowdfunding immobilier",
+}
+
+
+def _alphabetical_key(name: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFKD", name.strip().casefold()) if not unicodedata.combining(c))
+
+
+def _ensure_platform_row(worksheet, grid: list, platform: str):
+    """Crée la ligne de `platform` (colonne A) dans l'onglet `worksheet` ("durée" ou "taux") si elle y est absente,
+    dans l'ordre alphabétique des plateformes de son secteur (voir PLATFORM_SECTIONS), avec la mise en forme d'une
+    plateforme voisine. Le contenu du bloc (sociétés, statuts, durées, total) est ensuite écrit par l'appelant.
+    Retourne (grille à jour, True si la ligne vient d'être créée). Ne fait rien (False) si le secteur de la plateforme est
+    introuvable. Les plateformes et secteurs de l'onglet sont reconnus à leur mise en forme (voir _StyledGrid.row_kinds)."""
+    def name(row_idx: int) -> str:
+        row = grid[row_idx - 1]
+        return row[0].strip().casefold() if row else ""
+
+    platform_key = platform.strip().casefold()
+    if any(name(i) == platform_key for i in range(1, len(grid) + 1)):
+        return grid, False
+    platform_labels, section_labels = _label_kinds(grid)
+    section_label = PLATFORM_SECTIONS.get(platform_key, "crowdlending")
+    section_row = next((i for i in range(1, len(grid) + 1) if name(i) == section_label), None)
+    if section_row is None:
+        logger.warning("Secteur '%s' introuvable dans l'onglet '%s' - plateforme '%s' non créée.", section_label, worksheet.title, platform)
+        _structure_email(f"Secteur '{section_label}' introuvable dans l'onglet '{worksheet.title}' : la ligne de la plateforme '{platform}' n'a pas été créée (à ajouter à la main).")
+        return grid, False
+
+    stop_labels = platform_labels | section_labels
+    section_end = next((i for i in range(section_row + 1, len(grid) + 1) if name(i) in section_labels), len(grid) + 1)
+    platform_rows = [i for i in range(section_row + 1, section_end) if name(i) in platform_labels]
+
+    # Plateformes triées du début du secteur : une rupture d'ordre (ex. un sous-groupe posé à la suite) arrête la série.
+    ordered = []
+    for row_idx in platform_rows:
+        if ordered and _alphabetical_key(name(row_idx)) < _alphabetical_key(name(ordered[-1])):
+            break
+        ordered.append(row_idx)
+    new_key = _alphabetical_key(platform)
+    insert_row = next((i for i in ordered if _alphabetical_key(name(i)) > new_key), None)
+    if insert_row is None:
+        if ordered:
+            last = ordered[-1]
+            insert_row = next((i for i in range(last + 1, section_end) if name(i) in stop_labels), section_end)
+        else:
+            insert_row = section_row + 1
+    neighbours = [i for i in ordered if i < insert_row][-1:] + [i for i in platform_rows if i >= insert_row][:1] + platform_rows[:1]
+    if not neighbours:  # secteur sans autre plateforme : mise en forme d'une plateforme de l'onglet
+        neighbours = [i for i in range(1, len(grid) + 1) if name(i) in platform_labels][:1]
+    template_row = neighbours[0] if neighbours else None
+
+    requests = [{"insertDimension": {
+        "range": {"sheetId": worksheet.id, "dimension": "ROWS", "startIndex": insert_row - 1, "endIndex": insert_row},
+        "inheritFromBefore": True,
+    }}]
+    if template_row is not None:
+        shifted_template = template_row + 1 if template_row >= insert_row else template_row
+        requests.append({"copyPaste": {
+            "source": {"sheetId": worksheet.id, "startRowIndex": shifted_template - 1, "endRowIndex": shifted_template},
+            "destination": {"sheetId": worksheet.id, "startRowIndex": insert_row - 1, "endRowIndex": insert_row},
+            "pasteType": "PASTE_FORMAT",
+        }})
+    requests.append({"updateCells": {
+        "range": {
+            "sheetId": worksheet.id, "startRowIndex": insert_row - 1, "endRowIndex": insert_row,
+            "startColumnIndex": 0, "endColumnIndex": 1,
+        },
+        "rows": [{"values": [{"userEnteredValue": {"stringValue": platform}}]}],
+        "fields": "userEnteredValue",
+    }})
+    logger.info("Plateforme '%s' absente de l'onglet '%s' - création de sa ligne en %s (ordre alphabétique du secteur).", platform, worksheet.title, insert_row)
+    _call_with_retry(worksheet.client.batch_update, worksheet.spreadsheet_id, {"requests": requests})
+    _structure_email(f"Plateforme '{platform}' absente de l'onglet '{worksheet.title}' : ligne créée en {insert_row} (ordre alphabétique du secteur '{section_label}').", alert=False)
+    return _load_grid(worksheet), True
 
 
 def _duration_originator_buyback_texts(grid: list, platform_row: int, end_row: int) -> dict:
@@ -1850,7 +2020,7 @@ def buyback_days_for(platform: str, originator: str):
         return None
     if cache_key not in _buyback_days_cache:
         try:
-            grid = _call_with_retry(get_worksheet_by_name(DURATION_SHEET_NAME).get_all_values)
+            grid = _load_grid(get_worksheet_by_name(DURATION_SHEET_NAME))
             bounds = _duration_block_bounds(grid, platform)
             texts = _duration_originator_buyback_texts(grid, *bounds) if bounds else {}
             _buyback_days_cache[cache_key] = (
@@ -2073,7 +2243,7 @@ def fill_remaining_duration_amounts(
     """
     bought_back = {name.strip().casefold(): float(amount) for name, amount in (bought_back or {}).items()}
     worksheet = get_worksheet_by_name(DURATION_SHEET_NAME)
-    grid = _call_with_retry(worksheet.get_all_values)
+    grid = _load_grid(worksheet)
     if _duration_layout_is_legacy(grid):
         # Ancien format : on insère la colonne B (les références des formules suivent automatiquement).
         logger.info("Ancien format de '%s' détecté - insertion de la colonne B des durées.", DURATION_SHEET_NAME)
@@ -2081,7 +2251,7 @@ def fill_remaining_duration_amounts(
             "range": {"sheetId": worksheet.id, "dimension": "COLUMNS", "startIndex": 1, "endIndex": 2},
             "inheritFromBefore": True,
         }}]})
-        grid = _call_with_retry(worksheet.get_all_values)
+        grid = _load_grid(worksheet)
     if _duration_layout_lacks_rate_column(grid):
         # Colonne des rendements à insérer avant les montants (les références des formules suivent automatiquement).
         logger.info("Colonne des rendements absente de '%s' - insertion.", DURATION_SHEET_NAME)
@@ -2102,7 +2272,7 @@ def fill_remaining_duration_amounts(
                 "fields": "userEnteredValue,userEnteredFormat(horizontalAlignment,textFormat)",
             }})
         _call_with_retry(worksheet.client.batch_update, worksheet.spreadsheet_id, {"requests": rate_column_requests})
-        grid = _call_with_retry(worksheet.get_all_values)
+        grid = _load_grid(worksheet)
     if _duration_layout_lacks_buyback_term_column(grid):
         # Colonne C des durées avant buyback à insérer avant les rendements (les références des formules suivent automatiquement).
         logger.info("Colonne C des durées avant buyback absente de '%s' - insertion.", DURATION_SHEET_NAME)
@@ -2125,7 +2295,7 @@ def fill_remaining_duration_amounts(
                 "fields": "userEnteredValue,userEnteredFormat(horizontalAlignment,textFormat)",
             }})
         _call_with_retry(worksheet.client.batch_update, worksheet.spreadsheet_id, {"requests": buyback_column_requests})
-        grid = _call_with_retry(worksheet.get_all_values)
+        grid = _load_grid(worksheet)
 
     def cell(row_idx: int, col: int = 0) -> str:
         row = grid[row_idx - 1]
@@ -2134,17 +2304,25 @@ def fill_remaining_duration_amounts(
     platform_row = next(
         (i for i in range(1, len(grid) + 1) if cell(i).casefold() == platform.casefold()), None
     )
+    created_platform_row = False
+    if platform_row is None:
+        grid, created_platform_row = _ensure_platform_row(worksheet, grid, platform)
+        platform_row = next(
+            (i for i in range(1, len(grid) + 1) if cell(i).casefold() == platform.casefold()), None
+        )
     if platform_row is None:
         logger.warning("Plateforme '%s' non trouvée dans l'onglet '%s' - rien écrit.", platform, DURATION_SHEET_NAME)
         return
 
     amount_letter = _col_letter(_DURATION_AMOUNT_COL + 1)
     total_cell = _call_with_retry(worksheet.get, f"{amount_letter}{platform_row}", value_render_option="FORMULA")
-    has_total_formula = bool(
+    # Une ligne tout juste créée n'a pas encore de total : il est posé avec le bloc.
+    has_total_formula = created_platform_row or bool(
         total_cell and total_cell[0] and f"INDEX('{DURATION_SHEET_NAME}'!{amount_letter}:{amount_letter}" in str(total_cell[0][0])
     )
 
-    boundaries = {label.casefold() for label in GEO_SECTION_BOUNDARY_LABELS} | {"crowdlending"}
+    platform_names, section_names = _label_kinds(grid)
+    boundaries = platform_names | section_names
     boundaries.discard(platform.casefold())
     # Le bloc va jusqu'à la prochaine plateforme/section (ou la fin de la feuille), SANS s'arrêter aux
     # cellules vides : des lignes orphelines (nom vide, durées d'anciens runs) y traînaient sinon
@@ -2582,7 +2760,7 @@ def fill_platform_loan_geo_amounts(
     logger.info("Début mise à jour Répartition géographique / %s (%d prêt(s))", platform, len(loan_amounts))
     issues = []
     worksheet = get_worksheet_by_name("Répartition géographique")
-    grid = _call_with_retry(worksheet.get_all_values)
+    grid = _load_grid(worksheet)
 
     geo_pos = find_cell_by_value(grid, "Répartition géographique")
     if not geo_pos:
@@ -2825,7 +3003,7 @@ def _fill_bricks_project_geo_amounts(project_amounts: dict, project_statuses=Non
         "Bricks", project_amounts, project_statuses, BRICKS_STATUS_ORDER, BRICKS_STATUS_HEADER_LABELS, _bricks_status_of_header,
     )
     worksheet = get_worksheet_by_name("Répartition géographique")
-    grid = _call_with_retry(worksheet.get_all_values)
+    grid = _load_grid(worksheet)
     geo_pos = find_cell_by_value(grid, "Répartition géographique")
     section_row = find_first_cell_containing_below(grid, geo_pos[0], geo_pos[1], "Crowdfunding immobilier") if geo_pos else None
     platform_row = find_first_cell_containing_below(grid, geo_pos[0], geo_pos[1], "Bricks") if geo_pos else None
@@ -2899,7 +3077,7 @@ def fill_bienpreter_borrower_geo_amounts(borrowers: dict):
     issues = []
 
     worksheet = get_worksheet_by_name("Répartition géographique")
-    grid = _call_with_retry(worksheet.get_all_values)
+    grid = _load_grid(worksheet)
 
     geo_pos = find_cell_by_value(grid, "Répartition géographique")
     if not geo_pos:
@@ -3104,7 +3282,7 @@ def get_geo_platform_snapshot(platform: str, next_label: str) -> dict:
       est vide).
     """
     worksheet = get_worksheet_by_name("Répartition géographique")
-    grid = _call_with_retry(worksheet.get_all_values)
+    grid = _load_grid(worksheet)
 
     geo_pos = find_cell_by_value(grid, "Répartition géographique")
     if not geo_pos:
