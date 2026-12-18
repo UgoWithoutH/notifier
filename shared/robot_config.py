@@ -1,4 +1,5 @@
-"""Configuration des robots d'investissement (Lendermarket, Swaper, PeerBerry)
+"""Configuration des robots d'investissement (Afranga, Income Marketplace, Lendermarket,
+Mintos, Swaper ; PeerBerry pour les colonnes de base)
 lue depuis l'onglet Google Sheets "config robots".
 
 Structure de l'onglet (une ligne d'en-tête, repérée par la cellule "Nom"
@@ -61,6 +62,12 @@ suivante) :
 - Score risque min (colonne facultative, propre à Mintos, lue sur la ligne de
   chaque loan) : les notes dont le score de risque du loan originator est
   inférieur sont ignorées. Vide = pas de borne.
+- Plage horaire début / fin (colonnes facultatives, ligne de la PLATEFORME, heure
+  du fuseau Europe/Paris, ex. "21:00" et "22:00") : le robot ne tourne que dans
+  cette plage quotidienne (début inclus, fin exclue ; fin <= début = plage qui
+  passe minuit, ex. 22:00 -> 02:00). Le cron cron-job.org est aussi restreint
+  aux heures de la plage. Les deux vides = tourne toute la journée ; une seule
+  renseignée ou valeur invalide = avertissement et plage ignorée.
 """
 
 import logging
@@ -70,7 +77,14 @@ from dataclasses import dataclass, field
 from math import floor, inf
 from pathlib import Path
 
-from shared.cron_schedule import DEFAULT_STATE as CRON_DEFAULT_STATE, ensure_schedule_interval, parse_duration_minutes
+from shared.cron_schedule import (
+    DEFAULT_STATE as CRON_DEFAULT_STATE,
+    ensure_schedule_interval,
+    format_run_window,
+    in_run_window,
+    parse_duration_minutes,
+    parse_run_window,
+)
 from shared.google_sheet import _call_with_retry, get_worksheet_by_name
 from shared.state import load_state
 
@@ -113,6 +127,8 @@ _OPTIONAL_COLUMN_PREFIXES = {
     "early_buyback": "early buyback",
     "max_late_exposure": "exposition max prets en retard",
     "min_risk_score": "score risque min",
+    "run_start": "plage horaire debut",
+    "run_end": "plage horaire fin",
 }
 
 
@@ -273,6 +289,7 @@ class PlatformConfig:
     startup_wait_max_minutes: int | None = None
     keep_uninvested: float = 0.0
     country_max_amount: float | None = None
+    run_window: tuple | None = None
 
     def country_cap_label(self) -> str | None:
         return format_cap(self.country_max_pct, self.country_max_amount)
@@ -414,6 +431,10 @@ def get_platform_config(platform: str) -> PlatformConfig:
         log.warning("Config robot %s : 'Garder non investi' = '%s' invalide (ex. '200'), aucune somme gardée.", platform, keep_raw)
     config.keep_uninvested = max(0.0, keep or 0.0)
 
+    try:
+        config.run_window = parse_run_window(cell(grid[platform_idx], "run_start"), cell(grid[platform_idx], "run_end"))
+    except ValueError as exc:
+        log.warning("Config robot %s : %s, le robot tourne toute la journée.", platform, exc)
     for row in grid[platform_idx + 1:]:
         name = cell(row, "name")
         if not name:
@@ -460,8 +481,9 @@ def begin_run(platform: str, cron_job_id, state_file: Path) -> tuple:
     run (rien ne change si l'intervalle en cache est déjà bon ou si l'état du
     solde est inconnu). Retourne (arrêter, plage du jitter) : `arrêter` est
     True si aucune société de prêt de la plateforme n'est active (marché
-    primaire ou secondaire) ;
-    une config illisible ne bloque pas le run (False, (0, 0) : pas d'attente, cron
+    primaire ou secondaire) ou si l'heure actuelle est hors de la plage horaire
+    quotidienne du robot ("Plage horaire début / fin") ; une config illisible
+    ne bloque pas le run (False, (0, 0) : pas d'attente, cron
     inchangé), mais des temps de planification / d'attente non renseignés
     l'arrêtent (RuntimeError)."""
     try:
@@ -475,14 +497,25 @@ def begin_run(platform: str, cron_job_id, state_file: Path) -> tuple:
     if isinstance(sufficient, bool):
         ensure_schedule_interval(
             config.schedule_minutes(sufficient),
-            cron_job_id=cron_job_id, state_file=state_file, sufficient=sufficient,
+            cron_job_id=cron_job_id, state_file=state_file, sufficient=sufficient, window=config.run_window,
+        )
+    elif config.run_window:
+        # Solde du dernier run inconnu : on restreint quand même les heures du cron (intervalle "insuffisant",
+        # recalculé en fin de run), sinon un run hors plage ne corrigerait jamais le cron.
+        ensure_schedule_interval(
+            config.schedule_minutes(False),
+            cron_job_id=cron_job_id, state_file=state_file, sufficient=False, window=config.run_window,
         )
     else:
         log.info("%s : état du solde du dernier run inconnu, planification vérifiée après lecture du solde.", platform)
 
     if config.disabled:
         log.info("%s : aucune société de prêt active (primaire ou secondaire) dans 'config robots', run ignoré.", platform)
-    return config.disabled, wait_range
+        return True, wait_range
+    if not in_run_window(config.run_window):
+        log.info("%s : hors de la plage horaire du robot (%s), run ignoré.", platform, format_run_window(config.run_window))
+        return True, wait_range
+    return False, wait_range
 
 
 def is_platform_disabled(platform: str) -> bool:

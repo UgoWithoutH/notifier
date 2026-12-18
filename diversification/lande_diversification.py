@@ -3,12 +3,12 @@ fetcher.
 
 Same family as mintos_diversification.py: pure `requests` (no Playwright at
 runtime), authenticated with 3 session cookies captured by the separate
-LOCAL-only lande_get_session.py helper (see that file's docstring for why
-login can't be automated here). No email is sent - same as every other
+lande_get_session.py helper (see that file's docstring: it runs locally or in
+the "lande" job of diversification.yml). No email is sent - same as every other
 diversification script; feeds fill_current_month_amounts() (see
 google_sheet.py) so it can be filled into the Google Sheet.
 
-Why login is manual (mirrors Mintos, but for a different underlying
+Why login needs a real browser (mirrors Mintos, but for a different underlying
 reason): lande.finance's login page is protected by a Cloudflare Turnstile
 "I'm not a robot" managed challenge that DETECTS Playwright/CDP-driven
 automation and loops the challenge forever - confirmed 2026-07-29 across
@@ -24,8 +24,10 @@ WORKAROUND THAT WORKS (verified 2026-07-29): launch the user's REAL Chrome
 as a plain OS subprocess (NOT through Playwright's launch mechanism at
 all, so none of Playwright's automation flags/CDP launch signature are
 present) with `--remote-debugging-port`, let the user log in 100%
-manually (the Turnstile challenge passes normally in this genuinely
-non-automated browser), THEN attach Playwright via `connect_over_cdp()`
+manually locally (the Turnstile challenge passes normally in this genuinely
+non-automated browser; on GitHub Actions the same real Chrome runs under
+xvfb and shared/ci_chrome.py clicks the Turnstile checkbox with xdotool, see
+the "lande" job of diversification.yml), THEN attach Playwright via `connect_over_cdp()`
 purely to read the resulting cookies - see lande_get_session.py. Once
 past login, the actual DATA endpoints are NOT bot-protected at all: a
 plain `requests.Session()` seeded with the captured cookies (cf_clearance,
@@ -38,7 +40,7 @@ Session cookies (LANDE_CF_CLEARANCE / LANDE_LANDE_SESSION /
 LANDE_XSRF_TOKEN env vars): unlike Mintos's self-renewing cookies, Lande's
 `cf_clearance`/session lifetimes are NOT specifically characterized here -
 if a run fails with the "session expired" message below, just re-run
-lande_get_session.py locally to get fresh values.
+lande_get_session.py (locally or via the workflow) to get fresh values.
 
 Data sources (server-rendered HTML - lande.finance is a Laravel app, NOT a
 JSON API - confirmed via the XSRF-TOKEN/lande_session cookie naming and
@@ -272,10 +274,8 @@ _USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHT
 SESSION_EXPIRED_MESSAGE = (
     "Lande session looks expired or invalid (got redirected to /login or "
     "couldn't find the expected data on the page). Run "
-    "`python -m diversification.lande_get_session` locally (from your own "
-    "machine, not CI) to log in again, then update LANDE_CF_CLEARANCE/"
-    "LANDE_LANDE_SESSION/LANDE_XSRF_TOKEN in your local .env and in the "
-    "GitHub repository secrets."
+    "`python -m diversification.lande_get_session` to log in again (it is "
+    "also what the \"lande\" job of diversification.yml runs)."
 )
 
 

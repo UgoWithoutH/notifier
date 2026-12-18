@@ -35,7 +35,10 @@ parse_duration_minutes()). The last applied interval lives in the state file
 ("cron_schedule_interval_minutes"; older files only have the mode label).
 cron-job.org only takes minutes/hours/days LISTS, so only some intervals are
 exact (divisors of 60 min, whole hours dividing 24, whole days); any other
-value is snapped to the nearest exact one with a warning.
+Daily run window (2026-12): the "Plage horaire début / fin" columns of the
+"config robots" sheet restrict a bot to a time of day (Europe/Paris). The
+schedule's hours are limited to the window by ensure_schedule_interval(window=)
+and robot_config.begin_run() also skips a run outside it.
 """
 
 import json
@@ -44,8 +47,10 @@ import os
 import random
 import re
 import time
+from datetime import datetime
 from pathlib import Path
 from urllib import request, error
+from zoneinfo import ZoneInfo
 
 from shared.state import load_state, save_state
 
@@ -61,6 +66,9 @@ DEFAULT_STATE = {
     # True/False = the balance state ("solde suffisant" / "insuffisant") the
     # recorded interval was chosen for; None = unknown (older state files).
     "cron_schedule_sufficient": None,
+    # [start, end] of the daily run window (minutes since midnight) the cron
+    # hours were restricted to; None = no restriction.
+    "cron_schedule_window": None,
 }
 
 # Legacy fixed modes (still used by PeerBerry): name -> interval in minutes.
@@ -119,6 +127,66 @@ def format_duration(minutes: int) -> str:
     ) or "0min"
 
 
+_TIME_OF_DAY = re.compile(r"^(\d{1,2})(?:\s*[:h]\s*(\d{1,2})?)?(?::\d{1,2})?$")
+
+
+def parse_time_of_day(raw) -> int | None:
+    """'21:00' -> 1260, '21h' -> 1260, '9h30' -> 570, '21:00:00' -> 1260 (minutes since midnight).
+    '24:00' is midnight (0). Empty or invalid text -> None."""
+    text = str(raw or "").casefold().replace("\u00a0", " ").strip()
+    match = _TIME_OF_DAY.match(text)
+    if not match:
+        return None
+    hours, minutes = int(match.group(1)), int(match.group(2) or 0)
+    if minutes > 59 or hours > 24 or (hours == 24 and minutes):
+        return None
+    return hours % 24 * 60 + minutes
+
+
+def format_time_of_day(minutes: int) -> str:
+    """1260 -> '21:00'."""
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+def parse_run_window(raw_start, raw_end) -> tuple | None:
+    """Daily run window from the two "Plage horaire" cells: (start, end) in minutes
+    since midnight, start included and end excluded; end <= start wraps past midnight
+    (22:00 -> 02:00). Both cells empty -> None (no restriction). One empty, an invalid
+    value or start == end raises ValueError."""
+    start_text, end_text = str(raw_start or "").strip(), str(raw_end or "").strip()
+    if not start_text and not end_text:
+        return None
+    start, end = parse_time_of_day(start_text), parse_time_of_day(end_text)
+    if start is None or end is None:
+        raise ValueError(f"plage horaire invalide ('{start_text}' - '{end_text}'), format attendu 21:00")
+    if start == end:
+        raise ValueError(f"plage horaire invalide : début et fin identiques ('{start_text}')")
+    return start, end
+
+
+def in_run_window(window: tuple | None, now: datetime | None = None) -> bool:
+    """True when `now` (default: current time in the cron-job.org timezone) is inside the window."""
+    if window is None:
+        return True
+    now = now or datetime.now(ZoneInfo(CRON_JOB_TIMEZONE))
+    minute = now.hour * 60 + now.minute
+    start, end = window
+    return start <= minute < end if start < end else minute >= start or minute < end
+
+
+def window_hours(window: tuple) -> list:
+    """Hours of the day (0-23) in which at least one minute of the window falls."""
+    return sorted({minute // 60 for minute in range(DAY_MINUTES) if in_run_window(window, _minute_to_time(minute))})
+
+
+def _minute_to_time(minute: int) -> datetime:
+    return datetime(2000, 1, 1, minute // 60, minute % 60)
+
+
+def format_run_window(window: tuple | None) -> str:
+    return "toute la journée" if window is None else f"{format_time_of_day(window[0])} - {format_time_of_day(window[1])}"
+
+
 def _schedulable_intervals() -> list:
     """Intervals cron-job.org can run EXACTLY: a divisor of 60 min, a whole
     number of hours dividing 24, or a whole number of days (<= 31)."""
@@ -143,16 +211,27 @@ def interval_from_mode(mode) -> int | None:
     return parse_duration_minutes(mode)
 
 
-def _build_schedule(interval: int) -> dict:
+def _build_schedule(interval: int, window: tuple | None = None) -> dict:
     """minutes/hours/mdays lists for a (schedulable) interval. Every key is
-    always sent so leaving a pattern restores the others to 'every' (-1)."""
+    always sent so leaving a pattern restores the others to 'every' (-1).
+    With a daily run `window`, only its hours are scheduled (the run itself
+    skips the minutes outside it); a daily-or-slower schedule fires at the
+    window start instead of DAILY_HOUR."""
+    hours_in_window = window_hours(window) if window else []
+    if len(hours_in_window) == 24:
+        window, hours_in_window = None, []
     if interval < 60:
-        return {"minutes": list(range(0, 60, interval)), "hours": [-1], "mdays": [-1]}
+        return {"minutes": list(range(0, 60, interval)), "hours": hours_in_window or [-1], "mdays": [-1]}
     if interval < DAY_MINUTES:
         step = interval // 60
-        return {"minutes": [0], "hours": [-1] if step == 1 else list(range(0, 24, step)), "mdays": [-1]}
+        if not window:
+            return {"minutes": [0], "hours": [-1] if step == 1 else list(range(0, 24, step)), "mdays": [-1]}
+        hours = [hour for hour in range(0, 24, step) if hour in hours_in_window]
+        return {"minutes": [0], "hours": hours or [window[0] // 60], "mdays": [-1]}
     days = interval // DAY_MINUTES
     mdays = [-1] if days == 1 else list(range(1, 32, days))
+    if window:
+        return {"minutes": [window[0] % 60], "hours": [window[0] // 60], "mdays": mdays}
     return {"minutes": [0], "hours": [DAILY_HOUR], "mdays": mdays}
 
 
@@ -252,8 +331,19 @@ def ensure_schedule(mode: str, cron_job_id: str, state_file: Path) -> None:
     ensure_schedule_interval(interval_from_mode(mode), cron_job_id, state_file)
 
 
+_KEEP_WINDOW = object()
+
+
+def _stored_window(state: dict) -> tuple | None:
+    value = state.get("cron_schedule_window")
+    if isinstance(value, (list, tuple)) and len(value) == 2 and all(isinstance(v, int) for v in value):
+        return tuple(value)
+    return None
+
+
 def ensure_schedule_interval(
     interval_minutes: int, cron_job_id: str, state_file: Path, sufficient: bool | None = None,
+    window=_KEEP_WINDOW,
 ) -> None:
     """PATCHes cron-job.org's schedule to a plain fixed interval ONLY when it
     differs from the last interval recorded in `state_file` - staying on the
@@ -264,7 +354,10 @@ def ensure_schedule_interval(
     snapped to the nearest one that it can (see snap_interval_minutes()).
     `sufficient` (balance state the interval was chosen for) is recorded in
     the state file so a later run can re-check the right sheet value before
-    its balance is known."""
+    its balance is known.
+    `window` = daily run window (see parse_run_window(); None = all day) the
+    schedule's hours are restricted to; a change of window also triggers a
+    PATCH. Omitted = keep the window recorded in the state file."""
     interval = snap_interval_minutes(max(1, int(interval_minutes)))
     if interval != interval_minutes:
         log.warning(
@@ -274,8 +367,11 @@ def ensure_schedule_interval(
 
     state = load_state(state_file, DEFAULT_STATE)
     current = _last_interval(state)
+    stored_window = _stored_window(state)
+    if window is _KEEP_WINDOW:
+        window = stored_window
 
-    if current == interval:
+    if current == interval and window == stored_window:
         log.info("Cron decision: already every %s, skipping cron-job.org API call.", format_duration(interval))
         if sufficient is not None and state.get("cron_schedule_sufficient") != sufficient:
             state["cron_schedule_sufficient"] = sufficient
@@ -285,15 +381,16 @@ def ensure_schedule_interval(
     old_minutes = state.get("cron_schedule_minutes")
     log.info("Cron timer BEFORE update: minutes=%s (last known interval=%s).", old_minutes, format_duration(current) if current else None)
 
-    schedule = _build_schedule(interval)
+    schedule = _build_schedule(interval, window)
     log.info(
-        "Cron decision: interval changed %s -> %s, updating cron-job.org (new schedule=%s).",
-        format_duration(current) if current else None, format_duration(interval), schedule,
+        "Cron decision: interval changed %s -> %s (run window: %s), updating cron-job.org (new schedule=%s).",
+        format_duration(current) if current else None, format_duration(interval), format_run_window(window), schedule,
     )
     if _patch_schedule(cron_job_id, schedule):
         state["cron_schedule_mode"] = format_duration(interval)
         state["cron_schedule_interval_minutes"] = interval
         state["cron_schedule_minutes"] = schedule["minutes"]
+        state["cron_schedule_window"] = list(window) if window else None
         if sufficient is not None:
             state["cron_schedule_sufficient"] = sufficient
         save_state(state_file, state)

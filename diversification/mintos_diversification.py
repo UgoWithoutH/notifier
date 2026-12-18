@@ -33,9 +33,11 @@ which sometimes shows an explicit interactive puzzle (confirmed live via
 real test logins - it's adaptive/risk-based, not deterministic, and more
 likely to trigger from a datacenter/CI IP than a residential one). Since
 CAPTCHAs are never programmatically solved/bypassed (repo security policy),
-login is handled OUT OF BAND by mintos_get_session.py - a separate,
-LOCAL-only helper you run by hand (from your own machine/network) whenever
-the session below has gone stale; see that file's docstring. This script
+login is handled OUT OF BAND by mintos_get_session.py - a separate helper that
+runs by hand locally or in the "mintos" jobs of diversification.yml, where the
+runner goes through Cloudflare WARP (plain datacenter IPs got the puzzle 7 times
+out of 7, WARP none out of 2 - WARP only changes the IP, it solves nothing) and
+a chain of retries on new runners covers the rest; see that file's docstring. This script
 only ever does the (unprotected) DATA-fetching part, authenticating with the
 two session cookies that helper prints.
 
@@ -371,10 +373,10 @@ MINTOS_MW_SESSION_ID = os.environ.get("MINTOS_MW_SESSION_ID")
 
 SESSION_EXPIRED_MESSAGE = (
     "Mintos session looks expired or invalid (got redirected to /login or an "
-    "auth error). Run `python -m diversification.mintos_get_session` locally "
-    "(from your own machine, not CI) to log in again, solve the CAPTCHA if "
-    "one appears, then update MINTOS_PHPSESSID/MINTOS_MW_SESSION_ID in your "
-    "local .env and in the GitHub repository secrets."
+    "auth error). Run `python -m diversification.mintos_get_session` to log "
+    "in again (it is also what the \"mintos\" jobs of diversification.yml run, "
+    "behind Cloudflare WARP); locally, solve the CAPTCHA by hand if one "
+    "appears."
 )
 
 

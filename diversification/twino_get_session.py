@@ -1,5 +1,6 @@
-"""LOCAL-ONLY helper: logs in to twino.eu with your REAL Chrome and runs the
-full twino_diversification.py fetch + Google Sheet update with that session.
+"""Helper (local or GitHub Actions): logs in to twino.eu with a REAL Chrome and
+runs the full twino_diversification.py fetch + Google Sheet update with that
+session.
 
 Same approach as lande_get_session.py (see its docstring for the full
 explanation): twino.eu sits behind a Cloudflare challenge that blocks

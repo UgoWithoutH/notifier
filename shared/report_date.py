@@ -28,11 +28,11 @@ the two confirmed exceptions (their statement endpoints expose a real
 per-date/per-entry closing balance) - see their own module docstrings and
 `fill_current_month_amounts()`'s `skip_total` param in shared/google_sheet.py.
 Every other *_diversification.py still skips "total" entirely for a
-backfilled month. lande_diversification.py/mintos_diversification.py are
-NOT invoked by diversification.yml's month-range loop at all (Lande is
-local-only, Mintos needs MINTOS_PHPSESSID/MINTOS_MW_SESSION_ID refreshed by
-hand) but were checked too, for whoever runs them manually with REPORT_DATE
-set to a past date: Lande's "total" already comes from its own tax-report
+backfilled month. lande_diversification.py/mintos_diversification.py/
+twino_diversification.py are run by diversification.yml through their
+*_get_session.py helpers (a single login for the whole month range, see
+scripts/run_get_session_for_month_range.sh), and can also be run locally with
+REPORT_DATE set to a past date: Lande's "total" already comes from its own tax-report
 PDF for the SAME requested period (a real historical figure, no skip_total
 needed at all - see its module docstring), while Mintos has no such
 endpoint (its accounts/978 + user/overview balances are live-only) and

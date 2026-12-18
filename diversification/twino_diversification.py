@@ -116,8 +116,9 @@ TWINO_USER_AGENT = os.environ.get("TWINO_USER_AGENT")
 
 SESSION_EXPIRED_MESSAGE = (
     "Twino session looks expired or invalid (HTTP 401/403 from the API). Run "
-    "`python -m diversification.twino_get_session` locally (from your own "
-    "machine) to log in again and fetch the data with a fresh session."
+    "`python -m diversification.twino_get_session` (it logs in again and "
+    "fetches the data with a fresh session; also run by the \"twino\" job of "
+    "diversification.yml)."
 )
 
 # Transaction types of the account-statement filter of the web UI (the full list the API knows about).
