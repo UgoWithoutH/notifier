@@ -1,9 +1,14 @@
-"""LOCAL-ONLY helper: opens your REAL Chrome (a plain OS process, NOT
-launched through Playwright) on lande.finance's login page so YOU log in
-by hand, then automatically takes over once you're logged in - it
+"""Helper: opens your REAL Chrome (a plain OS process, NOT
+launched through Playwright) on lande.finance's login page, then
+automatically takes over once the login page is displayed - it
 captures the resulting session cookies and immediately runs the full
 lande_diversification.py fetch + Google Sheet update using that fresh
 session, with no copy-pasting required.
+
+Runs both locally (you pass the Cloudflare check by hand) and on a GitHub
+runner (Chrome on a virtual display, the Cloudflare checkbox is clicked
+automatically with xdotool, see shared/ci_chrome.py and the "lande" job of
+.github/workflows/diversification.yml).
 
 Why login is manual here, AND why it's launched so differently from every
 other *_get_session.py in this repo (e.g. mintos_get_session.py, which
@@ -64,55 +69,41 @@ are still needed (transitively, by lande_diversification.run()) to write
 the fetched data to the Sheet.
 """
 
-import json
 import os
 import subprocess
 import sys
 import time
 import logging
-import urllib.request
+from pathlib import Path
 
 import pyotp
 import requests
 from dotenv import load_dotenv
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 
+load_dotenv()
+# Loaded before the project imports below: shared.google_sheet reads its settings at import time.
+load_dotenv(Path(__file__).resolve().parent.parent / "to_ignore")
+
 from diversification.lande_diversification import run as run_diversification
 from shared.browser_stealth import close_real_chrome, human_mouse_wander, human_pause, human_type
+from shared.ci_chrome import IN_CI, capture_evidence, chrome_ci_flags, find_chrome, wait_for_site_page
 from shared.report_date import REPORT_DATE_ENV_VAR, get_report_date_list
-
-load_dotenv()
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("lande_get_session")
 
 LOGIN_URL = "https://lande.finance/login"
-MANUAL_WAIT_TIMEOUT = 300  # seconds to wait for a human to finish logging in (detected automatically, no Enter needed)
+# In CI nobody can solve a challenge or finish a login by hand: fail fast instead of waiting.
+CLOUDFLARE_WAIT_TIMEOUT = 120 if IN_CI else 300
+MANUAL_WAIT_TIMEOUT = 0 if IN_CI else 300  # seconds to wait for a human to finish logging in (detected automatically, no Enter needed)
 DEBUG_PORT = 9333
-CHROME_CANDIDATES = [
-    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-    os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
-]
 # Persistent (not TEMP) so cookies/history survive between runs and Cloudflare sees a lived-in profile.
 PROFILE_DIR = os.path.join(os.path.expanduser("~"), ".lande_get_session_chrome_profile")
 
 LANDE_EMAIL = os.environ.get("LANDE_EMAIL")
 LANDE_PASSWORD = os.environ.get("LANDE_PASSWORD")
 LANDE_TOTP_SECRET = os.environ.get("LANDE_TOTP_SECRET")
-
-
-def _find_chrome() -> str:
-    for path in CHROME_CANDIDATES:
-        if os.path.exists(path):
-            return path
-    raise RuntimeError(
-        f"Could not find chrome.exe in any of: {CHROME_CANDIDATES}. "
-        "Install Google Chrome, or edit CHROME_CANDIDATES in this file "
-        "with your real chrome.exe path."
-    )
-
-
 def build_session_from_cookies(cookies: dict) -> requests.Session:
     session = requests.Session()
     session.headers.update({"User-Agent": "Mozilla/5.0"})
@@ -152,38 +143,10 @@ def _submit_totp(page) -> bool:
     return False
 
 
-CHALLENGE_TITLES = ("un instant", "just a moment", "attention required")
-
-
-def _login_page_displayed() -> bool:
-    """Reads Chrome's plain HTTP debug endpoint (/json) - NO CDP session is
-    attached, since attaching while Cloudflare's challenge is running makes it
-    loop forever. True once a lande.finance tab is shown (login page, or
-    already logged in via the reused profile) with a non-challenge title."""
-    try:
-        with urllib.request.urlopen(f"http://localhost:{DEBUG_PORT}/json", timeout=2) as resp:
-            targets = json.load(resp)
-    except (OSError, ValueError):
-        return False
-    for target in targets:
-        if target.get("type") == "page" and "lande.finance/" in target.get("url", ""):
-            return not target.get("title", "").lower().startswith(CHALLENGE_TITLES)
-    return False
-
-
-def _wait_for_login_page(timeout: float = 300, settle: float = 2) -> bool:
-    """Waits (without attaching) until the Cloudflare challenge is passed and a
-    lande.finance page is displayed. Returns False on timeout."""
-    deadline = time.time() + timeout
-    log.info("Waiting for you to pass the Cloudflare check in Chrome (leave email/password blank)...")
-    while time.time() < deadline:
-        if _login_page_displayed():
-            time.sleep(settle)
-            if _login_page_displayed():
-                log.info("Lande page displayed - continuing automatically.")
-                return True
-        time.sleep(0.5)
-    return False
+def _wait_for_login_page(timeout: float = CLOUDFLARE_WAIT_TIMEOUT) -> bool:
+    """Waits (without attaching) until the Cloudflare challenge is passed and a lande.finance page is displayed (in CI
+    the checkbox is clicked automatically, see shared/ci_chrome.py). Returns False on timeout."""
+    return wait_for_site_page(DEBUG_PORT, "lande.finance/", timeout, "Lande")
 
 
 def _debug_port_open() -> bool:
@@ -194,7 +157,7 @@ def _debug_port_open() -> bool:
 
 
 def main() -> None:
-    chrome_path = _find_chrome()
+    chrome_path = find_chrome()
     log.info("Launching real Chrome (%s) with a persistent profile, remote debugging on :%s ...", chrome_path, DEBUG_PORT)
     subprocess.Popen([
         chrome_path,
@@ -202,9 +165,10 @@ def main() -> None:
         f"--user-data-dir={PROFILE_DIR}",
         "--no-first-run",
         "--no-default-browser-check",
+        *chrome_ci_flags(),
         LOGIN_URL,
     ])
-    for _ in range(20):
+    for _ in range(60):
         if _debug_port_open():
             break
         time.sleep(0.5)
@@ -217,6 +181,8 @@ def main() -> None:
 
     if not _wait_for_login_page():
         log.error("Timed out waiting for the Cloudflare check to be passed / the login page to appear.")
+        if IN_CI:
+            capture_evidence("lande_challenge.png", port=DEBUG_PORT)
         sys.exit(1)
 
     with sync_playwright() as p:
@@ -242,6 +208,8 @@ def main() -> None:
             while "/login" in page.url or "/2fa" in page.url:
                 if time.time() > deadline:
                     log.error("Timed out waiting for the manual login to complete.")
+                    if IN_CI:
+                        capture_evidence("lande_challenge.png", page=page)
                     sys.exit(1)
                 # The user may reach the 2FA page late (e.g. after a slow CAPTCHA): fill the TOTP then.
                 if "/2fa" in page.url and LANDE_TOTP_SECRET and not totp_attempted:
