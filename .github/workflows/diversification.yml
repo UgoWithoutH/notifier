@@ -80,15 +80,14 @@ on:
         required: false
         default: true
       # Twino sits behind a Cloudflare challenge that is only passed by a real
-      # Chrome (see diversification/twino_get_session.py), UNVERIFIED from a
-      # GitHub runner's IP. Default false so the cron-job.org trigger (which
-      # relies on defaults) doesn't turn red: run it manually once, and set
-      # the default to true if it works.
+      # Chrome whose "Verify you are human" checkbox is clicked (see
+      # diversification/twino_get_session.py). Verified from a GitHub runner
+      # on 2026-12-18.
       run_twino:
         description: "Twino"
         type: boolean
         required: false
-        default: false
+        default: true
       # Set the default to true to re-enable the recap email (also applies
       # to the cron-job.org trigger, which relies on defaults).
       send_recap_email:

@@ -29,9 +29,11 @@ run_manual_platform.ps1).
 GitHub Actions: the "twino" job of diversification.yml runs this same script
 under `xvfb-run` (Chrome must NOT be headless) with the runner's own Google
 Chrome and the TWINO_* repository secrets. Nobody can help there, so waits are
-shortened and a Cloudflare challenge that doesn't pass by itself fails the job
-with the tabs seen in the log. UNVERIFIED from a runner's datacenter IP: Cloudflare
-may refuse it, in which case run the helper locally instead.
+shortened. From a runner's datacenter IP Cloudflare shows a "Verify you are
+human" checkbox that doesn't pass by itself: _click_challenge_checkbox() clicks
+it with real X events (xdotool). Verified 2026-12-18: the check passed on every
+attempt (4/4 login tests and a full run), with or without Cloudflare WARP. If it
+ever stops passing, the job fails with the tabs seen and a screenshot of the page.
 
 Required env vars (read from .env, then from the gitignored `to_ignore`
 file): TWINO_EMAIL, TWINO_PASSWORD, TWINO_TOTP_SECRET, plus
@@ -106,8 +108,7 @@ def _find_chrome() -> str:
 
 def _chrome_ci_flags() -> list:
     # The runner's Chrome runs as a container user without the setuid sandbox and with a small /dev/shm.
-    flags = ["--no-sandbox", "--disable-dev-shm-usage", "--window-size=1280,900"] if IN_CI else []
-    return flags + os.environ.get("TWINO_CHROME_EXTRA_FLAGS", "").split()
+    return ["--no-sandbox", "--disable-dev-shm-usage", "--window-size=1280,900"] if IN_CI else []
 
 
 def _debug_port_open() -> bool:
@@ -299,10 +300,6 @@ def main() -> None:
         sys.exit(1)
 
     session = build_session_from_cookies(wanted["hazelcast.sessionId"], wanted["cf_clearance"], user_agent)
-    if os.environ.get("TWINO_SESSION_ONLY") == "1":
-        # CI experiments (twino_ci_experiment.yml): prove the login works from the runner, without touching the Sheet.
-        log.info("TWINO_SESSION_ONLY=1: login OK, session valid=%s - nothing fetched or written.", bool(session))
-        return
     report_dates = get_report_date_list()
     log.info("Session captured - reusing it for %d month(s) (no re-login needed)...", len(report_dates))
     for i, report_date in enumerate(report_dates, start=1):
