@@ -1364,6 +1364,24 @@ jobs:
           sudo apt-get install -y xvfb xdotool
           google-chrome --version
 
+      # Test: does the reCAPTCHA puzzle still show from a Cloudflare WARP IP
+      # (the plain runner IPs got it 7 times out of 7)?
+      - name: Install and connect Cloudflare WARP
+        run: |
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ jammy main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+          sudo apt-get update
+          sudo apt-get install -y cloudflare-warp
+          sleep 3
+          warp-cli --accept-tos registration new
+          warp-cli --accept-tos connect
+          for i in $(seq 1 20); do
+            warp-cli --accept-tos status | grep -q Connected && break
+            sleep 2
+          done
+          warp-cli --accept-tos status
+          curl -s https://www.cloudflare.com/cdn-cgi/trace | grep -E '^(loc|colo|warp)='
+
       - name: Restore persisted state (XIRR cashflow cache etc.)
         uses: actions/cache/restore@v6
         with:
