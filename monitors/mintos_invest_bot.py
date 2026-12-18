@@ -31,7 +31,11 @@ The first five were verified against the live site (read-only, nothing was
 ever bought while building this bot). The confirm endpoint was inferred from
 the site's JavaScript bundles and has NOT been exercised yet, so every
 purchase attempt writes its full request/response to the diagnostics file,
-which is attached to the summary email. After a failed purchase the bot stops
+which is attached (PJ) to the summary email, together with the run context
+(balance, config), the listing (rejection reason of every rejected note), the
+candidates, the plan and the real balance after the purchase. The email is
+sent when a purchase was attempted or when something failed (session, config,
+listing, investing). After a failed purchase the bot stops
 buying for PURCHASE_BLOCK_SECONDS so a wrong assumption cannot loop.
 
 Safety: the confirm buys the whole cart, so the bot never confirms a cart that
@@ -110,6 +114,7 @@ MAX_LISTING_PAGES = 30
 SESSION_ALERT_INTERVAL_SECONDS = 6 * 3600
 PURCHASE_BLOCK_SECONDS = 6 * 3600
 MAX_INVEST_DIAGNOSTICS_EMAIL_CHARS = 2_000_000
+MAX_DIAGNOSTICS_ROWS = 300
 DAYS_PER_MONTH = 30.4375
 
 DEFAULT_STATE = {
@@ -432,7 +437,7 @@ def invest_primary_notes(session: requests.Session, balance: float, config: Plat
                          geo_snapshot: dict | None, state: dict) -> dict:
     stats = {
         "balance_before": balance, "balance_after": balance, "invested": [], "failures": 0,
-        "failed_attempts": [], "invest_attempts": 0,
+        "failed_attempts": [], "invest_attempts": 0, "problems": [],
     }
     tracker = build_tracker(config, balance, geo_snapshot)
     try:
@@ -440,6 +445,11 @@ def invest_primary_notes(session: requests.Session, balance: float, config: Plat
     except Exception:
         log.exception("Could not read the live investments - caps use the (possibly stale) geographic sheet this run.")
 
+    _log_invest_diagnostics(
+        "run_start", balance=balance, keep_uninvested=config.keep_uninvested,
+        investable=config.investable_balance(balance), active_lenders=config.active_names(),
+        dry_run=DRY_RUN, min_investment=MIN_INVESTMENT_AMOUNT,
+    )
     headers = {"Anti-Csrf-Token": get_csrf_token(session)}
     lenders = fetch_lenders(session)
     today = date.today()
@@ -461,14 +471,19 @@ def invest_primary_notes(session: requests.Session, balance: float, config: Plat
                 continue
             notes = fetch_primary_notes(session, headers, ids)
             if notes is None:
+                stats["problems"].append(f"{name}: listing du marché primaire illisible")
+                _log_invest_diagnostics("listing_failed", lender=name, lender_ids=ids)
                 continue
             rejected = 0
+            rejections = []
             for note in notes:
                 isin = note.get("isin")
                 if not isin or isin in excluded:
                     continue
-                if note_rejection_reason(note, config.loans[name], today) is not None:
+                reason = note_rejection_reason(note, config.loans[name], today)
+                if reason is not None:
                     rejected += 1
+                    rejections.append({"isin": isin, "rate": note.get("interestRate"), "reason": reason})
                     continue
                 available = note_available_eur(note)
                 if available <= 0:
@@ -478,12 +493,24 @@ def invest_primary_notes(session: requests.Session, balance: float, config: Plat
                 lookup[isin] = (name, rate)
                 raw[isin] = note
             log.info("%s: %d primary note(s), %d rejected by the sheet rules.", name, len(notes), rejected)
+            _log_invest_diagnostics(
+                "listing", pass_number=pass_number, lender=name, lender_ids=ids, notes=len(notes),
+                rejected=rejected, rejections=rejections[:MAX_DIAGNOSTICS_ROWS],
+            )
 
+        _log_invest_diagnostics(
+            "candidates", pass_number=pass_number, count=len(candidates),
+            candidates=[
+                {"isin": c.id, "lender": c.loan_name, "available_eur": c.available, "rate": c.rate}
+                for c in candidates[:MAX_DIAGNOSTICS_ROWS]
+            ],
+        )
         if not candidates:
             log.info("No eligible Mintos note - nothing to invest this run.")
             break
         budget = config.investable_balance(stats["balance_after"])
         plan = whole_euro_plan(plan_allocations(candidates, tracker, budget, MIN_INVESTMENT_AMOUNT), lookup, config)
+        _log_invest_diagnostics("plan", pass_number=pass_number, budget=budget, plan=plan)
         if not plan:
             log.info("%d candidate note(s), nothing fundable (investable=%.2f EUR).", len(candidates), budget)
             break
@@ -506,6 +533,13 @@ def invest_primary_notes(session: requests.Session, balance: float, config: Plat
             stats["invested"].append({"loan": name, "amount": float(amount), "rate": rate, "market": "primaire"})
             stats["balance_after"] -= amount
             tracker.add(name, amount)
+        real_balance = _balance_available(session)
+        _log_invest_diagnostics(
+            "balance_after", pass_number=pass_number, computed=stats["balance_after"], real=real_balance,
+            succeeded=succeeded, failed=failed,
+        )
+        if real_balance is not None:
+            stats["balance_after"] = real_balance
         for isin, reason in failed.items():
             name, _rate = lookup[isin]
             excluded.add(isin)
@@ -559,11 +593,12 @@ def open_session() -> tuple:
     return session, summary
 
 
-def _alert_once(state: dict, message: str, robot_config=None) -> None:
+def _alert_once(state: dict, message: str, robot_config=None, run_started_at: datetime | None = None) -> None:
     if time.time() - float(state.get("session_alert_at") or 0) < SESSION_ALERT_INTERVAL_SECONDS:
         return
     state["session_alert_at"] = time.time()
-    send_mintos_invest_summary_email({}, error=message, robot_config=robot_config)
+    diagnostics = _collect_run_invest_diagnostics(run_started_at) if run_started_at else None
+    send_mintos_invest_summary_email({}, error=message, diagnostics_text=diagnostics, robot_config=robot_config)
 
 
 def run() -> None:
@@ -586,7 +621,8 @@ def run() -> None:
         sys.exit(NEED_LOGIN_EXIT_CODE)
     except Exception as exc:
         log.exception("Could not open a Mintos session.")
-        _alert_once(state, str(exc))
+        _log_invest_diagnostics("session_error", error=str(exc), traceback=traceback.format_exc())
+        _alert_once(state, str(exc), run_started_at=run_started_at)
 
     if session is None or balance is None:
         log.info("Skipping auto-invest: no authenticated session/balance available this run.")
@@ -595,8 +631,10 @@ def run() -> None:
     else:
         try:
             config = get_platform_config("Mintos")
-        except Exception:
+        except Exception as exc:
             log.exception("Could not read the Mintos configuration from the 'config robots' sheet.")
+            _log_invest_diagnostics("config_error", error=str(exc), traceback=traceback.format_exc())
+            _alert_once(state, f"Lecture de la config Mintos impossible : {exc}", run_started_at=run_started_at)
 
         if config is None:
             pass
@@ -621,6 +659,9 @@ def run() -> None:
                 log.exception("Unexpected error during the Mintos auto-invest step.")
             balance = stats.get("balance_after", balance)
 
+            problems = stats.get("problems") or []
+            if problems:
+                invest_error = " ; ".join(filter(None, [invest_error, *problems]))
             if stats.get("invest_attempts", 0) > 0 or invest_error:
                 log.info("Auto-invest run finished: %s", stats)
                 send_mintos_invest_summary_email(
