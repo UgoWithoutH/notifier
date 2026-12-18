@@ -20,6 +20,31 @@ Usage: .\run_manual_platform.ps1
        .\run_manual_platform.ps1 -StartMonth "01/2026" -EndMonth "06/2026"
 #>
 
+# ---------------------------------------------------------------------------
+# FALLBACK: the other platforms, if one of them breaks in the GitHub workflow.
+# Not run by this script - copy ONE line into the terminal (from this folder).
+# Credentials are read from .env. To target a past month, first set
+# $env:REPORT_DATE = "30/06/2026" (last day of the month, dd/MM/yyyy), then
+# clear it with: Remove-Item Env:\REPORT_DATE
+#
+# .\.venv\Scripts\python.exe -m diversification.swaper_diversification              # Swaper
+# .\.venv\Scripts\python.exe -m diversification.iuvo_diversification                # Iuvo
+# .\.venv\Scripts\python.exe -m diversification.afranga_diversification             # Afranga
+# .\.venv\Scripts\python.exe -m diversification.bienpreter_diversification          # Bienpreter
+# .\.venv\Scripts\python.exe -m diversification.lendermarket_diversification        # Lendermarket
+# .\.venv\Scripts\python.exe -m diversification.loanch_diversification               # Loanch
+# .\.venv\Scripts\python.exe -m diversification.monefit_diversification              # Monefit
+# .\.venv\Scripts\python.exe -m diversification.peerberry_diversification            # Peerberry
+# .\.venv\Scripts\python.exe -m diversification.goandgrow_diversification            # Go&Grow
+# .\.venv\Scripts\python.exe -m diversification.bricks_diversification               # Bricks
+# .\.venv\Scripts\python.exe -m diversification.nectaro_diversification              # Nectaro
+# .\.venv\Scripts\python.exe -m diversification.debitum_diversification              # Debitum
+# .\.venv\Scripts\python.exe -m diversification.income_marketplace_diversification   # Income Marketplace
+#
+# Mintos, Lande and Twino (below) go through their *_get_session helper, which
+# logs in with a real browser, then runs the matching *_diversification module.
+# ---------------------------------------------------------------------------
+
 param(
     [string]$StartMonth = "",
     [string]$EndMonth = ""

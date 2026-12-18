@@ -1391,6 +1391,12 @@ jobs:
           restore-keys: |
             mintos-diversification-state-
 
+      # First run only (empty cache): history built by the local runs, which cannot be rebuilt from the API.
+      - name: Seed state files from the local runs
+        env:
+          MINTOS_STATE_SEED: ${{ secrets.MINTOS_STATE_SEED }}
+        run: python -m scripts.seed_state_files MINTOS_STATE_SEED
+
       # A reCAPTCHA puzzle is shown on some runner IPs (like Swaper): a failure
       # here is not fatal, mintos_retry then mintos_retry_2 retry on new runners.
       - name: Run Mintos diversification report
@@ -1482,6 +1488,11 @@ jobs:
           restore-keys: |
             mintos-diversification-state-
 
+      - name: Seed state files from the local runs
+        env:
+          MINTOS_STATE_SEED: ${{ secrets.MINTOS_STATE_SEED }}
+        run: python -m scripts.seed_state_files MINTOS_STATE_SEED
+
       - name: Run Mintos diversification report (retry on a new runner)
         id: report
         continue-on-error: true
@@ -1569,6 +1580,11 @@ jobs:
           key: mintos-diversification-state-retry2-${{ github.run_id }}
           restore-keys: |
             mintos-diversification-state-
+
+      - name: Seed state files from the local runs
+        env:
+          MINTOS_STATE_SEED: ${{ secrets.MINTOS_STATE_SEED }}
+        run: python -m scripts.seed_state_files MINTOS_STATE_SEED
 
       - name: Run Mintos diversification report (last attempt)
         env:
