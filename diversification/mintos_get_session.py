@@ -1,4 +1,4 @@
-"""LOCAL-ONLY helper: opens a new tab in your REAL Chrome (a plain OS
+"""Helper: opens a new tab in your REAL Chrome (a plain OS
 process, not launched through Playwright) on mintos.com and
 automatically fills in your email/password (MINTOS_EMAIL/MINTOS_PASSWORD)
 and, if a 2FA page appears, your TOTP code (MINTOS_TOTP_SECRET) - then
@@ -20,6 +20,11 @@ that ONE step - if it appears, this script pauses and asks you to solve
 it in the visible window, then continues automatically from there
 (including automating the 2FA step that follows, so you don't need to
 type your TOTP code either).
+
+On a GitHub runner (the "mintos" job of .github/workflows/diversification.yml,
+Chrome on a virtual display) nobody can solve the puzzle: if it appears, the
+script keeps a screenshot (mintos_challenge.png) and fails right away. It
+never tries to solve or bypass it.
 
 Real Chrome vs. Playwright-launched Chromium: a real Chrome started as a
 normal process (with `--remote-debugging-port` and a persistent dedicated
@@ -74,30 +79,30 @@ import subprocess
 import sys
 import time
 import logging
+from pathlib import Path
 
 import pyotp
 import requests
 from dotenv import load_dotenv
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 
+load_dotenv()
+# Loaded before the project imports below: shared.google_sheet reads its settings at import time.
+load_dotenv(Path(__file__).resolve().parent.parent / "to_ignore")
+
 from diversification.mintos_diversification import run as run_diversification
 from shared.browser_stealth import close_real_chrome, human_mouse_wander, human_pause, human_type
+from shared.ci_chrome import IN_CI, capture_evidence, chrome_ci_flags, find_chrome
 from shared.report_date import REPORT_DATE_ENV_VAR, get_report_date_list
-
-load_dotenv()
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("mintos_get_session")
 
 LOGIN_URL = "https://www.mintos.com/fr/login/"
 LOGIN_WAIT_TIMEOUT_MS = 15_000  # after auto-submitting credentials, how long to wait before assuming a CAPTCHA is blocking
-MANUAL_WAIT_TIMEOUT_MS = 300_000  # how long to wait for a human to solve a CAPTCHA / finish logging in (detected automatically, no Enter needed)
+# In CI nobody can solve a CAPTCHA puzzle: fail fast (with a screenshot) instead of waiting.
+MANUAL_WAIT_TIMEOUT_MS = 0 if IN_CI else 300_000  # how long to wait for a human to solve a CAPTCHA / finish logging in (detected automatically, no Enter needed)
 DEBUG_PORT = 9334  # distinct from lande_get_session.py's 9333 so both can run side by side
-CHROME_CANDIDATES = [
-    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-    os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
-]
 # Persistent (not TEMP) so cookies/history survive between runs and reCAPTCHA sees a lived-in profile.
 PROFILE_DIR = os.path.join(os.path.expanduser("~"), ".mintos_get_session_chrome_profile")
 CDP_URL = f"http://localhost:{DEBUG_PORT}"
@@ -105,16 +110,6 @@ CDP_URL = f"http://localhost:{DEBUG_PORT}"
 MINTOS_EMAIL = os.environ.get("MINTOS_EMAIL")
 MINTOS_PASSWORD = os.environ.get("MINTOS_PASSWORD")
 MINTOS_TOTP_SECRET = os.environ.get("MINTOS_TOTP_SECRET")
-
-
-def _find_chrome() -> str:
-    for path in CHROME_CANDIDATES:
-        if os.path.exists(path):
-            return path
-    raise RuntimeError(
-        f"Could not find chrome.exe in any of: {CHROME_CANDIDATES}. "
-        "Install Google Chrome, or edit CHROME_CANDIDATES in this file."
-    )
 
 
 def _debug_port_open() -> bool:
@@ -128,7 +123,7 @@ def _ensure_real_chrome_running() -> None:
     if _debug_port_open():
         log.info("Real Chrome already running on debug port %s - a new tab will be opened in it.", DEBUG_PORT)
         return
-    chrome_path = _find_chrome()
+    chrome_path = find_chrome()
     log.info("Launching real Chrome (%s) with a persistent profile, remote debugging on :%s ...", chrome_path, DEBUG_PORT)
     subprocess.Popen([
         chrome_path,
@@ -136,9 +131,10 @@ def _ensure_real_chrome_running() -> None:
         f"--user-data-dir={PROFILE_DIR}",
         "--no-first-run",
         "--no-default-browser-check",
+        *chrome_ci_flags(),
         "about:blank",
     ])
-    for _ in range(20):
+    for _ in range(60):
         if _debug_port_open():
             return
         time.sleep(0.5)
@@ -171,6 +167,16 @@ def _captcha_visible(page) -> bool:
         return False
 
 
+def _give_up_in_ci(page, reason: str) -> None:
+    """On a runner nobody can finish the login by hand. A CAPTCHA puzzle is never solved or bypassed programmatically
+    (repo policy): keep a screenshot and stop, so the failure is explicit."""
+    if not IN_CI:
+        return
+    log.error("%s - not solvable on a runner (CAPTCHAs are never solved programmatically). Giving up.", reason)
+    capture_evidence("mintos_challenge.png", page=page)
+    sys.exit(1)
+
+
 def _submit_credentials(page) -> None:
     human_type(page.locator("#login-username"), MINTOS_EMAIL)
     human_pause()
@@ -185,8 +191,10 @@ def _submit_credentials(page) -> None:
 
     if _captcha_visible(page):
         log.warning("CAPTCHA puzzle detected on the login page (Mintos's reCAPTCHA is adaptive/unpredictable).")
+        _give_up_in_ci(page, "CAPTCHA puzzle on the login page")
     else:
         log.warning("Still on the login page after submitting credentials (no CAPTCHA iframe detected - might just be slow).")
+        _give_up_in_ci(page, "Still on the login page after submitting credentials")
     log.warning("Please solve the CAPTCHA puzzle (if shown) and submit the login form in the browser window - continuing automatically once the login goes through...")
     try:
         # The user's own submit click (after solving the puzzle) triggers the
@@ -218,6 +226,7 @@ def _submit_totp(page) -> bool:
             if not _captcha_visible(page):
                 continue
             log.warning("CAPTCHA puzzle detected on the 2FA page.")
+            _give_up_in_ci(page, "CAPTCHA puzzle on the 2FA page")
             log.warning("Please solve the CAPTCHA puzzle and submit the 2FA form in the browser window - continuing automatically once it goes through...")
             try:
                 page.wait_for_url(lambda u: "/login/twofactor" not in u, timeout=MANUAL_WAIT_TIMEOUT_MS)
@@ -262,6 +271,7 @@ def main() -> None:
                 log.warning("All 3 TOTP candidates were rejected.")
 
         if "/login" in page.url:
+            _give_up_in_ci(page, f"Still on {page.url} after the automatic login")
             log.warning("Still on %s - please finish logging in manually in the browser window - continuing automatically once done...", page.url)
             deadline = time.time() + MANUAL_WAIT_TIMEOUT_MS / 1000
             while "/login" in page.url:

@@ -105,7 +105,7 @@ def wait_for_site_page(port: int, domain: str, timeout: float, label: str, extra
         if displayed():
             time.sleep(settle)
             if displayed():
-                log.info("%s page displayed - continuing automatically.", label)
+                log.info("%s page displayed (title %r) - continuing automatically.", label, (site_tabs(port, domain) or [{}])[0].get("title"))
                 return True
         if IN_CI and clicks < 3 and time.time() - start > 15 + 25 * clicks:
             clicks += 1

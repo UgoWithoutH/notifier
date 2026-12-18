@@ -60,7 +60,7 @@ from playwright.sync_api import sync_playwright
 
 from diversification.twino_diversification import build_session_from_cookies, run as run_diversification
 from shared.browser_stealth import close_real_chrome, human_mouse_wander, human_pause, human_type
-from shared.ci_chrome import IN_CI, capture_evidence, chrome_ci_flags, find_chrome, wait_for_site_page
+from shared.ci_chrome import IN_CI, capture_evidence, chrome_ci_flags, click_checkbox_candidates, find_chrome, wait_for_site_page
 from shared.report_date import REPORT_DATE_ENV_VAR, get_report_date_list
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -104,7 +104,23 @@ def _dismiss_cookie_banner(page) -> None:
         pass
 
 
+def _wait_for_login_form(page) -> None:
+    """The tab title can look like a regular page while a Cloudflare challenge is still showing: if the login form is
+    not there, click the checkbox (CI) and keep waiting; keep a screenshot if it never comes."""
+    for attempt in range(3):
+        try:
+            page.locator("input[type=email]").wait_for(state="visible", timeout=20000)
+            return
+        except PlaywrightTimeoutError:
+            log.warning("Login form not visible (title %r, url %s).", page.title(), page.url)
+            if attempt == 0 and IN_CI:
+                capture_evidence("twino_challenge.png", page=page)
+            if IN_CI:
+                click_checkbox_candidates(lambda: False)
+
+
 def _submit_credentials(page) -> None:
+    _wait_for_login_form(page)
     human_type(page.locator("input[type=email]"), TWINO_EMAIL)
     human_pause()
     human_type(page.locator("input[type=password]"), TWINO_PASSWORD)
