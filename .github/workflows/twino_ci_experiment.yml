@@ -1,0 +1,90 @@
+name: Twino CI experiment
+
+# TEMPORARY: finds out which setup lets Twino's Cloudflare challenge pass from a
+# GitHub-hosted runner (datacenter IP). Only logs in - nothing is fetched,
+# nothing is written to the Sheet (TWINO_SESSION_ONLY=1). Delete once the
+# "twino" job of diversification.yml is known to work.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  login:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: baseline
+            warp: false
+            flags: ""
+          - name: stealth-flags
+            warp: false
+            flags: "--disable-blink-features=AutomationControlled --lang=en-US"
+          - name: warp
+            warp: true
+            flags: ""
+          - name: warp-stealth-flags
+            warp: true
+            flags: "--disable-blink-features=AutomationControlled --lang=en-US"
+    name: ${{ matrix.name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Install Xvfb
+        run: |
+          sudo apt-get update || true
+          sudo apt-get install -y xvfb
+          google-chrome --version
+
+      - name: Show the runner's public IP
+        run: curl -s https://www.cloudflare.com/cdn-cgi/trace | grep -E '^(ip|loc|colo|warp)='
+
+      - name: Install and connect Cloudflare WARP
+        if: matrix.warp
+        run: |
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ jammy main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+          sudo apt-get update
+          sudo apt-get install -y cloudflare-warp
+          sleep 3
+          warp-cli --accept-tos registration new
+          warp-cli --accept-tos connect
+          for i in $(seq 1 20); do
+            warp-cli --accept-tos status | grep -q Connected && break
+            sleep 2
+          done
+          warp-cli --accept-tos status
+          curl -s https://www.cloudflare.com/cdn-cgi/trace | grep -E '^(ip|loc|colo|warp)='
+
+      - name: Twino login (no fetch, no Sheet write)
+        env:
+          TWINO_EMAIL: ${{ secrets.TWINO_EMAIL }}
+          TWINO_PASSWORD: ${{ secrets.TWINO_PASSWORD }}
+          TWINO_TOTP_SECRET: ${{ secrets.TWINO_TOTP_SECRET }}
+          TWINO_SESSION_ONLY: "1"
+          TWINO_CHROME_EXTRA_FLAGS: ${{ matrix.flags }}
+        run: xvfb-run -a --server-args="-screen 0 1280x960x24" python -m diversification.twino_get_session
+
+      - name: Upload Cloudflare challenge screenshot
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: twino-challenge-${{ matrix.name }}
+          path: diversification/twino_challenge.png
+          if-no-files-found: ignore

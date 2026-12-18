@@ -104,7 +104,8 @@ def _find_chrome() -> str:
 
 def _chrome_ci_flags() -> list:
     # The runner's Chrome runs as a container user without the setuid sandbox and with a small /dev/shm.
-    return ["--no-sandbox", "--disable-dev-shm-usage", "--window-size=1280,900"] if IN_CI else []
+    flags = ["--no-sandbox", "--disable-dev-shm-usage", "--window-size=1280,900"] if IN_CI else []
+    return flags + os.environ.get("TWINO_CHROME_EXTRA_FLAGS", "").split()
 
 
 def _debug_port_open() -> bool:
@@ -184,6 +185,19 @@ def _submit_totp(page) -> bool:
     return False
 
 
+def _capture_challenge_evidence() -> None:
+    """Last-resort diagnostics when Cloudflare never lets the page through: screenshot (uploaded as an artifact by the
+    workflow) and the visible text of the tab. Attaching over CDP is fine here, the run is failing anyway."""
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.connect_over_cdp(f"http://localhost:{DEBUG_PORT}")
+            page = browser.contexts[0].pages[0]
+            page.screenshot(path=str(Path(__file__).resolve().parent / "twino_challenge.png"))
+            log.error("Visible text of the tab: %r", page.inner_text("body", timeout=5000)[:600])
+    except Exception as exc:
+        log.error("Could not capture the challenge page: %s", exc)
+
+
 def main() -> None:
     if not TWINO_EMAIL or not TWINO_PASSWORD:
         log.error("TWINO_EMAIL and TWINO_PASSWORD environment variables are required.")
@@ -213,6 +227,8 @@ def main() -> None:
 
     if not _wait_for_page(CLOUDFLARE_WAIT_TIMEOUT):
         log.error("Timed out waiting for the Cloudflare check to be passed / the Twino page to appear.")
+        if IN_CI:
+            _capture_challenge_evidence()
         sys.exit(1)
 
     with sync_playwright() as p:
@@ -257,6 +273,10 @@ def main() -> None:
         sys.exit(1)
 
     session = build_session_from_cookies(wanted["hazelcast.sessionId"], wanted["cf_clearance"], user_agent)
+    if os.environ.get("TWINO_SESSION_ONLY") == "1":
+        # CI experiments (twino_ci_experiment.yml): prove the login works from the runner, without touching the Sheet.
+        log.info("TWINO_SESSION_ONLY=1: login OK, session valid=%s - nothing fetched or written.", bool(session))
+        return
     report_dates = get_report_date_list()
     log.info("Session captured - reusing it for %d month(s) (no re-login needed)...", len(report_dates))
     for i, report_date in enumerate(report_dates, start=1):

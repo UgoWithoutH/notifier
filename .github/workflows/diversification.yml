@@ -99,7 +99,6 @@ on:
 
 permissions:
   contents: read
-  actions: read
 
 jobs:
   swaper:
@@ -1210,6 +1209,13 @@ jobs:
           fi
           xvfb-run -a --server-args="-screen 0 1280x960x24" python -m diversification.twino_get_session
 
+      - name: Upload Cloudflare challenge screenshot
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: twino-challenge
+          path: diversification/twino_challenge.png
+          if-no-files-found: ignore
       - name: Save XIRR cashflow cache for the next run
         if: always()
         uses: actions/cache/save@v6
@@ -1269,36 +1275,3 @@ jobs:
         with:
           path: diversification/uninvested_recap_state.json
           key: uninvested-recap-state-${{ github.run_id }}
-
-  # Last job, always runs: emails the failed jobs of this run (see
-  # scripts/send_workflow_failure_email.py). Nothing is sent when all
-  # jobs succeeded or were skipped.
-  failure_alert:
-    needs: recap_email
-    if: ${{ always() }}
-    runs-on: ubuntu-22.04
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: requirements.txt
-
-      - name: Install Python dependencies
-        run: pip install -r requirements.txt
-
-      - name: Email the failed jobs
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ALERT_JOB_NAME: failure_alert
-          SMTP_HOST: ${{ secrets.SMTP_HOST }}
-          SMTP_PORT: ${{ secrets.SMTP_PORT }}
-          SMTP_USER: ${{ secrets.SMTP_USER }}
-          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
-          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
-          EMAIL_TO: ${{ secrets.EMAIL_TO }}
-        run: python -m scripts.send_workflow_failure_email

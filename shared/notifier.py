@@ -890,17 +890,6 @@ def send_sheet_structure_email(lines: list, alert: bool = True) -> bool:
     return _send_plain_email(subject, "\n".join([intro, "", *[f"- {line}" for line in lines]]), "Sheet structure")
 
 
-def send_workflow_failure_email(failed_jobs: list, run_url: str) -> bool:
-    """Sent by scripts/send_workflow_failure_email.py at the end of a GitHub Actions workflow when at least one
-    job failed. `failed_jobs` : [(job name, [failed step names])]. True if the email was sent."""
-    subject = f"[GitHub Actions][ERREUR] {len(failed_jobs)} job(s) en échec"
-    lines = ["Des jobs du workflow ont échoué :", ""]
-    for job_name, steps in failed_jobs:
-        lines.append(f"- {job_name}" + (f" (étape : {', '.join(steps)})" if steps else ""))
-    lines += ["", f"Détails : {run_url}"]
-    return _send_plain_email(subject, "\n".join(lines), "workflow failure")
-
-
 def send_okx_sync_email(issues: list, notices: list | None = None, error: str | None = None) -> bool:
     """Sent by scripts/sync_okx_journal.py : crash (error), anything it could not import or classify (issues),
     or what it created on its own in the "Journal crypto" sheet (notices). True if the email was sent."""
