@@ -32,9 +32,10 @@ under `xvfb-run` (Chrome must NOT be headless) with the runner's own Google
 Chrome and the TWINO_* repository secrets. Nobody can help there, so waits are
 shortened. From a runner's datacenter IP Cloudflare shows a "Verify you are
 human" checkbox that doesn't pass by itself: _click_challenge_checkbox() clicks
-it with real X events (xdotool). Verified 2026-12-18: the check passed on every
-attempt (4/4 login tests and a full run), with or without Cloudflare WARP. If it
-ever stops passing, the job fails with the tabs seen and a screenshot of the page.
+it with real X events (xdotool). On 2026-12-18 evening the check stopped passing
+from plain runner IPs, so the "twino" job connects Cloudflare WARP first (see the
+"Install and connect Cloudflare WARP" step of the workflow). If it ever stops
+passing, the job fails with the tabs seen and a screenshot of the page.
 
 Required env vars (read from .env, then from the gitignored `to_ignore`
 file): TWINO_EMAIL, TWINO_PASSWORD, TWINO_TOTP_SECRET, plus

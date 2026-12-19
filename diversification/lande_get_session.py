@@ -8,7 +8,8 @@ session, with no copy-pasting required.
 Runs both locally (you pass the Cloudflare check by hand) and on a GitHub
 runner (Chrome on a virtual display, the Cloudflare checkbox is clicked
 automatically with xdotool, see shared/ci_chrome.py and the "lande" job of
-.github/workflows/diversification.yml).
+.github/workflows/diversification.yml, which connects Cloudflare WARP first
+because the check no longer passes from plain runner IPs).
 
 Why login is manual here, AND why it's launched so differently from every
 other *_get_session.py in this repo (e.g. mintos_get_session.py, which
