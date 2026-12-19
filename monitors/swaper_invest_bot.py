@@ -243,7 +243,7 @@ import os
 import sys
 import time
 import logging
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import pyotp
@@ -942,6 +942,28 @@ def _invest_available_loans(page, loans: list, shares: dict, captured_api_calls:
         return _invest_loans_via_ui(page, loans, shares, captured_api_calls)
 
 
+def _loan_term_days(loan: dict) -> float | None:
+    """Duration in days of a marketplace loan: the remaining time to its `dueDate`
+    when present, else its `term` ({"unit": "MONTHS"|"DAYS", "value": N}). None if unreadable."""
+    try:
+        due = date.fromisoformat(str(loan.get("dueDate"))[:10])
+        return float((due - date.today()).days)
+    except ValueError:
+        pass
+    term = loan.get("term")
+    if isinstance(term, dict):
+        try:
+            value = float(term.get("value"))
+        except (TypeError, ValueError):
+            return None
+        unit = str(term.get("unit") or "").upper()
+        if unit == "MONTHS":
+            return value * 30.4375
+        if unit == "DAYS":
+            return value
+    return None
+
+
 def _invest_loans_via_ui(page, loans: list, shares: dict, captured_api_calls: list) -> list:
     """Actually invest into available manual loans, using the exact
     per-loan amounts precomputed by `_compute_swaper_loan_shares()` (loans
@@ -1098,6 +1120,7 @@ def _invest_loans_via_ui(page, loans: list, shares: dict, captured_api_calls: li
             "loan_number": loan.get("number"),
             "amount": amount,
             "rate": loan.get("interestRatePerYear"),
+            "term_days": _loan_term_days(loan),
             "modal_html": modal_html,
             "row_html_after_click": row_html_after_click,
             "confirmed": confirmed,

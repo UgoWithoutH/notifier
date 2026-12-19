@@ -449,10 +449,12 @@ def place_investment(page, token: str, loan: dict, amount: float, balance_before
 
 
 def _line_summary(loan: dict, loan_name: str, amount: float) -> dict:
+    due = _term_end(loan)
     return {
         "loan": loan_name, "loan_ref": loan.get("loan_ref"), "amount": amount,
         "rate": _number(loan.get("loan_investor_interest_rate")), "status": loan.get("loan_status"),
         "term": loan.get("loan_term_period"),
+        "term_days": (due - datetime.now(timezone.utc).date()).days if due else None,
     }
 
 

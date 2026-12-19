@@ -211,12 +211,17 @@ def note_available_eur(note: dict) -> float:
     return floor_cents(amount) if amount else 0
 
 
-def note_remaining_months(note: dict, today: date) -> float | None:
+def note_remaining_days(note: dict, today: date) -> int | None:
     try:
         maturity = date.fromisoformat(str(note.get("maturityDate"))[:10])
     except ValueError:
         return None
-    return (maturity - today).days / DAYS_PER_MONTH
+    return (maturity - today).days
+
+
+def note_remaining_months(note: dict, today: date) -> float | None:
+    days = note_remaining_days(note, today)
+    return None if days is None else days / DAYS_PER_MONTH
 
 
 def note_rejection_reason(note: dict, loan: LoanConfig, today: date) -> str | None:
@@ -549,7 +554,10 @@ def invest_primary_notes(session: requests.Session, balance: float, config: Plat
         stats["invest_attempts"] += len(plan)
         for isin, amount in succeeded.items():
             name, rate = lookup[isin]
-            stats["invested"].append({"loan": name, "amount": float(amount), "rate": rate, "market": "primaire"})
+            stats["invested"].append({
+                "loan": name, "amount": float(amount), "rate": rate, "market": "primaire",
+                "term_days": note_remaining_days(raw[isin], today),
+            })
             stats["balance_after"] -= amount
             tracker.add(name, amount)
         real_balance = _balance_available(session)

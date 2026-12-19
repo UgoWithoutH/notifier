@@ -580,6 +580,15 @@ def _format_amount(amount: float) -> str:
     return f"{rounded:.2f}".rstrip("0").rstrip(".")
 
 
+def _to_days(value) -> float | None:
+    """Remaining term of a loan (`remainingTerm`, in days), None if unreadable."""
+    try:
+        days = float(value)
+    except (TypeError, ValueError):
+        return None
+    return days if days > 0 else None
+
+
 def _match_selected_originator(loan_originator_value, selected_originators: list):
     """Match a loan's raw `loanOriginator` field (exact shape unconfirmed -
     could be a name or an id, see module docstring) against the loan
@@ -1166,7 +1175,9 @@ def run() -> None:
                     stats["invest_successes"] += 1
                     originator_stats[matched_originator]["successes"] += 1
                     originator_stats[matched_originator]["invested_amount"] += amount
-                    originator_stats[matched_originator]["invested_loans"].append({"loanId": loan_id, "amount": amount})
+                    originator_stats[matched_originator]["invested_loans"].append({
+                        "loanId": loan_id, "amount": amount, "term_days": _to_days(loan.get("remainingTerm")),
+                    })
                     available_money -= amount
                     log.info("Solde disponible actualisé après investissement : %.2f EUR (investi %.2f EUR dans le prêt %s).", available_money, amount, loan_id)
                     tracker.add(matched_originator, amount)

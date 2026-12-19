@@ -468,9 +468,11 @@ def execute_market(session: requests.Session, market: MarketRows, lines: list, t
             stats["total_invested"] += line.cost
             stats["balance_after"] -= line.cost
             tracker.add(line.loan_name, line.amount)
+            months = _number(line.row.get("remaining_term") or line.row.get("term"))
             stats["invested"].append(
                 {"market": line.market, "loan": line.loan_name, "amount": line.amount, "cost": line.cost,
-                 "rate": _number(line.row.get("interest_rate")), "premium": line.row.get("premium")}
+                 "rate": _number(line.row.get("interest_rate")), "premium": line.row.get("premium"),
+                 "term_days": round(months * 30.4375) if months else None}
             )
     else:
         stats["failures"] += len(added)

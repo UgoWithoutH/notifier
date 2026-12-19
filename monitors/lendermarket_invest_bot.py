@@ -583,6 +583,15 @@ def _extract_invested_amount(response_text: str) -> float | None:
         return None
 
 
+def _term_days(loan: dict | None) -> float | None:
+    """Remaining term in days of a marketplace loan, None if unreadable."""
+    try:
+        days = float((loan or {}).get("remainingTermInDays"))
+    except (TypeError, ValueError):
+        return None
+    return days if days > 0 else None
+
+
 def attempt_investment(session: requests.Session, loan_uuid: str, amount: float) -> tuple[bool, str | None, float]:
     """Real invest submission call - `POST claims/v1/investor/createInvestment`,
     see module docstring/repo memory ("2026-07-24 ... createInvestment") for
@@ -816,7 +825,9 @@ def invest_selected_lenders(
                 stats["balance_after"] -= invested
                 lender_stat["successes"] += 1
                 lender_stat["invested_amount"] += invested
-                lender_stat["invested_loans"].append({"amount": invested, "interestRate": rate})
+                lender_stat["invested_loans"].append({
+                    "amount": invested, "interestRate": rate, "term_days": _term_days(loan_raw.get(loan_uuid)),
+                })
                 tracker.add(sheet_name, invested)
                 if invested < amount - 0.01:
                     unplaced = True

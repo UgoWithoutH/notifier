@@ -58,6 +58,11 @@ def _robot_config_lines(config) -> list:
     return lines
 
 
+def _format_term_days(days: float) -> str:
+    days = round(days)
+    return f"{days} j" if days < 31 else f"{days} j (~{days / 30.4375:.1f} mois)"
+
+
 def _send_invest_summary_email(
     platform: str,
     invested: list,
@@ -72,7 +77,9 @@ def _send_invest_summary_email(
     invested (originator/loan, amount, interest rate), any error/failure,
     then the "config robot" reminder at the bottom.
 
-    `invested`: list of `{"label": str, "amount": float, "rates": [float]}`.
+    `invested`: list of `{"label": str, "amount": float, "rates": [float],
+    "term_days": [float]}` (`term_days`, optional: the duration in days of each
+    loan bought, shown next to the rate).
     `failed`: list of `{"label": str, "amount": float | None, "reason": str}`,
     one per failed attempt, listed under the failure count.
     `attachment`: optional `(filename, text)` with the technical detail of a
@@ -113,7 +120,9 @@ def _send_invest_summary_email(
             unverified = item.get("unverified_amounts", 0)
             unverified_amounts += unverified
             note = f" (montant demandé pour {unverified} prêt(s), réponse Swaper sans montant exploitable)" if unverified else ""
-            body_parts.append(f"- {item['label']} : {item['amount']:.2f} €{detail}{note} @ {rates or 'n/a'}")
+            terms = ", ".join(_format_term_days(days) for days in item.get("term_days") or [])
+            term_note = f" | durée : {terms}" if terms else ""
+            body_parts.append(f"- {item['label']} : {item['amount']:.2f} €{detail}{note} @ {rates or 'n/a'}{term_note}")
         total_note = f" (dont {unverified_amounts} montant(s) demandé(s), non vérifié(s) dans la réponse Swaper)" if unverified_amounts else ""
         body_parts.append(f"Total investi : {total:.2f} €{total_note}")
 
@@ -197,11 +206,13 @@ def send_swaper_investment_summary_email(attempts: list, error: str | None = Non
         loan_ref = attempt.get("loan_number") or attempt.get("loan_id")
         if attempt.get("confirmed") and not attempt.get("error") and not attempt.get("not_approved"):
             name = attempt.get("originator") or f"Prêt {loan_ref}"
-            entry = invested.setdefault(name, {"label": name, "amount": 0.0, "rates": [], "amounts": [], "unverified_amounts": 0})
+            entry = invested.setdefault(name, {"label": name, "amount": 0.0, "rates": [], "amounts": [], "term_days": [], "unverified_amounts": 0})
             actual_amount = _swaper_actual_amount(attempt)
             amount = actual_amount if actual_amount is not None else (attempt.get("amount") or 0.0)
             entry["amount"] += amount
             entry["amounts"].append(amount)
+            if attempt.get("term_days") is not None:
+                entry["term_days"].append(attempt["term_days"])
             if actual_amount is None:
                 entry["unverified_amounts"] += 1
             try:
@@ -300,6 +311,7 @@ def send_lendermarket_invest_summary_email(stats: dict, error: str | None = None
             "amount": s.get("invested_amount", 0.0),
             "rates": rates,
             "amounts": [lo["amount"] for lo in (s.get("invested_loans") or []) if lo.get("amount") is not None],
+            "term_days": [lo["term_days"] for lo in (s.get("invested_loans") or []) if lo.get("term_days") is not None],
         })
 
     attachment = None
@@ -325,19 +337,22 @@ def send_afranga_invest_summary_email(stats: dict, error: str | None = None, dia
     listed; dry/probe runs never buy anything, so they only get here on error."""
     grouped = {}
     for item in stats.get("invested") or []:
-        entry = grouped.setdefault(item["loan"], {"markets": [], "amount": 0.0, "rates": [], "amounts": []})
+        entry = grouped.setdefault(item["loan"], {"markets": [], "amount": 0.0, "rates": [], "amounts": [], "term_days": []})
         if item["market"] not in entry["markets"]:
             entry["markets"].append(item["market"])
         entry["amount"] += item["amount"]
         entry["amounts"].append(item["amount"])
         if item.get("rate") is not None:
             entry["rates"].append(item["rate"])
+        if item.get("term_days") is not None:
+            entry["term_days"].append(item["term_days"])
     invested = [
         {
             "label": f"[{'/'.join(entry['markets'])}] {loan}",
             "amount": entry["amount"],
             "rates": entry["rates"],
             "amounts": entry["amounts"],
+            "term_days": entry["term_days"],
         }
         for loan, entry in grouped.items()
     ]
@@ -350,21 +365,26 @@ def send_afranga_invest_summary_email(stats: dict, error: str | None = None, dia
     )
 
 
-def send_income_marketplace_invest_summary_email(stats: dict, error: str | None = None, diagnostics_text: str | None = None, robot_config=None) -> None:
-    """Recap of monitors/income_marketplace_invest_bot.py (same email format
-    as the other invest bots). Only real purchases (`stats["invested"]`) are
-    listed; dry runs never buy anything, so they only get here on error."""
+def _group_invested_by_loan(stats: dict) -> list:
+    """`invested` entries of the Income Marketplace/Mintos recap: one per loan
+    name, with the amounts, rates and durations (days) of each purchase."""
     grouped = {}
     for item in stats.get("invested") or []:
-        entry = grouped.setdefault(item["loan"], {"amount": 0.0, "rates": [], "amounts": []})
+        entry = grouped.setdefault(item["loan"], {"amount": 0.0, "rates": [], "amounts": [], "term_days": []})
         entry["amount"] += item["amount"]
         entry["amounts"].append(item["amount"])
         if item.get("rate") is not None:
             entry["rates"].append(item["rate"])
-    invested = [
-        {"label": loan, "amount": entry["amount"], "rates": entry["rates"], "amounts": entry["amounts"]}
-        for loan, entry in grouped.items()
-    ]
+        if item.get("term_days") is not None:
+            entry["term_days"].append(item["term_days"])
+    return [{"label": loan, **entry} for loan, entry in grouped.items()]
+
+
+def send_income_marketplace_invest_summary_email(stats: dict, error: str | None = None, diagnostics_text: str | None = None, robot_config=None) -> None:
+    """Recap of monitors/income_marketplace_invest_bot.py (same email format
+    as the other invest bots). Only real purchases (`stats["invested"]`) are
+    listed; dry runs never buy anything, so they only get here on error."""
+    invested = _group_invested_by_loan(stats)
     attachment = None
     if diagnostics_text:
         attachment = ("income_marketplace_invest_bot_diagnostics_this_run.log", diagnostics_text)
@@ -378,17 +398,7 @@ def send_mintos_invest_summary_email(stats: dict, error: str | None = None, diag
     """Recap of monitors/mintos_invest_bot.py (same email format as the other
     invest bots). Only purchases confirmed by Mintos (`stats["invested"]`) are
     listed; the diagnostics are attached whenever there is something to check."""
-    grouped = {}
-    for item in stats.get("invested") or []:
-        entry = grouped.setdefault(item["loan"], {"amount": 0.0, "rates": [], "amounts": []})
-        entry["amount"] += item["amount"]
-        entry["amounts"].append(item["amount"])
-        if item.get("rate") is not None:
-            entry["rates"].append(item["rate"])
-    invested = [
-        {"label": loan, "amount": entry["amount"], "rates": entry["rates"], "amounts": entry["amounts"]}
-        for loan, entry in grouped.items()
-    ]
+    invested = _group_invested_by_loan(stats)
     attachment = None
     if diagnostics_text:
         attachment = ("mintos_invest_bot_diagnostics_this_run.log", diagnostics_text)
@@ -621,7 +631,12 @@ def send_peerberry_invest_bot_summary_email(stats: dict, error: str | None = Non
             )
             invested_loans = s.get("invested_loans") or []
             if invested_loans:
-                details = ", ".join(f"{lo['loanId']} ({lo['amount']:.2f} €)" for lo in invested_loans)
+                details = ", ".join(
+                    f"{lo['loanId']} ({lo['amount']:.2f} €"
+                    + (f", durée : {_format_term_days(lo['term_days'])}" if lo.get("term_days") is not None else "")
+                    + ")"
+                    for lo in invested_loans
+                )
                 body_parts.append(f"    Prêts investis : {details}")
             else:
                 body_parts.append("    Prêts investis : aucun")
