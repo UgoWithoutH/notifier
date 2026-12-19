@@ -2695,10 +2695,33 @@ def fill_remaining_duration_amounts(
     if requests:
         _call_with_retry(worksheet.client.batch_update, worksheet.spreadsheet_id, {"requests": requests})
 
+    _stamp_duration_report_date(worksheet, platform, get_report_date())
+
     logger.info(
         "Mise à jour de '%s' terminée pour %s : %s société(s) de prêt, %s ligne(s) de durée.",
         DURATION_SHEET_NAME, platform, len(new_data), sum(1 for kind, _, _ in desired if kind == "dur"),
     )
+
+
+# Date (ISO) à laquelle les durées d'une plateforme ont été calculées, mémorisée en métadonnée de développeur de l'onglet "durée"
+# (clé "duree_date|<plateforme en minuscules>") : invisible, hors de la grille, sans effet sur la mise en page. La page CarteDetailPage
+# s'en sert comme date de référence pour recalculer les durées avant buyback quand un délai est modifié.
+_DURATION_REPORT_DATE_KEY_PREFIX = "duree_date|"
+
+
+def _stamp_duration_report_date(worksheet, platform: str, report_date) -> None:
+    """Enregistre `report_date` comme date de calcul des durées de `platform`. N'interrompt jamais le calcul : un échec est seulement journalisé."""
+    key = _DURATION_REPORT_DATE_KEY_PREFIX + platform.strip().casefold()
+    try:
+        _call_with_retry(worksheet.client.batch_update, worksheet.spreadsheet_id, {"requests": [
+            {"deleteDeveloperMetadata": {"dataFilter": {"developerMetadataLookup": {"metadataKey": key}}}},
+            {"createDeveloperMetadata": {"developerMetadata": {
+                "metadataKey": key, "metadataValue": report_date.isoformat(),
+                "location": {"sheetId": worksheet.id}, "visibility": "DOCUMENT",
+            }}},
+        ]})
+    except Exception as exc:
+        logger.warning("Date de calcul des durées de %s non enregistrée dans '%s' (%s).", platform, DURATION_SHEET_NAME, exc)
 
 
 def _col_letter(col_idx: int) -> str:
