@@ -1,9 +1,8 @@
 """Mintos primary-market auto-invest bot (loan Notes only, never bonds).
 
 Driven by the "config robots" Google Sheet like the other invest bots
-(Mintos platform row + one row per lending company, e.g. "Evergreen Finance"),
-plus two Mintos-only columns: "Exposition max prêts en retard (Mintos)" and
-"Score risque min (Mintos)". The remaining invest rules (rate, amount, caps,
+(Mintos platform row + one row per lending company, e.g. "Evergreen Finance").
+The invest rules (rate, amount, caps,
 equal split, remaining term) are the shared ones of shared/robot_config.py.
 
 Pure HTTP on the same authenticated session as the diversification report
@@ -229,20 +228,14 @@ def note_rejection_reason(note: dict, loan: LoanConfig, today: date) -> str | No
     if (note.get("availableForInvestmentAmount") or {}).get("currency") != "EUR":
         return "note non disponible en EUR"
     months = note_remaining_months(note, today)
-    score = _to_float((note.get("lendingCompanyRiskScore") or {}).get("score"))
-    for label, value, low, high in (
-        ("durée restante", months, loan.min_months, loan.max_months),
-        ("exposition aux prêts en retard", _to_float(note.get("lateLoanExposure")), None, loan.max_late_exposure),
-        ("score de risque", score, loan.min_risk_score, None),
-    ):
-        if low is None and high is None:
-            continue
-        if value is None:
-            return f"{label} inconnu(e)"
-        if low is not None and value < low:
-            return f"{label} {value:.2f} < min {low}"
-        if high is not None and value > high:
-            return f"{label} {value:.2f} > max {high}"
+    if loan.min_months is None and loan.max_months is None:
+        return None
+    if months is None:
+        return "durée restante inconnu(e)"
+    if loan.min_months is not None and months < loan.min_months:
+        return f"durée restante {months:.2f} < min {loan.min_months}"
+    if loan.max_months is not None and months > loan.max_months:
+        return f"durée restante {months:.2f} > max {loan.max_months}"
     return None
 
 

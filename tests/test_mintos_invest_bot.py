@@ -34,7 +34,6 @@ def note(**overrides) -> dict:
     values = {
         "isin": "LVX1", "manualInvestmentAllowed": True, "maturityDate": "2026-07-01T00:00:00+03:00",
         "availableForInvestmentAmount": {"currency": "EUR", "amount": "123.97"},
-        "lendingCompanyRiskScore": {"score": "7.4"}, "lateLoanExposure": 2,
     }
     values.update(overrides)
     return values
@@ -55,18 +54,16 @@ class NoteRulesTest(unittest.TestCase):
         self.assertEqual(note_available_eur(note(availableForInvestmentAmount={"currency": "GBP", "amount": "50"})), 0)
 
     def test_accepts_note_within_all_bounds(self):
-        rules = loan(min_months=3, max_months=12, max_late_exposure=5, min_risk_score=7)
+        rules = loan(min_months=3, max_months=12)
         self.assertIsNone(note_rejection_reason(note(), rules, TODAY))
 
     def test_rejects_out_of_bounds_notes(self):
         self.assertIn("durée", note_rejection_reason(note(), loan(max_months=3), TODAY))
-        self.assertIn("retard", note_rejection_reason(note(), loan(max_late_exposure=1), TODAY))
-        self.assertIn("risque", note_rejection_reason(note(), loan(min_risk_score=8), TODAY))
         self.assertIsNotNone(note_rejection_reason(note(manualInvestmentAllowed=False), loan(), TODAY))
 
     def test_unknown_value_under_a_configured_bound_rejects(self):
-        self.assertIn("inconnu", note_rejection_reason(note(lateLoanExposure=None), loan(max_late_exposure=5), TODAY))
-        self.assertIsNone(note_rejection_reason(note(lateLoanExposure=None), loan(), TODAY))
+        self.assertIn("inconnu", note_rejection_reason(note(maturityDate="n/a"), loan(max_months=12), TODAY))
+        self.assertIsNone(note_rejection_reason(note(maturityDate="n/a"), loan(), TODAY))
 
 
 class PlanAndConfirmTest(unittest.TestCase):

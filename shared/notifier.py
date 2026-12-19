@@ -51,10 +51,6 @@ def _robot_config_lines(config) -> list:
         if loan.secondary_active:
             parts.append(f"durée restante {_fmt_bounds(loan.min_months, loan.max_months, ' mois')}")
             parts.append(f"décote/prime {_fmt_bounds(loan.min_premium, loan.max_premium, '%')}")
-        if getattr(loan, "max_late_exposure", None) is not None:
-            parts.append(f"exposition retard max {loan.max_late_exposure:g}%")
-        if getattr(loan, "min_risk_score", None) is not None:
-            parts.append(f"score risque min {loan.min_risk_score:g}")
         country = f" ({loan.country})" if loan.country else ""
         lines.append(f"- {loan.name}{country} [{markets}] : " + " | ".join(parts))
     if len(lines) == 3:
