@@ -25,11 +25,12 @@ Endpoints (marketplace-api/v1, all under https://www.mintos.com/webapp/api):
     GET    cart/note-series             current cart
     POST   cart/note-series             add notes: [{"isin", "amount": "<EUR as string>"}]
     DELETE cart/note-series             empty the cart
-    POST   cart/note-series/confirm     buy EVERYTHING in the cart: {"reference": <uuid>}
+    POST   cart/note-series/confirm     buy EVERYTHING in the cart:     {"reference": <ULID>}
 
 The first five were verified against the live site (read-only, nothing was
-ever bought while building this bot). The confirm endpoint was inferred from
-the site's JavaScript bundles and has NOT been exercised yet, so every
+    ever bought while building this bot). The confirm endpoint comes from the
+    site's JavaScript bundles (the reference is a client-generated ULID: a UUID
+    is refused with HTTP 400 "not a valid ULID", code 8224), so every
 purchase attempt writes its full request/response to the diagnostics file,
 which is attached (PJ) to the summary email, together with the run context
 (balance, config), the listing (rejection reason of every rejected note), the
@@ -49,10 +50,10 @@ MINTOS_MIN_INVESTMENT_AMOUNT (default 10), MINTOS_CRON_JOB_ID.
 import json
 import logging
 import os
+import secrets
 import sys
 import time
 import traceback
-import uuid
 from datetime import date, datetime, timezone
 from math import floor
 from pathlib import Path
@@ -256,6 +257,16 @@ def whole_euro_plan(plan: dict, lookup: dict, config: PlatformConfig) -> dict:
     return result
 
 
+ULID_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+
+def generate_ulid(now_ms: int | None = None) -> str:
+    """26-char ULID (48-bit ms timestamp + 80 random bits, Crockford base32),
+    the format of the confirm `reference` (same as the site's own ulid())."""
+    value = ((int(time.time() * 1000) if now_ms is None else now_ms) << 80) | secrets.randbits(80)
+    return "".join(ULID_ALPHABET[(value >> shift) & 31] for shift in range(125, -1, -5))
+
+
 def _cart_isins(payload) -> set:
     """Every `isin` found anywhere in a cart/confirm payload."""
     found = set()
@@ -389,7 +400,7 @@ def buy_notes(session: requests.Session, headers: dict, plan: dict, state: dict)
             return {}, {i: "le panier ne correspond pas au plan" for i in planned}, True
 
         before = _balance_available(session)
-        reference = str(uuid.uuid4())
+        reference = generate_ulid()
         r = session.post(CONFIRM_URL, json={"reference": reference}, headers=headers, timeout=60)
         _log_http("cart_confirm", r, request={"reference": reference}, balance_before=before, plan=plan)
         if not r.ok:
@@ -547,7 +558,7 @@ def invest_primary_notes(session: requests.Session, balance: float, config: Plat
             stats["failed_attempts"].append({"label": f"{name} ({isin})", "amount": plan[isin], "reason": reason})
         if fatal:
             state["purchase_blocked_until"] = time.time() + PURCHASE_BLOCK_SECONDS
-            _log_invest_diagnostics("purchase_flow_failed", failed=failed, note="confirm endpoint inferred from the site JS, unverified")
+            _log_invest_diagnostics("purchase_flow_failed", failed=failed)
             break
         if not failed or config.investable_balance(stats["balance_after"]) < MIN_INVESTMENT_AMOUNT:
             break

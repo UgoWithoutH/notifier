@@ -2,6 +2,8 @@ import unittest
 from datetime import date
 
 from monitors.mintos_invest_bot import (
+    ULID_ALPHABET,
+    generate_ulid,
     note_available_eur,
     note_rejection_reason,
     parse_confirm_response,
@@ -79,6 +81,14 @@ class PlanAndConfirmTest(unittest.TestCase):
         self.assertEqual(succeeded, {"A"})
         self.assertIn("sold out", failed["B"])
         self.assertIsNone(parse_confirm_response({}, {"A"}))
+
+    def test_confirm_reference_is_a_valid_ulid(self):
+        ulid = generate_ulid(now_ms=1_700_000_000_000)
+        self.assertRegex(ulid, r"^[0-9A-HJKMNP-TV-Z]{26}$")
+        self.assertEqual(
+            sum(ULID_ALPHABET.index(c) * 32 ** i for i, c in enumerate(reversed(ulid[:10]))), 1_700_000_000_000,
+        )
+        self.assertNotEqual(ulid, generate_ulid(now_ms=1_700_000_000_000))
 
 
 if __name__ == "__main__":
