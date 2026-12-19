@@ -98,8 +98,7 @@ on:
       # Mintos: reCAPTCHA Enterprise puzzle shown from plain runner IPs (7
       # attempts out of 7 on 2026-12-18, never solved/bypassed); passes from a
       # Cloudflare WARP IP (every attempt connects to WARP). An attempt that
-      # still meets the puzzle fails with a screenshot and is retried on a new
-      # runner (mintos_retry, mintos_retry_2).
+      # still meets the puzzle fails with a screenshot.
       run_mintos:
         description: "Mintos"
         type: boolean
@@ -1147,8 +1146,6 @@ jobs:
     concurrency:
       group: twino-diversification
       cancel-in-progress: false
-    outputs:
-      ok: ${{ steps.report.outcome == 'success' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -1204,11 +1201,7 @@ jobs:
 
       # One login for the whole range: twino_get_session.py reads
       # REPORT_DATE_MONTHS (last day of every month, JJ/MM/AAAA).
-      # Cloudflare's checkbox only passes from some runner IPs: a failure here is
-      # not fatal, twino_retry retries on a new runner.
       - name: Run Twino diversification report
-        id: report
-        continue-on-error: true
         env:
           TWINO_EMAIL: ${{ secrets.TWINO_EMAIL }}
           TWINO_PASSWORD: ${{ secrets.TWINO_PASSWORD }}
@@ -1249,12 +1242,8 @@ jobs:
           fi
           xvfb-run -a --server-args="-screen 0 1280x960x24" python -m diversification.twino_get_session
 
-      - name: Report first attempt failure
-        if: steps.report.outcome == 'failure'
-        run: echo "::warning::Twino failed on this runner, retrying on a new runner (twino_retry job)."
-
       - name: Upload Cloudflare challenge screenshot
-        if: steps.report.outcome == 'failure'
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: twino-challenge
@@ -1270,104 +1259,14 @@ jobs:
             diversification/twino_rate_history_state.json
           key: twino-diversification-state-${{ github.run_id }}
 
-  # Last attempt: its failure is a real failure of the run.
-  twino_retry:
-    needs: twino
-    if: ${{ always() && needs.twino.outputs.ok == 'false' }}
-    runs-on: ubuntu-22.04
-    concurrency:
-      group: twino-diversification
-      cancel-in-progress: false
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: requirements.txt
-
-      - name: Install Python dependencies
-        run: pip install -r requirements.txt
-
-      - name: Install Xvfb (virtual display for a non-headless Chrome)
-        run: |
-          sudo apt-get update || true
-          sudo apt-get install -y xvfb xdotool
-          google-chrome --version
-
-      - name: Install and connect Cloudflare WARP
-        run: |
-          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
-          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ jammy main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
-          sudo apt-get update
-          sudo apt-get install -y cloudflare-warp
-          sleep 3
-          warp-cli --accept-tos registration new
-          warp-cli --accept-tos connect
-          for i in $(seq 1 20); do
-            warp-cli --accept-tos status | grep -q Connected && break
-            sleep 2
-          done
-          warp-cli --accept-tos status
-          curl -s https://www.cloudflare.com/cdn-cgi/trace | grep -E '^(loc|colo|warp)='
-
-      - name: Restore XIRR cashflow cache
-        uses: actions/cache/restore@v6
-        with:
-          path: |
-            diversification/twino_xirr_cashflows_state.json
-            diversification/twino_duration_status_state.json
-            diversification/twino_rate_history_state.json
-          key: twino-diversification-state-retry-${{ github.run_id }}
-          restore-keys: |
-            twino-diversification-state-
-
-      - name: Run Twino diversification report (retry on a new runner)
-        env:
-          TWINO_EMAIL: ${{ secrets.TWINO_EMAIL }}
-          TWINO_PASSWORD: ${{ secrets.TWINO_PASSWORD }}
-          TWINO_TOTP_SECRET: ${{ secrets.TWINO_TOTP_SECRET }}
-          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
-          GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
-          SMTP_HOST: ${{ secrets.SMTP_HOST }}
-          SMTP_PORT: ${{ secrets.SMTP_PORT }}
-          SMTP_USER: ${{ secrets.SMTP_USER }}
-          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
-          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
-          EMAIL_TO: ${{ secrets.EMAIL_TO }}
-        run: bash scripts/run_get_session_for_month_range.sh diversification.twino_get_session "${{ github.event.inputs.start_month }}" "${{ github.event.inputs.end_month }}"
-
-      - name: Upload Cloudflare challenge screenshot
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: twino-challenge-retry
-          path: diversification/twino_challenge.png
-          if-no-files-found: ignore
-
-      - name: Save XIRR cashflow cache for the next run
-        if: always()
-        uses: actions/cache/save@v6
-        with:
-          path: |
-            diversification/twino_xirr_cashflows_state.json
-            diversification/twino_duration_status_state.json
-            diversification/twino_rate_history_state.json
-          key: twino-diversification-state-retry-${{ github.run_id }}
-
   # Lande: same Cloudflare Turnstile as Twino (see lande_get_session.py).
   lande:
-    needs: [twino, twino_retry]
+    needs: twino
     if: ${{ always() && inputs.run_lande }}
     runs-on: ubuntu-22.04
     concurrency:
       group: lande-diversification
       cancel-in-progress: false
-    outputs:
-      ok: ${{ steps.report.outcome == 'success' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -1412,11 +1311,7 @@ jobs:
           restore-keys: |
             lande-diversification-state-
 
-      # Cloudflare's checkbox only passes from some runner IPs: a failure here is
-      # not fatal, lande_retry retries on a new runner.
       - name: Run Lande diversification report
-        id: report
-        continue-on-error: true
         env:
           LANDE_EMAIL: ${{ secrets.LANDE_EMAIL }}
           LANDE_PASSWORD: ${{ secrets.LANDE_PASSWORD }}
@@ -1457,12 +1352,8 @@ jobs:
           fi
           xvfb-run -a --server-args="-screen 0 1280x960x24" python -m diversification.lande_get_session
 
-      - name: Report first attempt failure
-        if: steps.report.outcome == 'failure'
-        run: echo "::warning::Lande failed on this runner, retrying on a new runner (lande_retry job)."
-
       - name: Upload login screenshot
-        if: steps.report.outcome == 'failure'
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: lande-challenge
@@ -1476,99 +1367,15 @@ jobs:
           path: diversification/lande_*_state.json
           key: lande-diversification-state-${{ github.run_id }}
 
-  # Last attempt: its failure is a real failure of the run.
-  lande_retry:
-    needs: lande
-    if: ${{ always() && needs.lande.outputs.ok == 'false' }}
-    runs-on: ubuntu-22.04
-    concurrency:
-      group: lande-diversification
-      cancel-in-progress: false
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: requirements.txt
-
-      - name: Install Python dependencies
-        run: pip install -r requirements.txt
-
-      - name: Install Xvfb (virtual display for a non-headless Chrome)
-        run: |
-          sudo apt-get update || true
-          sudo apt-get install -y xvfb xdotool
-          google-chrome --version
-
-      - name: Install and connect Cloudflare WARP
-        run: |
-          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
-          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ jammy main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
-          sudo apt-get update
-          sudo apt-get install -y cloudflare-warp
-          sleep 3
-          warp-cli --accept-tos registration new
-          warp-cli --accept-tos connect
-          for i in $(seq 1 20); do
-            warp-cli --accept-tos status | grep -q Connected && break
-            sleep 2
-          done
-          warp-cli --accept-tos status
-          curl -s https://www.cloudflare.com/cdn-cgi/trace | grep -E '^(loc|colo|warp)='
-
-      - name: Restore persisted state
-        uses: actions/cache/restore@v6
-        with:
-          path: diversification/lande_*_state.json
-          key: lande-diversification-state-retry-${{ github.run_id }}
-          restore-keys: |
-            lande-diversification-state-
-
-      - name: Run Lande diversification report (retry on a new runner)
-        env:
-          LANDE_EMAIL: ${{ secrets.LANDE_EMAIL }}
-          LANDE_PASSWORD: ${{ secrets.LANDE_PASSWORD }}
-          LANDE_TOTP_SECRET: ${{ secrets.LANDE_TOTP_SECRET }}
-          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
-          GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
-          SMTP_HOST: ${{ secrets.SMTP_HOST }}
-          SMTP_PORT: ${{ secrets.SMTP_PORT }}
-          SMTP_USER: ${{ secrets.SMTP_USER }}
-          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
-          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
-          EMAIL_TO: ${{ secrets.EMAIL_TO }}
-        run: bash scripts/run_get_session_for_month_range.sh diversification.lande_get_session "${{ github.event.inputs.start_month }}" "${{ github.event.inputs.end_month }}"
-
-      - name: Upload login screenshot
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: lande-challenge-retry
-          path: diversification/lande_challenge.png
-          if-no-files-found: ignore
-
-      - name: Save persisted state
-        if: always()
-        uses: actions/cache/save@v6
-        with:
-          path: diversification/lande_*_state.json
-          key: lande-diversification-state-retry-${{ github.run_id }}
-
   # Mintos: reCAPTCHA Enterprise on the login form. It is never solved or
   # bypassed: if a puzzle is shown the attempt fails with a screenshot.
   mintos:
-    needs: [lande, lande_retry]
+    needs: lande
     if: ${{ always() && inputs.run_mintos }}
     runs-on: ubuntu-22.04
     concurrency:
       group: mintos-diversification
       cancel-in-progress: false
-    outputs:
-      ok: ${{ steps.report.outcome == 'success' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -1621,196 +1428,7 @@ jobs:
           MINTOS_STATE_SEED: ${{ secrets.MINTOS_STATE_SEED }}
         run: python -m scripts.seed_state_files MINTOS_STATE_SEED
 
-      # A reCAPTCHA puzzle is shown on some runner IPs (like Swaper): a failure
-      # here is not fatal, mintos_retry then mintos_retry_2 retry on new runners.
       - name: Run Mintos diversification report
-        id: report
-        continue-on-error: true
-        env:
-          MINTOS_EMAIL: ${{ secrets.MINTOS_EMAIL }}
-          MINTOS_PASSWORD: ${{ secrets.MINTOS_PASSWORD }}
-          MINTOS_TOTP_SECRET: ${{ secrets.MINTOS_TOTP_SECRET }}
-          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
-          GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
-          SMTP_HOST: ${{ secrets.SMTP_HOST }}
-          SMTP_PORT: ${{ secrets.SMTP_PORT }}
-          SMTP_USER: ${{ secrets.SMTP_USER }}
-          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
-          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
-          EMAIL_TO: ${{ secrets.EMAIL_TO }}
-        run: bash scripts/run_get_session_for_month_range.sh diversification.mintos_get_session "${{ github.event.inputs.start_month }}" "${{ github.event.inputs.end_month }}"
-
-      - name: Report first attempt failure
-        if: steps.report.outcome == 'failure'
-        run: echo "::warning::Mintos failed on this runner, retrying on a new runner (mintos_retry job)."
-
-      - name: Upload login screenshot
-        if: steps.report.outcome == 'failure'
-        uses: actions/upload-artifact@v4
-        with:
-          name: mintos-challenge
-          path: diversification/mintos_challenge.png
-          if-no-files-found: ignore
-
-      - name: Save persisted state
-        if: always()
-        uses: actions/cache/save@v6
-        with:
-          path: diversification/mintos_*_state.json
-          key: mintos-diversification-state-${{ github.run_id }}
-
-  mintos_retry:
-    needs: mintos
-    if: ${{ always() && needs.mintos.outputs.ok == 'false' }}
-    runs-on: ubuntu-22.04
-    concurrency:
-      group: mintos-diversification
-      cancel-in-progress: false
-    outputs:
-      ok: ${{ steps.report.outcome == 'success' }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: requirements.txt
-
-      - name: Install Python dependencies
-        run: pip install -r requirements.txt
-
-      - name: Install Xvfb (virtual display for a non-headless Chrome)
-        run: |
-          sudo apt-get update || true
-          sudo apt-get install -y xvfb xdotool
-          google-chrome --version
-
-      - name: Install and connect Cloudflare WARP
-        run: |
-          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
-          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ jammy main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
-          sudo apt-get update
-          sudo apt-get install -y cloudflare-warp
-          sleep 3
-          warp-cli --accept-tos registration new
-          warp-cli --accept-tos connect
-          for i in $(seq 1 20); do
-            warp-cli --accept-tos status | grep -q Connected && break
-            sleep 2
-          done
-          warp-cli --accept-tos status
-          curl -s https://www.cloudflare.com/cdn-cgi/trace | grep -E '^(loc|colo|warp)='
-
-      - name: Restore persisted state
-        uses: actions/cache/restore@v6
-        with:
-          path: diversification/mintos_*_state.json
-          key: mintos-diversification-state-retry-${{ github.run_id }}
-          restore-keys: |
-            mintos-diversification-state-
-
-      - name: Seed state files from the local runs
-        env:
-          MINTOS_STATE_SEED: ${{ secrets.MINTOS_STATE_SEED }}
-        run: python -m scripts.seed_state_files MINTOS_STATE_SEED
-
-      - name: Run Mintos diversification report (retry on a new runner)
-        id: report
-        continue-on-error: true
-        env:
-          MINTOS_EMAIL: ${{ secrets.MINTOS_EMAIL }}
-          MINTOS_PASSWORD: ${{ secrets.MINTOS_PASSWORD }}
-          MINTOS_TOTP_SECRET: ${{ secrets.MINTOS_TOTP_SECRET }}
-          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
-          GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
-          SMTP_HOST: ${{ secrets.SMTP_HOST }}
-          SMTP_PORT: ${{ secrets.SMTP_PORT }}
-          SMTP_USER: ${{ secrets.SMTP_USER }}
-          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
-          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
-          EMAIL_TO: ${{ secrets.EMAIL_TO }}
-        run: bash scripts/run_get_session_for_month_range.sh diversification.mintos_get_session "${{ github.event.inputs.start_month }}" "${{ github.event.inputs.end_month }}"
-
-      - name: Report retry failure
-        if: steps.report.outcome == 'failure'
-        run: echo "::warning::Mintos failed again, last attempt on a new runner (mintos_retry_2 job)."
-
-      - name: Upload login screenshot
-        if: steps.report.outcome == 'failure'
-        uses: actions/upload-artifact@v4
-        with:
-          name: mintos-challenge-retry
-          path: diversification/mintos_challenge.png
-          if-no-files-found: ignore
-
-      - name: Save persisted state
-        if: always()
-        uses: actions/cache/save@v6
-        with:
-          path: diversification/mintos_*_state.json
-          key: mintos-diversification-state-retry-${{ github.run_id }}
-
-  # Last attempt: its failure is a real failure of the run.
-  mintos_retry_2:
-    needs: [mintos, mintos_retry]
-    if: ${{ always() && needs.mintos.outputs.ok == 'false' && needs.mintos_retry.outputs.ok == 'false' }}
-    runs-on: ubuntu-22.04
-    concurrency:
-      group: mintos-diversification
-      cancel-in-progress: false
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: requirements.txt
-
-      - name: Install Python dependencies
-        run: pip install -r requirements.txt
-
-      - name: Install Xvfb (virtual display for a non-headless Chrome)
-        run: |
-          sudo apt-get update || true
-          sudo apt-get install -y xvfb xdotool
-          google-chrome --version
-
-      - name: Install and connect Cloudflare WARP
-        run: |
-          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
-          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ jammy main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
-          sudo apt-get update
-          sudo apt-get install -y cloudflare-warp
-          sleep 3
-          warp-cli --accept-tos registration new
-          warp-cli --accept-tos connect
-          for i in $(seq 1 20); do
-            warp-cli --accept-tos status | grep -q Connected && break
-            sleep 2
-          done
-          warp-cli --accept-tos status
-          curl -s https://www.cloudflare.com/cdn-cgi/trace | grep -E '^(loc|colo|warp)='
-
-      - name: Restore persisted state
-        uses: actions/cache/restore@v6
-        with:
-          path: diversification/mintos_*_state.json
-          key: mintos-diversification-state-retry2-${{ github.run_id }}
-          restore-keys: |
-            mintos-diversification-state-
-
-      - name: Seed state files from the local runs
-        env:
-          MINTOS_STATE_SEED: ${{ secrets.MINTOS_STATE_SEED }}
-        run: python -m scripts.seed_state_files MINTOS_STATE_SEED
-
-      - name: Run Mintos diversification report (last attempt)
         env:
           MINTOS_EMAIL: ${{ secrets.MINTOS_EMAIL }}
           MINTOS_PASSWORD: ${{ secrets.MINTOS_PASSWORD }}
@@ -1829,7 +1447,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: mintos-challenge-last
+          name: mintos-challenge
           path: diversification/mintos_challenge.png
           if-no-files-found: ignore
 
@@ -1838,10 +1456,10 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: diversification/mintos_*_state.json
-          key: mintos-diversification-state-retry2-${{ github.run_id }}
+          key: mintos-diversification-state-${{ github.run_id }}
 
   recap_email:
-    needs: [mintos, mintos_retry, mintos_retry_2]
+    needs: mintos
     if: ${{ always() && inputs.send_recap_email }}
     runs-on: ubuntu-22.04
     steps:
