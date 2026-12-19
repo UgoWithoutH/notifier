@@ -286,8 +286,9 @@ class PlatformConfig:
 
     def investable_balance(self, balance: float) -> float:
         """Part du solde disponible que le robot peut investir : le solde moins
-        la somme à garder non investie (jamais négatif)."""
-        return max(0.0, round(balance - self.keep_uninvested, 2))
+        la somme à garder non investie (jamais négatif), arrondi au centime
+        inférieur : arrondir au plus proche peut dépasser le solde réel."""
+        return max(0.0, floor((balance - self.keep_uninvested) * 100 + 1e-6) / 100)
 
     @property
     def disabled(self) -> bool:
