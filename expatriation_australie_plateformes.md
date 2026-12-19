@@ -17,7 +17,7 @@ Recherche faite le 09/12/2026, vérifiée et corrigée le 16/12/2026 sur les sit
 | Décision | Plateformes | Pourquoi |
 |---|---|---|
 | **Garder** | Peerberry, Bienprêter, Afranga, Income Marketplace, Bricks, Iuvo | Leurs conditions ne posent pas de critère de résidence (nationalité, passeport ou compte bancaire européen suffisent). Il faut conserver ton IBAN européen et signaler ta nouvelle adresse si on te le demande. |
-| **Arrêter (et sortir)** | Swaper, Lendermarket, Monefit, Nectaro, Lande | Résidence ou compte EEE exigés, ou Australie visée (Lande 5.5). Arrête de réinvestir dès maintenant. Monefit impose le retrait avant le départ. Chez Swaper, tes créances peuvent être vendues avec décote. Chez Lendermarket, Lande et Nectaro, les prêts en cours continuent jusqu'à l'échéance. |
+| **Arrêter (et sortir)** | Swaper, Lendermarket, Monefit, Nectaro, Lande, Twino | Résidence ou compte EEE exigés, ou Australie visée (Lande 5.5). Arrête de réinvestir dès maintenant. Monefit impose le retrait avant le départ. Chez Swaper, tes créances peuvent être vendues avec décote. Chez Lendermarket, Lande et Nectaro, les prêts en cours continuent jusqu'à l'échéance. Chez Twino, FLEXI se retire à tout moment mais les ABS ne se sortent que par le marché secondaire ou à l'échéance. |
 | **Garder mais à tes risques** | Debitum, Mintos | Pas d'interdiction nette, mais retenue de 25,5 % probablement sans réduction possible. Mintos peut aussi te résilier et vendre tes positions. Demande une réponse écrite au support. |
 | **Garder si ton compte est ancien** | Loanch | Le compte reste utilisable hors EEE s'il a été validé avant le 17/04/2026 (CGU 5.2). Sinon, il n'est plus autorisé. Plateforme risquée de toute façon. |
 | Sans encours | Go & Grow, Hive5, Maclear, 8Lends | Ne rien rouvrir. Go & Grow exige la résidence EEE ou suisse. |
@@ -29,7 +29,7 @@ Aucune plateforme ne garantit qu'elle te laissera tranquille : une fois ta rési
 
 | Groupe | Plateformes | Encours |
 |---|---|---|
-| ❌ À sortir (résidence EEE exigée ou Australie visée) | Swaper, Lendermarket, Monefit, Nectaro, Lande | ~25,1 k€ |
+| ❌ À sortir (résidence EEE exigée ou Australie visée) | Swaper, Lendermarket, Monefit, Nectaro, Lande, Twino | ~25,1 k€ + Twino (encours non renseigné dans le sheet) |
 | ⚠️ Zone grise ou retenue lourde | Mintos, Loanch, Debitum | ~15,1 k€ |
 | ✅ Compatibles, sans retenue lourde | Peerberry, Bienprêter, Income Marketplace, Afranga, Bricks, Iuvo | ~40,4 k€ |
 | Sans encours | Go & Grow, Hive5, Maclear, 8Lends | 0 € |
@@ -51,6 +51,7 @@ Aucune plateforme ne garantit qu'elle te laissera tranquille : une fois ta rési
 | Bricks | 3,6 k€ | ✅ | Dispense de prélèvement français à demander | Obligations bloquées jusqu'à l'échéance. |
 | Mintos | 3,1 k€ | ⚠️ | 25,5 %, réduction exigeant un certificat de résidence fiscale (probablement inaccessible) | Mintos peut résilier (préavis 14 jours) et vendre tes positions à la valeur de marché, décote comprise, dès le 10e jour ouvré (14.3). Toi, tu ne peux clôturer que sans créance ni note, sauf en défaut (14.4). |
 | Lande | 0,6 k€ | ❌ | Aucune (8.2) | Prêts maintenus même compte bloqué (7.13). Marché secondaire au nominal, désactivable par pays (14.2). |
+| Twino | non renseigné | ❌ | Aujourd'hui ~5 % (résident EEE). Hors EEE : 25,5 % par défaut, réduction exigeant un certificat de résidence fiscale (probablement inaccessible en temporary resident). | FLEXI : retrait à tout moment, délai possible en cas de tension de liquidité. ABS : pas de remboursement anticipé, revente sur le marché secondaire (sans frais, décote plafonnée à 29,9 %) ou attente de l'échéance (prolongeable jusqu'à 9 mois). Clôture impossible tant qu'il reste des titres (CGU 18.6). |
 | Iuvo | 0,2 k€ | ✅ | Aucune | Créances gérées jusqu'au remboursement. À retirer (marché secondaire à 1 %). |
 
 ## Détail
@@ -70,6 +71,14 @@ Aucune plateforme ne garantit qu'elle te laissera tranquille : une fois ta rési
   - https://nectaro.eu/documents/terms-and-conditions/
 - **Lande** (lettone, lande.finance) : la clause 5.5 des CGU (en vigueur depuis le 05/10/2026) permet à l'opérateur d'exclure les investisseurs américains, et précise que cela s'applique aussi aux Canadiens, Australiens et Japonais. Ce n'est pas une interdiction automatique, mais l'Australie est visée. La clause 5.4.1 exige un compte dans l'UE/EEE. Tu ne peux clôturer qu'en l'absence de contrat de prêt en cours (9.2). C'est Lande qui peut te clôturer avec 10 jours de préavis (9.1). Les opérations déjà conclues restent valables (7.13). Marché secondaire au prix nominal, désactivable pour certains pays (14.2). Frais d'inactivité de 10 €/mois, puis 50 €/mois à partir du 13e mois (4.3).
   - https://lande.finance/terms-conditions
+- **Twino** (lettone, AS TWINO Investments, société d'investissement agréée par la Banque de Lettonie) : la FAQ officielle « Qui peut investir ? » exige d'être résident de l'UE/EEE, majeur, avec un compte de paiement dans l'UE/EEE à ton nom. Les CGU (v3.0 du 09/10/2025, consultées) ne demandent que le compte bancaire EEE (5.2.5), à respecter « pendant toute la durée d'utilisation du profil ». Twino ne peut servir ses clients hors Lettonie que dans l'EEE, sous passeport (1.4) : l'Australie n'en fait pas partie. Tu dois signaler immédiatement tout changement de tes informations (3.8.1, 17.2), donc ta nouvelle résidence. Twino peut clôturer avec 60 jours de préavis pour une personne physique (18.1), ou sans préavis en cas de non-fourniture des informations KYC (18.2.3). Si elle conclut qu'elle ne peut plus coopérer, elle peut te demander de retirer tes fonds sous 30 jours ouvrés (18.3). Les CGU ne disent pas ce que deviennent les titres en cas de clôture par Twino.
+  - Retenue : 25,5 % par défaut, 5 % pour un résident fiscal de l'EEE. La réduction par convention exige un certificat de résidence fiscale téléversé dans « My profile » (CGU 23.6 et 23.7, sinon le taux letton s'applique malgré toute convention). Comme l'ATO ne délivre pas de certificat aux temporary residents, prévois 25,5 % au lieu de ~5 % aujourd'hui, sans crédit possible en Australie.
+  - Sortie : le modèle a changé en 2026. Les anciens prêts (cessions de créances) ont laissé place aux ABS (obligations adossées à des prêts de Fincard/Netcredit, Pologne, non garanties) et à FLEXI (6 % fixe, retrait à la demande, dépendant de la liquidité). Pas de remboursement anticipé des ABS : seule la revente sur le marché secondaire est possible, sans frais, avec une décote maximale de 29,9 % (d'après le prospectus ABS, via financearena.eu). Une ABS de 12 mois peut être prolongée jusqu'à 3 fois 3 mois. Tu ne peux clôturer que sans titre ni obligation (18.6). Mets FLEXI en retrait dès maintenant, et ne rachète pas d'ABS : laisse les ABS en cours s'échelonner jusqu'à l'échéance ou revends-les avant le départ.
+  - Retraits : gratuits vers un compte EEE compatible SEPA (ton IBAN BoursoBank). Vers tout autre compte (y compris Royaume-Uni et Suisse), 35 € par retrait avec un minimum de 50 € : ne change donc pas l'IBAN de payout vers un compte australien. Frais d'inactivité de 10 €/mois après 6 mois sans achat, tant que le cash dépasse 15 % de la valeur des titres (4.4).
+  - https://www.twino.eu/en/how-it-works/faq/?q=who-can-invest-in-twino-
+  - https://www.twino.eu/en/how-it-works/faq?q=what-is-the-withholding-tax-rate-on-my-investments
+  - https://www.twino.eu/en/how-it-works/faq?search=eu&q=withdrawals-and-refunds-to-bank-accounts-outside-the-eu-eea
+  - https://a.storyblok.com/f/81832/x/29bb4f6727/terms-and-conditions-en-2025.pdf
 
 ### ⚠️ Zone grise ou retenue lourde
 
@@ -106,7 +115,7 @@ Aucune plateforme ne garantit qu'elle te laissera tranquille : une fois ta rési
 
 - Presque toutes les plateformes exigent un IBAN européen à ton nom pour les retraits.
 - L'Australie participe au CRS : les plateformes déclarent tes revenus au fisc australien.
-- Les retenues à la source étrangères (5 %, 10 %, 25,5 %) se réduisent normalement via une convention fiscale et un certificat de résidence fiscale. L'ATO ne le délivre pas aux temporary residents : prévois donc 25,5 % sur Debitum, Mintos et Nectaro.
+- Les retenues à la source étrangères (5 %, 10 %, 25,5 %) se réduisent normalement via une convention fiscale et un certificat de résidence fiscale. L'ATO ne le délivre pas aux temporary residents : prévois donc 25,5 % sur Debitum, Mintos, Nectaro et Twino.
 - Les intérêts de source étrangère d'un temporary resident ne sont généralement pas imposés en Australie. Ton salaire australien l'est.
 - Même une plateforme qui t'accepte aujourd'hui peut refaire un contrôle KYC plus tard.
 - Plusieurs plateformes imposent de les prévenir d'un changement de résidence (Lendermarket 3.5.13, Lande 8.3.11, Bienprêter). Ne garde pas une fausse adresse.
@@ -128,10 +137,10 @@ Aucune plateforme ne garantit qu'elle te laissera tranquille : une fois ta rési
 
 ## Actions avant le départ
 
-1. Arrêter le réinvestissement dès maintenant sur Swaper, Lendermarket, Monefit, Nectaro et Lande, puis demander par écrit comment seront traités tes prêts en cours. Prévoir de sortir de Monefit avant le départ (retrait exigé).
+1. Arrêter le réinvestissement dès maintenant sur Swaper, Lendermarket, Monefit, Nectaro, Lande et Twino, puis demander par écrit comment seront traités tes prêts en cours. Prévoir de sortir de Monefit avant le départ (retrait exigé). Chez Twino, retirer FLEXI et décider pour chaque ABS entre l'échéance et la revente avant le départ.
 2. Écrire au support de Mintos, Loanch, Debitum, Afranga, Income Marketplace, Bricks et Bienprêter pour obtenir une réponse écrite sur ton cas (visa temporaire, résidence australienne).
 3. Vérifier que le compte BoursoBank est conservé sans adresse française (messagerie sécurisée, espace client), et obtenir une confirmation écrite. Ouvrir un IBAN de secours (Revolut ou Wise, dédié à ton nom) tant que tu es en France. Transférer les titres de Trade Republic vers un courtier acceptant les expatriés avant le départ (clôture possible sans préavis, vente forcée sous 14 jours sinon).
-4. Confirmer ton statut fiscal australien avec l'ATO ou un fiscaliste : temporary resident si tu es conjoint sur un visa temporaire et que ni toi ni ta compagne n'êtes citoyens ou résidents permanents australiens. Dans ce cas, ne compte pas sur un certificat de résidence pour réduire les retenues de Debitum, Mintos et Nectaro.
+4. Confirmer ton statut fiscal australien avec l'ATO ou un fiscaliste : temporary resident si tu es conjoint sur un visa temporaire et que ni toi ni ta compagne n'êtes citoyens ou résidents permanents australiens. Dans ce cas, ne compte pas sur un certificat de résidence pour réduire les retenues de Debitum, Mintos, Nectaro et Twino.
 5. Déposer l'attestation de non-résidence chez Bienprêter dès la date effective du changement de résidence.
 6. Épargne française : le Livret A se conserve sans condition de résidence (fiche service-public F2365). Le LEP est clôturé d'office par la banque. Pour le LDDS, les textes consultés ne disent pas ce qu'il devient (réservé aux résidents à l'ouverture). Le PEA n'est pas clôturé au départ, mais les nouveaux versements dépendent de ton courtier. Pour le Livret jeune, rien trouvé.
 7. L'imposition en Australie, la convention France–Australie, la perte de résidence fiscale française (foyer qui part avec toi) et les règles de départ de France ne sont pas traitées en détail ici. Demander un conseil fiscal.
@@ -141,5 +150,6 @@ Aucune plateforme ne garantit qu'elle te laissera tranquille : une fois ta rési
 - Loanch : date de validation de ton compte (avant ou après le 17/04/2026), qui change l'effet du départ.
 - Go & Grow : liste des pays approuvés non publiée.
 - Income Marketplace (CGU complètes) et taux de retenue des originateurs d'Afranga : non trouvés ou source tierce.
+- Twino : encours non renseigné dans le sheet. Le site bloque les accès automatisés (403) : la FAQ est citée d'après les extraits de recherche, les CGU d'après la v3.0 du 09/10/2025 (une v3.2 du 29/06/2026 existerait, non lue). Le prospectus ABS n'a pas été lu directement (chiffres repris d'une source tierce, financearena.eu).
 - Les taux Australie–Lettonie (10 %) : source tierce non officielle.
 - Statut exact de temporary resident : dépend du type de visa et du statut des conjoints. Aucun des deux ne doit être citoyen ou résident permanent australien.
