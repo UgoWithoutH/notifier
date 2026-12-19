@@ -203,13 +203,13 @@ def resolve_lender_ids(sheet_name: str, lenders: list) -> list:
     return sorted(int(i) for i in ids)
 
 
-def note_available_eur(note: dict) -> int:
-    """Whole EUR still available on a note (0 if not in EUR)."""
+def note_available_eur(note: dict) -> float:
+    """EUR still available on a note, floored to the cent (0 if not in EUR)."""
     available = note.get("availableForInvestmentAmount") or {}
     if available.get("currency") != "EUR":
         return 0
     amount = _to_float(available.get("amount"))
-    return floor(amount + 1e-9) if amount else 0
+    return floor_cents(amount) if amount else 0
 
 
 def note_remaining_months(note: dict, today: date) -> float | None:
@@ -246,16 +246,20 @@ def note_rejection_reason(note: dict, loan: LoanConfig, today: date) -> str | No
     return None
 
 
-def whole_euro_plan(plan: dict, lookup: dict, config: PlatformConfig) -> dict:
-    """Round each planned amount down to whole EUR (Mintos amounts are sent as
-    integers) and drop what falls under the loan's minimum."""
+def floor_cents(amount: float) -> float:
+    return floor(amount * 100 + 1e-6) / 100
+
+
+def cents_plan(plan: dict, lookup: dict, config: PlatformConfig) -> dict:
+    """Round each planned amount down to the cent (Mintos accepts cents) and
+    drop what falls under the loan's minimum."""
     result = {}
     for isin, amount in plan.items():
         loan = config.loans[lookup[isin][0]]
         minimum = loan.min_amount if loan.min_amount is not None else MIN_INVESTMENT_AMOUNT
-        whole = floor(amount + 1e-9)
-        if whole >= 1 and whole >= minimum:
-            result[isin] = whole
+        rounded = floor_cents(amount)
+        if rounded > 0 and rounded >= minimum:
+            result[isin] = rounded
     return result
 
 
@@ -284,6 +288,15 @@ def _cart_isins(payload) -> set:
     return found
 
 
+def _item_isins(item) -> set:
+    """ISINs of one confirm result item: Mintos identifies the note by `id`
+    (verified on a live purchase), `isin` anywhere inside is also accepted."""
+    found = _cart_isins(item)
+    if isinstance(item, dict) and isinstance(item.get("id"), str):
+        found.add(item["id"])
+    return found
+
+
 def parse_confirm_response(payload, planned: set) -> tuple | None:
     """(succeeded isins, {failed isin: reason}) from the confirm response
     (`successfulItems` / `failedItems`), None when it has no such lists."""
@@ -293,11 +306,11 @@ def parse_confirm_response(payload, planned: set) -> tuple | None:
         return None
     succeeded = set()
     for item in payload.get("successfulItems") or []:
-        succeeded |= _cart_isins(item) & planned
+        succeeded |= _item_isins(item) & planned
     failed = {}
     for item in payload.get("failedItems") or []:
         text = " ".join(json.dumps(item, ensure_ascii=False).split())[:300]
-        for isin in _cart_isins(item) & planned:
+        for isin in _item_isins(item) & planned:
             failed[isin] = text
     return succeeded, failed
 
@@ -390,7 +403,7 @@ def buy_notes(session: requests.Session, headers: dict, plan: dict, state: dict)
 
     state["bot_cart_isins"] = sorted(planned)
     save_state(STATE_FILE, state)
-    items = [{"amount": str(amount), "isin": isin} for isin, amount in plan.items()]
+    items = [{"amount": f"{amount:.2f}", "isin": isin} for isin, amount in plan.items()]
     try:
         r = session.post(CART_URL, json=items, headers=headers, timeout=30)
         _log_http("cart_add", r, request=items)
@@ -522,7 +535,7 @@ def invest_primary_notes(session: requests.Session, balance: float, config: Plat
             log.info("No eligible Mintos note - nothing to invest this run.")
             break
         budget = config.investable_balance(stats["balance_after"])
-        plan = whole_euro_plan(plan_allocations(candidates, tracker, budget, MIN_INVESTMENT_AMOUNT), lookup, config)
+        plan = cents_plan(plan_allocations(candidates, tracker, budget, MIN_INVESTMENT_AMOUNT), lookup, config)
         _log_invest_diagnostics("plan", pass_number=pass_number, budget=budget, plan=plan)
         if not plan:
             log.info("%d candidate note(s), nothing fundable (investable=%.2f EUR).", len(candidates), budget)

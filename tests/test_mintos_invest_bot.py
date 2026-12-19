@@ -3,12 +3,12 @@ from datetime import date
 
 from monitors.mintos_invest_bot import (
     ULID_ALPHABET,
+    cents_plan,
     generate_ulid,
     note_available_eur,
     note_rejection_reason,
     parse_confirm_response,
     resolve_lender_ids,
-    whole_euro_plan,
 )
 from shared.robot_config import LoanConfig, PlatformConfig
 
@@ -50,8 +50,8 @@ class ResolveLenderIdsTest(unittest.TestCase):
 
 
 class NoteRulesTest(unittest.TestCase):
-    def test_available_amount_is_floored_to_whole_eur_and_eur_only(self):
-        self.assertEqual(note_available_eur(note()), 123)
+    def test_available_amount_is_floored_to_the_cent_and_eur_only(self):
+        self.assertEqual(note_available_eur(note()), 123.97)
         self.assertEqual(note_available_eur(note(availableForInvestmentAmount={"currency": "GBP", "amount": "50"})), 0)
 
     def test_accepts_note_within_all_bounds(self):
@@ -70,10 +70,10 @@ class NoteRulesTest(unittest.TestCase):
 
 
 class PlanAndConfirmTest(unittest.TestCase):
-    def test_whole_euro_plan_floors_and_drops_below_minimum(self):
+    def test_cents_plan_floors_to_the_cent_and_drops_below_minimum(self):
         config = PlatformConfig(platform="Mintos", country_max_pct=None, loans={"Evergreen Finance": loan()})
         lookup = {"A": ("Evergreen Finance", 10.0), "B": ("Evergreen Finance", 10.0)}
-        self.assertEqual(whole_euro_plan({"A": 33.33, "B": 9.99}, lookup, config), {"A": 33})
+        self.assertEqual(cents_plan({"A": 231.8049, "B": 9.99}, lookup, config), {"A": 231.8})
 
     def test_confirm_response_is_split_by_planned_isin(self):
         payload = {"successfulItems": [{"isin": "A", "amount": "10"}], "failedItems": [{"isin": "B", "error": "sold out"}]}
@@ -81,6 +81,14 @@ class PlanAndConfirmTest(unittest.TestCase):
         self.assertEqual(succeeded, {"A"})
         self.assertIn("sold out", failed["B"])
         self.assertIsNone(parse_confirm_response({}, {"A"}))
+
+    def test_confirm_response_real_shape_identifies_notes_by_id(self):
+        payload = {
+            "successfulItems": [{"id": "LVX0000WVP13", "investmentAmount": {"currency": "EUR", "amount": "231.0"},
+                                 "assetType": "loans"}],
+            "failedItems": [],
+        }
+        self.assertEqual(parse_confirm_response(payload, {"LVX0000WVP13"}), ({"LVX0000WVP13"}, {}))
 
     def test_confirm_reference_is_a_valid_ulid(self):
         ulid = generate_ulid(now_ms=1_700_000_000_000)
