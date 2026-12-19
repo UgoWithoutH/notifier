@@ -404,7 +404,7 @@ def set_job_enabled(cron_job_id: str, enabled: bool) -> bool:
     """Enable/disable a cron-job.org job outright (its `job.enabled` flag),
     as opposed to `ensure_schedule()` which only ever changes HOW OFTEN an
     enabled job fires. Used by monitors that now poll continuously inside
-    a single long-running invocation (e.g. swaper_monitor.py's invest loop,
+    a single long-running invocation (e.g. swaper_invest_bot.py's invest loop,
     added 2026-08-01) - the external cron-job.org trigger is disabled for
     the duration of that loop (no need for it to fire a second, overlapping
     run) and re-enabled once the loop stops, success or timeout. Returns

@@ -11,9 +11,10 @@ on:
         description: "Mois de fin de la plage à traiter (MM/AAAA, inclus). Laisser vide (avec start_month) pour utiliser la date du jour."
         required: false
         default: ""
-      # Defaults to true so the cron-job.org trigger (which never sets inputs,
-      # only relying on defaults) keeps running every platform. Swaper is
-      # disabled by default; enabling it here only affects a manual run.
+      # Each run_<platform> input defaults to true so the cron-job.org trigger
+      # (which never sets inputs, only relying on defaults) keeps running every
+      # platform. Set a platform's default to false to disable it for both
+      # manual and cron runs (its job and its *_retry job are then skipped).
       run_swaper:
         description: "Swaper"
         type: boolean
@@ -81,15 +82,15 @@ on:
         default: true
       # Twino sits behind a Cloudflare challenge that is only passed by a real
       # Chrome whose "Verify you are human" checkbox is clicked (see
-      # diversification/twino_get_session.py). Verified from a GitHub runner
-      # on 2026-12-18.
+      # diversification/twino_get_session.py), from a Cloudflare WARP IP:
+      # plain runner IPs stopped passing on 2026-12-18.
       run_twino:
         description: "Twino"
         type: boolean
         required: false
         default: true
-      # Lande (Cloudflare Turnstile, same approach as Twino): verified from a
-      # GitHub runner on 2026-12-18.
+      # Lande (Cloudflare Turnstile): same approach as Twino (real Chrome +
+      # Cloudflare WARP IP).
       run_lande:
         description: "Lande"
         type: boolean
@@ -530,7 +531,7 @@ jobs:
 
       # No Playwright/Chromium install needed - Lendermarket logs in via a
       # pure-HTTP replay of its CSRF/XSRF + TOTP login flow instead (see
-      # monitors/lendermarket_monitor.py's module docstring) - just
+      # monitors/lendermarket_invest_bot.py's module docstring) - just
       # `requests`/`pyotp`, already in requirements.txt. Session state
       # (cookies + investorId) is persisted across runs alongside the
       # XIRR cache below - avoids a real login (incl. a TOTP submission)
@@ -1590,7 +1591,8 @@ jobs:
           key: lande-diversification-state-retry-${{ github.run_id }}
 
   # Mintos: reCAPTCHA Enterprise on the login form. It is never solved or
-  # bypassed: if a puzzle is shown the attempt fails with a screenshot.
+  # bypassed: if a puzzle is shown the attempt fails with a screenshot and
+  # mintos_retry makes one more attempt on a fresh runner/WARP IP.
   mintos:
     needs: lande_retry
     if: ${{ always() && inputs.run_mintos }}
@@ -1618,8 +1620,8 @@ jobs:
           sudo apt-get install -y xvfb xdotool
           google-chrome --version
 
-      # Test: does the reCAPTCHA puzzle still show from a Cloudflare WARP IP
-      # (the plain runner IPs got it 7 times out of 7)?
+      # The reCAPTCHA puzzle was shown 7 times out of 7 from plain runner IPs;
+      # it passes from a Cloudflare WARP IP.
       - name: Install and connect Cloudflare WARP
         run: |
           curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg

@@ -1,6 +1,6 @@
 """Lendermarket portfolio diversification (by loan originator) fetcher.
 
-Logs into Lendermarket (reusing lendermarket_monitor.login(), which already
+Logs into Lendermarket (reusing lendermarket_invest_bot.login(), which already
 handles email/password + TOTP 2FA over pure HTTP - not duplicated here) and
 fetches every active investment via the site's own "Mes investissements"
 API, then groups them by loan originator ("fournisseur de crédit") and sums
@@ -18,7 +18,7 @@ per active investment:
 (the top-level `lender` and `loan.lender` are the same originator, kept as a
 fallback). Paginates via `meta.last_page` defensively. Requires the same
 `x-xsrf-token` + `X-INVESTOR-ID` headers as every other authenticated
-Lendermarket call (see lendermarket_monitor.py's module docstring for the
+Lendermarket call (see lendermarket_invest_bot.py's module docstring for the
 full auth flow).
 
 Also fetches this calendar month's "Intérêts reçus" + "Intérêts de retard
@@ -1236,7 +1236,7 @@ def run() -> None:
         fill_geographic_repartition_amounts(with_countries(loan_originators, fetch_originator_countries()), platform="Lendermarket")
 
         # "non investi" row (added 2026-08-10): reuses
-        # lendermarket_monitor.fetch_account_balance() (investorAvailableBalanceAmount),
+        # lendermarket_invest_bot.fetch_account_balance() (investorAvailableBalanceAmount),
         # already relied on elsewhere in this repo to gate the invest bot.
         if available_balance is not None:
             fill_geographic_repartition_uninvested_amount("Lendermarket", available_balance)

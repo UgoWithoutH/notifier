@@ -301,7 +301,7 @@ def search_lender_loans(sheet_names: list, search_state: dict, min_rates: dict |
 
 
 def _redact_sensitive_headers(headers: dict) -> dict:
-    """Same redaction rule as swaper_monitor.py's equivalent - keep header
+    """Same redaction rule as swaper_invest_bot.py's equivalent - keep header
     names/values needed to see the request shape (content-type, custom API
     headers like x-xsrf-token/X-INVESTOR-ID) but blank out raw cookies/auth
     tokens before they go into an emailed diagnostics attachment.
@@ -939,7 +939,7 @@ def run() -> None:
             # Lendermarket's balance endpoint appears to lag a moment behind
             # a just-submitted investment (same class of eventual-
             # consistency issue already documented for Swaper in this repo,
-            # see swaper_monitor.py's `_extract_balance_from_attempts()`),
+            # see swaper_invest_bot.py's `_extract_balance_from_attempts()`),
             # so that live re-fetch could return the PRE-invest balance and
             # silently overwrite the correct value with it. `balance_after`
             # (from `invest_selected_lenders()`) is fully deterministic - it

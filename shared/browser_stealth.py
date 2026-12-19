@@ -136,7 +136,7 @@ def apply_stealth(context, languages: str = "['en-US', 'en']") -> None:
 
 # --- Behavioral (human-like interaction) helpers -----------------------
 #
-# Originally written for swaper_monitor.py, now shared by all three
+# Originally written for swaper_invest_bot.py, now shared by all three
 # Playwright-driven monitors (Swaper, Lendermarket, PeerBerry) so login
 # flows don't leave the instant, uniformly-timed fingerprints (`.fill()`
 # setting a value in 0ms, zero mouse/scroll activity for the whole session)

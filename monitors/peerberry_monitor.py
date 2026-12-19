@@ -35,13 +35,13 @@ Sends an email whenever the balance is >= 10 EUR, but only once per
 distinct balance value (anti-spam): if the balance stays exactly the same
 as the last notified value across consecutive runs, no new email is sent.
 A new email IS sent as soon as the balance changes to a different value
-(while still >= 10 EUR) - unlike swaper_monitor.py/lendermarket_monitor.py's
+(while still >= 10 EUR) - unlike swaper_invest_bot.py/lendermarket_invest_bot.py's
 notification_gate.should_notify(), the gate here is NOT reset just because
 the balance dips below 10 EUR; it only cares whether the value itself
 changed. Persisted in peerberry_state.json (`last_notified_balance`).
 
 Also speeds up/slows down its own cron-job.org schedule based on that same
-10 EUR threshold, exactly like swaper_monitor.py/lendermarket_monitor.py:
+10 EUR threshold, exactly like swaper_invest_bot.py/lendermarket_invest_bot.py:
 30 minutes while balance < 10 EUR, 2 minutes while balance >= 10 EUR.
 
 Required env vars:

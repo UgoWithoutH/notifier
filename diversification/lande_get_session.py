@@ -128,7 +128,7 @@ def _submit_credentials(page) -> None:
 
 def _submit_totp(page) -> bool:
     """Tries 3 candidate TOTP codes (current/previous/next 30s window, same
-    resilience pattern as afranga_diversification.py/lendermarket_monitor.py)
+    resilience pattern as afranga_diversification.py/lendermarket_invest_bot.py)
     against the 2FA form. Returns True once the page moves off /2fa."""
     totp = pyotp.TOTP(LANDE_TOTP_SECRET)
     now = int(time.time())

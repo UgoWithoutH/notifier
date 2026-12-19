@@ -248,7 +248,7 @@ def send_swaper_investment_summary_email(attempts: list, error: str | None = Non
 
 
 def send_lendermarket_invest_summary_email(stats: dict, error: str | None = None, diagnostics_text: str | None = None, robot_config=None) -> None:
-    """Send the end-of-run recap for monitors/lendermarket_monitor.py's real
+    """Send the end-of-run recap for monitors/lendermarket_invest_bot.py's real
     auto-invest step (invest_selected_lenders(), added 2026-07-24). Only
     called when at least one real investment attempt was made this run, OR
     an unexpected error occurred (see that module's run()) - NOT on every
@@ -280,7 +280,7 @@ def send_lendermarket_invest_summary_email(stats: dict, error: str | None = None
     peerberry_invest_bot.py's summary email: the body never includes raw
     request/response detail - `diagnostics_text` (this run's own
     lendermarket_invest_diagnostics.log entries, built by
-    lendermarket_monitor._collect_run_invest_diagnostics()), if provided,
+    lendermarket_invest_bot._collect_run_invest_diagnostics()), if provided,
     is attached instead as a plain-text .log file, so the full detail
     (including every failed attempt's real request/response) is directly
     available by email.

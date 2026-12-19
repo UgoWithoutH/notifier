@@ -22,9 +22,11 @@ it in the visible window, then continues automatically from there
 type your TOTP code either).
 
 On a GitHub runner (the "mintos" job of .github/workflows/diversification.yml,
-Chrome on a virtual display) nobody can solve the puzzle: if it appears, the
-script keeps a screenshot (mintos_challenge.png) and fails right away. It
-never tries to solve or bypass it.
+Chrome on a virtual display, behind a Cloudflare WARP IP - the puzzle was shown
+7 times out of 7 from plain runner IPs) nobody can solve the puzzle: if it
+appears, the script keeps a screenshot (mintos_challenge.png) and fails right
+away (the "mintos_retry" job then makes one more attempt). It never tries to
+solve or bypass it.
 
 Real Chrome vs. Playwright-launched Chromium: a real Chrome started as a
 normal process (with `--remote-debugging-port` and a persistent dedicated
@@ -206,7 +208,7 @@ def _submit_credentials(page) -> None:
 
 def _submit_totp(page) -> bool:
     """Tries 3 candidate TOTP codes (current/previous/next 30s window, same
-    resilience pattern as afranga_diversification.py/lendermarket_monitor.py)
+    resilience pattern as afranga_diversification.py/lendermarket_invest_bot.py)
     against the 2FA form. Returns True once the page moves off /twofactor.
 
     If a SEPARATE CAPTCHA puzzle shows up on this 2FA page (verified to be

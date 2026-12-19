@@ -24,7 +24,7 @@ Optional:
 
 REAL auto-invest bot (added 2026-07-25, explicit user decision - real money,
 no more click-and-abort safety net): does a SINGLE discovery+invest pass per
-run, same principle as lendermarket_monitor.py's invest_selected_lenders()
+run, same principle as lendermarket_invest_bot.py's invest_selected_lenders()
 (removed 2026-09-10, was previously a continuous in-run loop added
 2026-08-01 - explicit user request to drop it: "je ne veux pas de boucle qui
 check en boucle"). If nothing is available/investable this run, the run
@@ -91,8 +91,8 @@ same day, explicit user request - "je ne veux pas de reste < 10e"):
 within one originator's own budget, loans are no longer filled greedily
 in listing order (which could strand an unusable remainder below
 MIN_INVESTMENT_AMOUNT once the last loan couldn't fully absorb what was
-left). `_compute_swaper_loan_shares()` (exact same algorithm as
-monitors/lendermarket_monitor.py's `_compute_loan_shares()`) instead
+left). `_compute_swaper_loan_shares()` (same algorithm as the former
+`_compute_loan_shares()` of lendermarket_invest_bot.py, since removed) instead
 splits an originator's budget EQUALLY across its own currently available
 loans, capping any loan whose own `amount` is smaller than its equal
 share (redistributing the excess across the other loans in the same
@@ -1277,7 +1277,7 @@ def run(headless: bool = True) -> None:
                     # explicit user request: "je ne veux pas de boucle qui check
                     # en boucle... si rien n'est trouv\u00e9 on s'arr\u00eate et on
                     # attend le prochain run" - same principle as
-                    # lendermarket_monitor.py's invest_selected_lenders()).
+                    # lendermarket_invest_bot.py's invest_selected_lenders()).
                     # Previously (2026-08-01 through 2026-09-10) this looped
                     # continuously inside the same Playwright session while the
                     # balance stayed >= the minimum - that behavior was removed.
@@ -1569,6 +1569,6 @@ def run(headless: bool = True) -> None:
 
 
 if __name__ == "__main__":
-    # Set headless=False locally (e.g. via `python swaper_monitor.py --show`) to
+    # Set headless=False locally (e.g. via `python swaper_invest_bot.py --show`) to
     # watch the browser and debug the login flow if selectors need adjusting.
     run(headless="--show" not in sys.argv)

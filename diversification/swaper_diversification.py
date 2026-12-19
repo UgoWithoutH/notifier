@@ -2,7 +2,7 @@
 
 Same family as afranga_diversification.py / peerberry_diversification.py /
 lendermarket_diversification.py / loanch_diversification.py: logs into
-swaper.com (reusing swaper_monitor.login(), which already handles
+swaper.com (reusing swaper_invest_bot.login(), which already handles
 email/password + TOTP 2FA - not duplicated here) and reads the "Loan
 Originator Breakdown" widget on the Open Investments page
 (https://swaper.com/en/investments/open-investments), which shows one
@@ -86,7 +86,7 @@ via Shapley, never part of the game).
 
 Required env vars:
     SWAPER_EMAIL, SWAPER_PASSWORD      -> Swaper account credentials (shared
-                                           with swaper_monitor.py)
+                                           with swaper_invest_bot.py)
 Optional:
     SWAPER_TOTP_SECRET                  -> base32 secret used to set up
                                             Google Authenticator, needed if

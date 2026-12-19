@@ -7,9 +7,9 @@ explanation): twino.eu sits behind a Cloudflare challenge that blocks
 Playwright-launched browsers, so Chrome is started as a plain
 `subprocess.Popen(...)` with `--remote-debugging-port` and a dedicated
 persistent `--user-data-dir`, and Playwright only attaches with
-`connect_over_cdp()` once the login page is displayed (verified 2026-12-18:
-Cloudflare passes by itself in this setup, no manual click needed; if it
-asks for one, solve it by hand in the window - the script waits).
+`connect_over_cdp()` once the login page is displayed (verified locally
+2026-12-18: Cloudflare passes by itself in this setup, no manual click needed;
+if it asks for one, solve it by hand in the window - the script waits).
 
 Flow:
 1. Real Chrome opens on https://www.twino.eu/en/login/.

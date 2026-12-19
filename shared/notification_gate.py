@@ -1,5 +1,5 @@
-"""Shared notification-gate logic, used by both swaper_monitor.py and
-lendermarket_monitor.py to decide whether an email should be sent.
+"""Shared notification-gate logic, used by both swaper_invest_bot.py and
+lendermarket_invest_bot.py to decide whether an email should be sent.
 
 The rule (same for both monitors): notify once while something is
 "available" for a given key, and only re-open the gate once that key
