@@ -1173,6 +1173,24 @@ jobs:
           sudo apt-get install -y xvfb xdotool
           google-chrome --version
 
+      # Plain runner IPs stopped passing Cloudflare's checkbox (2026-12-18, 100% of
+      # the attempts); from a Cloudflare WARP IP it passes.
+      - name: Install and connect Cloudflare WARP
+        run: |
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ jammy main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+          sudo apt-get update
+          sudo apt-get install -y cloudflare-warp
+          sleep 3
+          warp-cli --accept-tos registration new
+          warp-cli --accept-tos connect
+          for i in $(seq 1 20); do
+            warp-cli --accept-tos status | grep -q Connected && break
+            sleep 2
+          done
+          warp-cli --accept-tos status
+          curl -s https://www.cloudflare.com/cdn-cgi/trace | grep -E '^(loc|colo|warp)='
+
       - name: Restore XIRR cashflow cache
         uses: actions/cache/restore@v6
         with:
@@ -1281,6 +1299,22 @@ jobs:
           sudo apt-get install -y xvfb xdotool
           google-chrome --version
 
+      - name: Install and connect Cloudflare WARP
+        run: |
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ jammy main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+          sudo apt-get update
+          sudo apt-get install -y cloudflare-warp
+          sleep 3
+          warp-cli --accept-tos registration new
+          warp-cli --accept-tos connect
+          for i in $(seq 1 20); do
+            warp-cli --accept-tos status | grep -q Connected && break
+            sleep 2
+          done
+          warp-cli --accept-tos status
+          curl -s https://www.cloudflare.com/cdn-cgi/trace | grep -E '^(loc|colo|warp)='
+
       - name: Restore XIRR cashflow cache
         uses: actions/cache/restore@v6
         with:
@@ -1331,7 +1365,7 @@ jobs:
             diversification/twino_rate_history_state.json
           key: twino-diversification-state-retry-${{ github.run_id }}
 
-  # Last attempt, from a Cloudflare WARP IP: its failure is a real failure of the run.
+  # Last attempt: its failure is a real failure of the run.
   twino_retry_2:
     needs: [twino, twino_retry]
     if: ${{ always() && needs.twino.outputs.ok == 'false' && needs.twino_retry.outputs.ok == 'false' }}
@@ -1449,6 +1483,22 @@ jobs:
           sudo apt-get install -y xvfb xdotool
           google-chrome --version
 
+      - name: Install and connect Cloudflare WARP
+        run: |
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ jammy main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+          sudo apt-get update
+          sudo apt-get install -y cloudflare-warp
+          sleep 3
+          warp-cli --accept-tos registration new
+          warp-cli --accept-tos connect
+          for i in $(seq 1 20); do
+            warp-cli --accept-tos status | grep -q Connected && break
+            sleep 2
+          done
+          warp-cli --accept-tos status
+          curl -s https://www.cloudflare.com/cdn-cgi/trace | grep -E '^(loc|colo|warp)='
+
       - name: Restore persisted state
         uses: actions/cache/restore@v6
         with:
@@ -1550,6 +1600,22 @@ jobs:
           sudo apt-get install -y xvfb xdotool
           google-chrome --version
 
+      - name: Install and connect Cloudflare WARP
+        run: |
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ jammy main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+          sudo apt-get update
+          sudo apt-get install -y cloudflare-warp
+          sleep 3
+          warp-cli --accept-tos registration new
+          warp-cli --accept-tos connect
+          for i in $(seq 1 20); do
+            warp-cli --accept-tos status | grep -q Connected && break
+            sleep 2
+          done
+          warp-cli --accept-tos status
+          curl -s https://www.cloudflare.com/cdn-cgi/trace | grep -E '^(loc|colo|warp)='
+
       - name: Restore persisted state
         uses: actions/cache/restore@v6
         with:
@@ -1594,7 +1660,7 @@ jobs:
           path: diversification/lande_*_state.json
           key: lande-diversification-state-retry-${{ github.run_id }}
 
-  # Last attempt, from a Cloudflare WARP IP: its failure is a real failure of the run.
+  # Last attempt: its failure is a real failure of the run.
   lande_retry_2:
     needs: [lande, lande_retry]
     if: ${{ always() && needs.lande.outputs.ok == 'false' && needs.lande_retry.outputs.ok == 'false' }}
