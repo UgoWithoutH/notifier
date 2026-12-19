@@ -9,6 +9,11 @@ on:
         default: live
         type: choice
         options: [live, dry]
+      reset_purchase_block:
+        description: "Lift the 6h purchase pause that follows a failed purchase flow"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -50,6 +55,7 @@ jobs:
         id: bot
         env:
           MINTOS_BOT_MODE: ${{ github.event.inputs.mode || 'live' }}
+          MINTOS_RESET_PURCHASE_BLOCK: ${{ github.event.inputs.reset_purchase_block == 'true' && '1' || '0' }}
           CRON_JOB_API_KEY: ${{ secrets.CRON_JOB_API_KEY }}
           MINTOS_CRON_JOB_ID: ${{ secrets.MINTOS_CRON_JOB_ID }}
           GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
@@ -98,6 +104,7 @@ jobs:
         if: steps.bot.outputs.need_login == 'true'
         env:
           MINTOS_BOT_MODE: ${{ github.event.inputs.mode || 'live' }}
+          MINTOS_RESET_PURCHASE_BLOCK: ${{ github.event.inputs.reset_purchase_block == 'true' && '1' || '0' }}
           CRON_JOB_API_KEY: ${{ secrets.CRON_JOB_API_KEY }}
           MINTOS_CRON_JOB_ID: ${{ secrets.MINTOS_CRON_JOB_ID }}
           GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}

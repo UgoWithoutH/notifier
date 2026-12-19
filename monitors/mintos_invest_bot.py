@@ -44,6 +44,7 @@ contains notes it did not add itself (it skips the run instead), and always
 empties its own cart afterwards.
 
 Optional env vars: MINTOS_BOT_MODE (live|dry, default live),
+MINTOS_RESET_PURCHASE_BLOCK=1 (lifts the pause that follows a failed purchase),
 MINTOS_MIN_INVESTMENT_AMOUNT (default 10), MINTOS_CRON_JOB_ID.
 """
 
@@ -107,6 +108,7 @@ INVEST_DIAGNOSTICS_FILE = Path(__file__).parent / "mintos_invest_diagnostics.log
 MIN_INVESTMENT_AMOUNT = float(os.environ.get("MINTOS_MIN_INVESTMENT_AMOUNT", "10"))
 DRY_RUN = os.environ.get("MINTOS_BOT_MODE", "live").strip().lower() == "dry"
 LOGIN_PASS = os.environ.get("MINTOS_LOGIN_PASS") == "1"
+RESET_PURCHASE_BLOCK = os.environ.get("MINTOS_RESET_PURCHASE_BLOCK") == "1"
 NEED_LOGIN_EXIT_CODE = 75
 
 MAX_PASSES = 3
@@ -615,6 +617,10 @@ def _alert_once(state: dict, message: str, robot_config=None, run_started_at: da
 def run() -> None:
     run_started_at = datetime.now(timezone.utc)
     state = load_state(STATE_FILE, DEFAULT_STATE)
+    if RESET_PURCHASE_BLOCK and state.get("purchase_blocked_until"):
+        log.info("Purchase pause lifted manually.")
+        state["purchase_blocked_until"] = 0
+        save_state(STATE_FILE, state)
     if not LOGIN_PASS:
         # Second pass (after a login) skips these: already done by the first one.
         disabled, wait_range = begin_run("Mintos", MINTOS_CRON_JOB_ID, CRON_SCHEDULE_STATE_FILE)
