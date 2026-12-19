@@ -29,7 +29,7 @@ Aucune plateforme ne garantit qu'elle te laissera tranquille : une fois ta rési
 
 | Groupe | Plateformes | Encours |
 |---|---|---|
-| ❌ À sortir (résidence EEE exigée ou Australie visée) | Swaper, Lendermarket, Monefit, Nectaro, Lande, Twino | ~25,1 k€ + Twino (encours non renseigné dans le sheet) |
+| ❌ À sortir (résidence EEE exigée ou Australie visée) | Swaper, Lendermarket, Monefit, Nectaro, Lande, Twino | ~25,1 k€ |
 | ⚠️ Zone grise ou retenue lourde | Mintos, Loanch, Debitum | ~15,1 k€ |
 | ✅ Compatibles, sans retenue lourde | Peerberry, Bienprêter, Income Marketplace, Afranga, Bricks, Iuvo | ~40,4 k€ |
 | Sans encours | Go & Grow, Hive5, Maclear, 8Lends | 0 € |
@@ -51,7 +51,7 @@ Aucune plateforme ne garantit qu'elle te laissera tranquille : une fois ta rési
 | Bricks | 3,6 k€ | ✅ | Dispense de prélèvement français à demander | Obligations bloquées jusqu'à l'échéance. |
 | Mintos | 3,1 k€ | ⚠️ | 25,5 %, réduction exigeant un certificat de résidence fiscale (probablement inaccessible) | Mintos peut résilier (préavis 14 jours) et vendre tes positions à la valeur de marché, décote comprise, dès le 10e jour ouvré (14.3). Toi, tu ne peux clôturer que sans créance ni note, sauf en défaut (14.4). |
 | Lande | 0,6 k€ | ❌ | Aucune (8.2) | Prêts maintenus même compte bloqué (7.13). Marché secondaire au nominal, désactivable par pays (14.2). |
-| Twino | non renseigné | ❌ | Aujourd'hui ~5 % (résident EEE). Hors EEE : 25,5 % par défaut, réduction exigeant un certificat de résidence fiscale (probablement inaccessible en temporary resident). | FLEXI : retrait à tout moment, délai possible en cas de tension de liquidité. ABS : pas de remboursement anticipé, revente sur le marché secondaire (sans frais, décote plafonnée à 29,9 %) ou attente de l'échéance (prolongeable jusqu'à 9 mois). Clôture impossible tant qu'il reste des titres (CGU 18.6). |
+| Twino | n/a | ❌ | Aujourd'hui ~5 % (résident EEE). Hors EEE : 25,5 % par défaut, réduction exigeant un certificat de résidence fiscale (probablement inaccessible en temporary resident). | FLEXI : retrait à tout moment, délai possible en cas de tension de liquidité. ABS : pas de remboursement anticipé, revente sur le marché secondaire (sans frais, décote plafonnée à 29,9 %) ou attente de l'échéance (prolongeable jusqu'à 9 mois). Clôture impossible tant qu'il reste des titres (CGU 18.6). |
 | Iuvo | 0,2 k€ | ✅ | Aucune | Créances gérées jusqu'au remboursement. À retirer (marché secondaire à 1 %). |
 
 ## Détail
@@ -150,6 +150,6 @@ Aucune plateforme ne garantit qu'elle te laissera tranquille : une fois ta rési
 - Loanch : date de validation de ton compte (avant ou après le 17/04/2026), qui change l'effet du départ.
 - Go & Grow : liste des pays approuvés non publiée.
 - Income Marketplace (CGU complètes) et taux de retenue des originateurs d'Afranga : non trouvés ou source tierce.
-- Twino : encours non renseigné dans le sheet. Le site bloque les accès automatisés (403) : la FAQ est citée d'après les extraits de recherche, les CGU d'après la v3.0 du 09/10/2025 (une v3.2 du 29/06/2026 existerait, non lue). Le prospectus ABS n'a pas été lu directement (chiffres repris d'une source tierce, financearena.eu).
+- Twino : le site bloque les accès automatisés (403) : la FAQ est citée d'après les extraits de recherche, les CGU d'après la v3.0 du 09/10/2025 (une v3.2 du 29/06/2026 existerait, non lue). Le prospectus ABS n'a pas été lu directement (chiffres repris d'une source tierce, financearena.eu).
 - Les taux Australie–Lettonie (10 %) : source tierce non officielle.
 - Statut exact de temporary resident : dépend du type de visa et du statut des conjoints. Aucun des deux ne doit être citoyen ou résident permanent australien.
