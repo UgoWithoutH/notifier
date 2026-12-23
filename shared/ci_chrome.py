@@ -12,6 +12,7 @@ Locally (not in CI) none of this is active: the user solves any challenge by han
 import json
 import logging
 import os
+import random
 import shutil
 import subprocess
 import time
@@ -19,6 +20,8 @@ import urllib.request
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
+
+from shared.browser_stealth import human_pause
 
 log = logging.getLogger("ci_chrome")
 
@@ -51,8 +54,11 @@ def find_chrome() -> str:
 
 
 def chrome_ci_flags() -> list:
-    """The runner's Chrome runs as a container user without the setuid sandbox and with a small /dev/shm."""
-    return ["--no-sandbox", "--disable-dev-shm-usage", "--window-size=1280,900"] if IN_CI else []
+    """The runner's Chrome runs as a container user without the setuid sandbox and with a small /dev/shm. The basic
+    password store keeps the cookies of a saved profile readable on the next runner."""
+    if not IN_CI:
+        return []
+    return ["--no-sandbox", "--disable-dev-shm-usage", "--window-size=1280,900", "--password-store=basic"]
 
 
 def site_tabs(port: int, domain: str) -> list:
@@ -73,6 +79,33 @@ def page_displayed(port: int, domain: str, extra_challenge_titles: tuple = ()) -
     return bool(tabs) and not tabs[0].get("title", "").lower().startswith(CHALLENGE_TITLES + extra_challenge_titles)
 
 
+def _mouse_position() -> tuple:
+    result = subprocess.run(["xdotool", "getmouselocation", "--shell"], capture_output=True, text=True, check=False)
+    values = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    return int(values.get("X", 0)), int(values.get("Y", 0))
+
+
+def _glide_mouse(x: int, y: int) -> None:
+    """Moves the pointer to (x, y) as a hand would: along a slightly curved path, accelerating then slowing down."""
+    start_x, start_y = _mouse_position()
+    dx, dy = x - start_x, y - start_y
+    # Two control points of a cubic Bezier curve, pushed sideways from the straight line.
+    bend1, bend2 = random.uniform(-0.2, 0.2), random.uniform(-0.1, 0.1)
+    c1 = (start_x + dx * 0.3 - dy * bend1, start_y + dy * 0.3 + dx * bend1)
+    c2 = (start_x + dx * 0.7 - dy * bend2, start_y + dy * 0.7 + dx * bend2)
+    steps = random.randint(20, 35)
+    for step in range(1, steps + 1):
+        t = step / steps
+        t = t * t * (3 - 2 * t)
+        u = 1 - t
+        px, py = (
+            round(u ** 3 * a + 3 * u * u * t * b + 3 * u * t * t * c + t ** 3 * d)
+            for a, b, c, d in zip((start_x, start_y), c1, c2, (x, y))
+        )
+        subprocess.run(["xdotool", "mousemove", str(max(px, 0)), str(max(py, 0))], check=False)
+        time.sleep(random.uniform(0.005, 0.02))
+
+
 def click_checkbox_candidates(is_displayed) -> None:
     """Chrome runs on a virtual display without window manager, so the height of its toolbar (the offset between the
     screen and the page's viewport) is unknown: a click is tried on a few candidate offsets. On the blank challenge page
@@ -83,11 +116,14 @@ def click_checkbox_candidates(is_displayed) -> None:
     for toolbar_offset in range(60, 181, 20):
         if is_displayed():
             return
-        y = CHECKBOX_VIEWPORT_POS[1] + toolbar_offset
-        subprocess.run(["xdotool", "mousemove", "--sync", str(CHECKBOX_VIEWPORT_POS[0]), str(y)], check=False)
-        time.sleep(0.4)
-        subprocess.run(["xdotool", "click", "1"], check=False)
-        time.sleep(1.5)
+        x = CHECKBOX_VIEWPORT_POS[0] + random.randint(-6, 6)
+        y = CHECKBOX_VIEWPORT_POS[1] + toolbar_offset + random.randint(-4, 4)
+        _glide_mouse(x, y)
+        human_pause(0.15, 0.5)
+        subprocess.run(["xdotool", "mousedown", "1"], check=False)
+        human_pause(0.06, 0.14)
+        subprocess.run(["xdotool", "mouseup", "1"], check=False)
+        human_pause(1.5, 2.2)
     log.info("Clicked the Cloudflare checkbox candidates.")
 
 

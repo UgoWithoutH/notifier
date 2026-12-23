@@ -8,8 +8,8 @@ session, with no copy-pasting required.
 Runs both locally (you pass the Cloudflare check by hand) and on a GitHub
 runner (Chrome on a virtual display, the Cloudflare checkbox is clicked
 automatically with xdotool, see shared/ci_chrome.py and the "lande" job of
-.github/workflows/diversification.yml, which connects Cloudflare WARP first
-because the check no longer passes from plain runner IPs).
+.github/workflows/diversification.yml, which connects Proton VPN first
+because the check no longer passes from plain runner or Cloudflare WARP IPs).
 
 Why login is manual here, AND why it's launched so differently from every
 other *_get_session.py in this repo (e.g. mintos_get_session.py, which
@@ -56,7 +56,8 @@ Usage: `python -m diversification.lande_get_session`
 4. Once logged in, it captures the 3 needed cookies and immediately calls
    `lande_diversification.run(session=...)` - the account's current data
     is fetched and written to the Google Sheet right away. Cookie values
-    remain in memory and are never printed by this helper.
+    are never printed by this helper; they stay in the Chrome profile, which
+    the workflow keeps encrypted between runs (scripts/chrome_profile_cache.sh).
 
 Lande's cf_clearance/session cookie lifetimes are NOT specifically
 characterized yet (unlike Mintos's confirmed self-renewing sliding
@@ -241,7 +242,7 @@ def main() -> None:
         log.info("[%d/%d] Running the Lande diversification fetch for %s...", i, len(report_dates), report_date or "today")
         run_diversification(session=session)
 
-    log.info("Done. The authenticated session was kept in memory; cookie values were not displayed or persisted.")
+    log.info("Done. Cookie values were not displayed.")
 
 
 if __name__ == "__main__":

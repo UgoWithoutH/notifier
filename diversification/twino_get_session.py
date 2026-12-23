@@ -22,7 +22,8 @@ Flow:
    browser's User-Agent (cf_clearance is bound to it) are read, Chrome is
    closed, and `twino_diversification.run(session=...)` is called once per
    month of REPORT_DATE_MONTHS/REPORT_DATE (today by default). Cookie values
-   stay in memory and are never printed or persisted.
+   are never printed; they stay in the Chrome profile, which the workflow
+   keeps encrypted between runs (scripts/chrome_profile_cache.sh).
 
 Usage: `python -m diversification.twino_get_session` (also run by
 run_manual_platform.ps1).
@@ -32,10 +33,11 @@ under `xvfb-run` (Chrome must NOT be headless) with the runner's own Google
 Chrome and the TWINO_* repository secrets. Nobody can help there, so waits are
 shortened. From a runner's datacenter IP Cloudflare shows a "Verify you are
 human" checkbox that doesn't pass by itself: _click_challenge_checkbox() clicks
-it with real X events (xdotool). On 2026-12-18 evening the check stopped passing
-from plain runner IPs, so the "twino" job connects Cloudflare WARP first (see the
-"Install and connect Cloudflare WARP" step of the workflow). If it ever stops
-passing, the job fails with the tabs seen and a screenshot of the page.
+it with real X events (xdotool). The check stopped passing from plain runner IPs
+(2026-12-18), then from Cloudflare WARP ones, so the "twino" jobs connect Proton
+VPN first (see the "Connect Proton VPN (WireGuard)" step of the workflow, secret
+PROTON_WG_CONFIG). If it ever stops passing, the job fails with the tabs seen and
+a screenshot of the page.
 
 Required env vars (read from .env, then from the gitignored `to_ignore`
 file): TWINO_EMAIL, TWINO_PASSWORD, TWINO_TOTP_SECRET, plus
@@ -236,7 +238,7 @@ def main() -> None:
         log.info("[%d/%d] Running the Twino diversification fetch for %s...", i, len(report_dates), report_date or "today")
         run_diversification(session=session)
 
-    log.info("Done. The authenticated session was kept in memory; cookie values were not displayed or persisted.")
+    log.info("Done. Cookie values were not displayed.")
 
 
 if __name__ == "__main__":
