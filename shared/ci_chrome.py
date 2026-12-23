@@ -55,10 +55,14 @@ def find_chrome() -> str:
 
 def chrome_ci_flags() -> list:
     """The runner's Chrome runs as a container user without the setuid sandbox and with a small /dev/shm. The basic
-    password store keeps the cookies of a saved profile readable on the next runner."""
+    password store keeps the cookies of a saved profile readable on the next runner. The runner has no GPU, so Chrome
+    blocklists WebGL, which Cloudflare can read as a bot: the last two flags render it in software (Mesa)."""
     if not IN_CI:
         return []
-    return ["--no-sandbox", "--disable-dev-shm-usage", "--window-size=1280,900", "--password-store=basic"]
+    return [
+        "--no-sandbox", "--disable-dev-shm-usage", "--window-size=1280,900", "--password-store=basic",
+        "--use-angle=gl", "--ignore-gpu-blocklist",
+    ]
 
 
 def site_tabs(port: int, domain: str) -> list:
