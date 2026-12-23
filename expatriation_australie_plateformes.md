@@ -150,6 +150,6 @@ Aucune plateforme ne garantit qu'elle te laissera tranquille : une fois ta rési
 - Loanch : date de validation de ton compte (avant ou après le 17/04/2026), qui change l'effet du départ.
 - Go & Grow : liste des pays approuvés non publiée.
 - Income Marketplace (CGU complètes) et taux de retenue des originateurs d'Afranga : non trouvés ou source tierce.
-- Twino : le site bloque les accès automatisés (403) : la FAQ est citée d'après les extraits de recherche, les CGU d'après la v3.0 du 09/10/2025 (une v3.2 du 29/06/2026 existerait, non lue). Le prospectus ABS n'a pas été lu directement (chiffres repris d'une source tierce, financearena.eu).
+- Twino : la FAQ est citée d'après les extraits de recherche, les CGU d'après la v3.0 du 09/10/2025 (une v3.2 du 29/06/2026 existerait, non lue). Le prospectus ABS n'a pas été lu directement (chiffres repris d'une source tierce, financearena.eu).
 - Les taux Australie–Lettonie (10 %) : source tierce non officielle.
 - Statut exact de temporary resident : dépend du type de visa et du statut des conjoints. Aucun des deux ne doit être citoyen ou résident permanent australien.
