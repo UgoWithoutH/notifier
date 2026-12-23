@@ -38,6 +38,9 @@ a separate profile (kept in your home folder) is used. If a Chrome with that
 profile is already running on the debug port, a new tab is opened in it.
 
 Usage: `python -m diversification.mintos_get_session`
+0. The session saved by the invest bot or by a previous report
+   (monitors/mintos_invest_session_state.json) is tried first: while it still
+   works, steps 1 to 5 are skipped and Chrome is not opened.
 1. A tab opens in real Chrome on the Mintos login page.
 2. Email/password are filled and submitted automatically.
 3. IF a CAPTCHA puzzle appears on THIS login/password page (unpredictable,
@@ -55,9 +58,9 @@ Usage: `python -m diversification.mintos_get_session`
    session cookies, and immediately calls
    `mintos_diversification.run(session=...)` with them - the account's
    current data is fetched and written to the Google Sheet right away.
-6. The cookie values are never printed (they stay in memory only). To seed
-   the scheduled/cron-job.org-triggered workflow's MINTOS_PHPSESSID /
-   MINTOS_MW_SESSION_ID secrets, copy them from the browser's dev tools.
+6. The cookie values are never printed. They are saved in the session file of
+   step 0, which the workflows only cache encrypted
+   (scripts/session_file_cache.sh).
 
 The Mintos session cookie renews itself on every authenticated request (a
 fresh `Set-Cookie` with a later `Expires` came back on every API call tested
@@ -92,10 +95,12 @@ load_dotenv()
 # Loaded before the project imports below: shared.google_sheet reads its settings at import time.
 load_dotenv(Path(__file__).resolve().parent.parent / "to_ignore")
 
+from diversification.mintos_diversification import SESSION_STATE_FILE, fetch_account_summary
 from diversification.mintos_diversification import run as run_diversification
 from shared.browser_stealth import close_real_chrome, human_mouse_wander, human_pause, human_type
 from shared.ci_chrome import IN_CI, capture_evidence, chrome_ci_flags, find_chrome
 from shared.report_date import REPORT_DATE_ENV_VAR, get_report_date_list
+from shared.session_cache import get_or_refresh_session
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("mintos_get_session")
@@ -246,10 +251,19 @@ def build_session_from_cookies(cookies: dict) -> requests.Session:
     return session
 
 
+def _set_login_output(outcome: str) -> None:
+    """Tells the workflow that Chrome was used and how the login ended: it then saves or empties the Chrome profile."""
+    path = os.environ.get("GITHUB_OUTPUT")
+    if path:
+        with open(path, "a", encoding="utf-8") as output:
+            output.write(f"login={outcome}\n")
+
+
 def login_and_get_cookies() -> dict:
     """Logs into Mintos in real Chrome (see the module docstring) and returns
     the {"PHPSESSID", "MW_SESSION_ID"} cookies. Exits (SystemExit) when the
     login cannot be completed, e.g. a CAPTCHA puzzle on a runner."""
+    _set_login_output("failure")
     _ensure_real_chrome_running()
     with sync_playwright() as p:
         browser = p.chromium.connect_over_cdp(CDP_URL)
@@ -308,14 +322,32 @@ def login_and_get_cookies() -> dict:
         log.error("Could not find PHPSESSID/MW_SESSION_ID cookies after login - got: %r", list(wanted.keys()))
         sys.exit(1)
 
+    _set_login_output("success")
     return wanted
 
 
+def open_session() -> requests.Session:
+    """The saved session while it still works (no login, hence no CAPTCHA), else a real Chrome login."""
+    session = requests.Session()
+    session.headers.update({"User-Agent": "Mozilla/5.0"})
+
+    def login() -> tuple:
+        cookies = login_and_get_cookies()
+        session.cookies.clear()
+        session.cookies.update(build_session_from_cookies(cookies).cookies)
+        return None, {}
+
+    get_or_refresh_session(
+        session, SESSION_STATE_FILE, fetch_fn=lambda extra: fetch_account_summary(session),
+        login_fn=login, platform_name="Mintos",
+    )
+    return session
+
+
 def main() -> None:
-    wanted = login_and_get_cookies()
-    session = build_session_from_cookies(wanted)
+    session = open_session()
     report_dates = get_report_date_list()
-    log.info("Session captured - reusing it for %d month(s) (no re-login needed)...", len(report_dates))
+    log.info("Session ready - reusing it for %d month(s) (no re-login needed)...", len(report_dates))
     for i, report_date in enumerate(report_dates, start=1):
         if report_date:
             os.environ[REPORT_DATE_ENV_VAR] = report_date
@@ -324,7 +356,7 @@ def main() -> None:
         log.info("[%d/%d] Running the Mintos diversification fetch for %s...", i, len(report_dates), report_date or "today")
         run_diversification(session=session)
 
-    log.info("Done. The authenticated session was kept in memory; cookie values were not displayed or persisted.")
+    log.info("Done. Cookie values were not displayed.")
 
 
 if __name__ == "__main__":

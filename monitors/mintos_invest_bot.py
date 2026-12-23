@@ -11,7 +11,8 @@ Authentication works in two passes, like the diversification workflow's login
 (real Chrome + MINTOS_EMAIL / MINTOS_PASSWORD / MINTOS_TOTP_SECRET, which needs
 a virtual display and WARP on a runner):
   1. normal run: reuses the persisted session (the cookie slides forward at
-     every call). With no valid session it exits with NEED_LOGIN_EXIT_CODE;
+     every call), which the diversification report shares. With no valid
+     session it exits with NEED_LOGIN_EXIT_CODE;
   2. MINTOS_LOGIN_PASS=1: logs in through
      diversification.mintos_get_session.login_and_get_cookies, then invests.
 Mintos' reCAPTCHA is never solved programmatically (repo policy): when the
@@ -66,6 +67,7 @@ from dotenv import load_dotenv
 from diversification.mintos_diversification import (
     LENDERS_URL,
     SESSION_EXPIRED_MESSAGE,
+    SESSION_STATE_FILE,
     _check_authenticated,
     fetch_account_summary,
     fetch_loan_investments,
@@ -102,7 +104,6 @@ CART_URL = f"{API_BASE}/cart/note-series"
 CONFIRM_URL = f"{CART_URL}/confirm"
 
 STATE_FILE = Path(__file__).parent / "mintos_invest_state.json"
-SESSION_STATE_FILE = Path(__file__).parent / "mintos_invest_session_state.json"
 CRON_SCHEDULE_STATE_FILE = Path(__file__).parent / "mintos_cron_schedule_state.json"
 INVEST_DIAGNOSTICS_FILE = Path(__file__).parent / "mintos_invest_diagnostics.log"
 

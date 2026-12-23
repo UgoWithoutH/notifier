@@ -1,5 +1,7 @@
+import tempfile
 import unittest
 from datetime import date
+from pathlib import Path
 from unittest import mock
 
 from monitors import mintos_invest_bot as bot
@@ -53,6 +55,29 @@ class BlockedLoginTest(unittest.TestCase):
                     bot.run()
             self.assertEqual(raised.exception.code, 1)
             self.assertEqual(mocks["_alert_once"].call_count, alerts)
+
+
+class ReportSessionTest(unittest.TestCase):
+    def test_logs_in_only_when_the_saved_session_no_longer_works(self):
+        from diversification import mintos_get_session as report
+
+        def fetch(session):
+            if session.cookies.get("PHPSESSID") != "fresh":
+                raise RuntimeError("expired")
+
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(
+            report, "SESSION_STATE_FILE", Path(folder) / "session.json",
+        ), mock.patch.object(report, "fetch_account_summary", fetch), mock.patch.object(
+            report, "login_and_get_cookies", return_value={"PHPSESSID": "fresh", "MW_SESSION_ID": "mw"},
+        ) as login:
+            report.SESSION_STATE_FILE.write_text(
+                '{"cookies": [{"name": "PHPSESSID", "value": "old", "domain": "www.mintos.com"}]}', encoding="utf-8",
+            )
+            report.open_session()
+            session = report.open_session()
+
+        login.assert_called_once()
+        self.assertEqual(session.cookies.get("PHPSESSID"), "fresh")
 
 
 class ResolveLenderIdsTest(unittest.TestCase):

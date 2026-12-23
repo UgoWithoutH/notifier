@@ -46,9 +46,11 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements.txt
 
-      - name: Restore persisted state (mail gates + cart safety + cron schedule + session)
+      - name: Restore persisted state (mail gates + cart safety + cron schedule)
         uses: actions/cache/restore@v6
         with:
+          # The session file is encrypted and cached on its own (below); it stays listed here so that the caches saved
+          # before that keep matching, and is deleted before this state is saved.
           path: |
             monitors/mintos_invest_state.json
             monitors/mintos_cron_schedule_state.json
@@ -56,6 +58,20 @@ jobs:
           key: mintos-state-${{ github.run_id }}-${{ github.job }}
           restore-keys: |
             mintos-state-
+
+      # The same session as the diversification report's (diversification.yml).
+      - name: Restore encrypted session
+        uses: actions/cache/restore@v6
+        with:
+          path: monitors/mintos_invest_session_state.json.gpg
+          key: mintos-session-${{ github.run_id }}-${{ github.job }}-${{ github.run_attempt }}
+          restore-keys: |
+            mintos-session-
+
+      - name: Decrypt session
+        env:
+          CHROME_PROFILE_KEY: ${{ secrets.CHROME_PROFILE_KEY }}
+        run: bash scripts/session_file_cache.sh restore monitors/mintos_invest_session_state.json
 
       - name: Run Mintos invest bot
         id: bot
@@ -107,7 +123,24 @@ jobs:
           done
           warp-cli --accept-tos status
 
+      # Same Chrome profile as the diversification report's login (encrypted, see scripts/chrome_profile_cache.sh).
+      - name: Restore encrypted Chrome profile
+        if: steps.bot.outputs.need_login == 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: chrome-profile-mintos.tar.gz.gpg
+          key: chrome-profile-mintos-${{ github.run_id }}-${{ github.job }}-${{ github.run_attempt }}
+          restore-keys: |
+            chrome-profile-mintos-
+
+      - name: Decrypt Chrome profile
+        if: steps.bot.outputs.need_login == 'true'
+        env:
+          CHROME_PROFILE_KEY: ${{ secrets.CHROME_PROFILE_KEY }}
+        run: bash scripts/chrome_profile_cache.sh restore mintos
+
       - name: Run Mintos invest bot (with login)
+        id: login_pass
         if: steps.bot.outputs.need_login == 'true'
         env:
           MINTOS_MORE_ATTEMPTS: ${{ github.job != 'mintos_retry2' && '1' || '0' }}
@@ -141,7 +174,36 @@ jobs:
         id: done
         run: echo "ok=true" >> "$GITHUB_OUTPUT"
 
-      - name: Save persisted state (mail gates + cart safety + cron schedule + session) for the next run
+      # Only when Chrome was used. Emptied after a failed login.
+      - name: Encrypt Chrome profile
+        if: always() && steps.login_pass.outputs.login
+        env:
+          CHROME_PROFILE_KEY: ${{ secrets.CHROME_PROFILE_KEY }}
+          LOGIN_OUTCOME: ${{ steps.login_pass.outputs.login }}
+        run: bash scripts/chrome_profile_cache.sh save mintos
+
+      - name: Save encrypted Chrome profile
+        if: always() && steps.login_pass.outputs.login
+        uses: actions/cache/save@v6
+        with:
+          path: chrome-profile-mintos.tar.gz.gpg
+          key: chrome-profile-mintos-${{ github.run_id }}-${{ github.job }}-${{ github.run_attempt }}
+
+      - name: Encrypt session
+        id: session
+        if: always()
+        env:
+          CHROME_PROFILE_KEY: ${{ secrets.CHROME_PROFILE_KEY }}
+        run: bash scripts/session_file_cache.sh save monitors/mintos_invest_session_state.json
+
+      - name: Save encrypted session for the next run
+        if: always() && steps.session.outputs.changed == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: monitors/mintos_invest_session_state.json.gpg
+          key: mintos-session-${{ github.run_id }}-${{ github.job }}-${{ github.run_attempt }}
+
+      - name: Save persisted state (mail gates + cart safety + cron schedule) for the next run
         if: always()
         uses: actions/cache/save@v6
         with:

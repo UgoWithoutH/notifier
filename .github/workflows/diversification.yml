@@ -1483,6 +1483,34 @@ jobs:
           restore-keys: |
             mintos-diversification-state-
 
+      # The invest bot's session (mintos-invest-bot.yml): while it works there is no login, hence no CAPTCHA.
+      - &restore_mintos_session
+        name: Restore encrypted session
+        uses: actions/cache/restore@v6
+        with:
+          path: monitors/mintos_invest_session_state.json.gpg
+          key: mintos-session-${{ github.run_id }}-${{ github.job }}-${{ github.run_attempt }}
+          restore-keys: |
+            mintos-session-
+
+      # For the logins left: same Chrome profile as the bot's (encrypted, see scripts/chrome_profile_cache.sh).
+      - &restore_mintos_profile
+        name: Restore encrypted Chrome profile
+        uses: actions/cache/restore@v6
+        with:
+          path: chrome-profile-mintos.tar.gz.gpg
+          key: chrome-profile-mintos-${{ github.run_id }}-${{ github.job }}-${{ github.run_attempt }}
+          restore-keys: |
+            chrome-profile-mintos-
+
+      - &decrypt_mintos
+        name: Decrypt session and Chrome profile
+        env:
+          CHROME_PROFILE_KEY: ${{ secrets.CHROME_PROFILE_KEY }}
+        run: |
+          bash scripts/session_file_cache.sh restore monitors/mintos_invest_session_state.json
+          bash scripts/chrome_profile_cache.sh restore mintos
+
       # First run only (empty cache): history built by the local runs, which cannot be rebuilt from the API.
       - name: Seed state files from the local runs
         env:
@@ -1512,6 +1540,40 @@ jobs:
           name: mintos-challenge
           path: diversification/mintos_challenge.png
           if-no-files-found: ignore
+
+      # Only when Chrome was used (no usable saved session). Emptied after a failed login.
+      - &encrypt_mintos_profile
+        name: Encrypt Chrome profile
+        if: always() && steps.report.outputs.login
+        env:
+          CHROME_PROFILE_KEY: ${{ secrets.CHROME_PROFILE_KEY }}
+          LOGIN_OUTCOME: ${{ steps.report.outputs.login }}
+        run: bash scripts/chrome_profile_cache.sh save mintos
+
+      - &save_mintos_profile
+        name: Save encrypted Chrome profile
+        if: always() && steps.report.outputs.login
+        uses: actions/cache/save@v6
+        with:
+          path: chrome-profile-mintos.tar.gz.gpg
+          key: chrome-profile-mintos-${{ github.run_id }}-${{ github.job }}-${{ github.run_attempt }}
+
+      - &encrypt_mintos_session
+        name: Encrypt session
+        id: session
+        if: always()
+        env:
+          CHROME_PROFILE_KEY: ${{ secrets.CHROME_PROFILE_KEY }}
+        run: bash scripts/session_file_cache.sh save monitors/mintos_invest_session_state.json
+
+      # Only after a new login: saving back a reused session could overwrite a newer one of the bot.
+      - &save_mintos_session
+        name: Save encrypted session
+        if: always() && steps.session.outputs.changed == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: monitors/mintos_invest_session_state.json.gpg
+          key: mintos-session-${{ github.run_id }}-${{ github.job }}-${{ github.run_attempt }}
 
       - name: Save persisted state
         if: always()
@@ -1574,6 +1636,10 @@ jobs:
           restore-keys: |
             mintos-diversification-state-
 
+      - *restore_mintos_session
+      - *restore_mintos_profile
+      - *decrypt_mintos
+
       - name: Seed state files from the local runs
         env:
           MINTOS_STATE_SEED: ${{ secrets.MINTOS_STATE_SEED }}
@@ -1602,6 +1668,11 @@ jobs:
           name: mintos-challenge-${{ github.job }}
           path: diversification/mintos_challenge.png
           if-no-files-found: ignore
+
+      - *encrypt_mintos_profile
+      - *save_mintos_profile
+      - *encrypt_mintos_session
+      - *save_mintos_session
 
       - name: Save persisted state
         if: always()

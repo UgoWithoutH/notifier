@@ -370,6 +370,8 @@ _ACTION_LABEL_HTML_TAG = re.compile(r"<[^>]+>")
 
 MINTOS_PHPSESSID = os.environ.get("MINTOS_PHPSESSID")
 MINTOS_MW_SESSION_ID = os.environ.get("MINTOS_MW_SESSION_ID")
+# Session shared by the invest bot and the report (mintos_get_session.py), so that only an expired one costs a login.
+SESSION_STATE_FILE = Path(__file__).resolve().parent.parent / "monitors" / "mintos_invest_session_state.json"
 
 SESSION_EXPIRED_MESSAGE = (
     "Mintos session looks expired or invalid (got redirected to /login or an "
