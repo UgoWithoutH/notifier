@@ -3,11 +3,9 @@
 Logs into swaper.com in the real Google Chrome with a persistent profile, driven by Playwright (see
 open_swaper_page(): Chrome must be installed, and a window opens when run locally), fetches the available loans and the
 uninvested account balance via the site's own API (using the authenticated
-browser session so cookies are sent automatically), and sends an email
-notification only once per positive-balance cycle: when balance is > 0 and
-at least one manual loan is available. No further notifications are sent while
-balance stays > 0 at the same amount. The notification gate is reset when
-balance drops back to 0 or when the balance amount changes.
+browser session so cookies are sent automatically), and invests it in the
+manual loans available (see below). The only email is a recap, sent when an
+investment was attempted this run or an error occurred.
 
 Required env vars:
     SWAPER_EMAIL, SWAPER_PASSWORD          -> Swaper account credentials
