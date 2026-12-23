@@ -40,15 +40,14 @@ Data endpoints (all under /ws/web/):
       {"page", "pageSize", "query": {"assetProductTypes": ["MAXI"],
       "countries": ["PL", "VN", "PH"], "loanInitialTerms": [...],
       "statuses": ["ACTIVE"], "sortOption": {...}}} -> same paging envelope.
+      A row's invested amount is `currentSecurities` * `currentFaceValue`
+      (the face value is the one of a SINGLE security, 1 EUR).
 
-IMPORTANT - NOT VERIFIED ON REAL DATA: the only account available when this
-module was written was brand new (0 EUR, no transaction, no holding), so every
-data response was empty. Request shapes and error limits were verified live;
-the field names of statement rows and of holdings come from the frontend code
-and the public marketplace listing. Parsing is therefore defensive, and
-anything unrecognised is logged / reported (shared.flow_types) instead of
-being guessed silently. Re-check the "Reconstructed wallet balance" and
-"holdings total" warnings on the first run with real money.
+PARTLY VERIFIED ON REAL DATA: this module was written against an empty account;
+holding rows were then checked on real investments (2026-12-24, MAXI pools in
+EUR, nothing repaid yet). Parsing stays defensive, and anything unrecognised is
+logged / reported (shared.flow_types) instead of being guessed silently. Keep
+an eye on the "Reconstructed wallet balance" and "holdings total" warnings.
 
 Transaction classification (see the *_TYPES constants):
     deposits/withdrawals = FUNDING rows (positive/negative) - the only XIRR
@@ -401,8 +400,7 @@ def _term_months(term) -> int | None:
 
 def fetch_holdings(session: requests.Session) -> list:
     """Active holdings of "My investments" (securities, MAXI pools): [{"country", "amount", "rate", "remaining_months",
-    "base_months"}]. The row shape was NOT observed live (empty account), see module docstring: unusable rows are
-    skipped with a warning."""
+    "base_months"}]. Unusable rows are skipped with a warning."""
     holdings = []
     page = 1
     while True:
@@ -420,7 +418,7 @@ def fetch_holdings(session: requests.Session) -> list:
         data = _post_json(session, MY_SHARES_URL, body)
         results = data.get("results") or []
         for row in results:
-            amount = _to_float(row.get("availableAmount") or row.get("currentFaceValue"))
+            amount = _to_float(row.get("currentSecurities")) * _to_float(row.get("currentFaceValue"))
             if amount <= 0:
                 log.warning("Holding without a usable amount skipped (keys: %s).", sorted(row.keys()))
                 continue

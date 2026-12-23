@@ -1055,14 +1055,14 @@ def send_geo_country_columns_added_email(added_columns: list, platform: str = ""
 
 def send_geo_issues_email(issues: list, platform: str = "", error: str | None = None, notices: list | None = None) -> bool:
     """Sent by shared/google_sheet.py after updating the "répartition géographique" sheet when something went
-    wrong (issues = short descriptions, error = blocking error) or when a company row was added (notices)."""
+    wrong (issues = short descriptions, error = blocking error) or when rows were added (notices)."""
     label = f" {platform}" if platform else ""
     if error:
         subject = f"[Répartition géographique{label}][ERREUR] Échec de la mise à jour"
     elif issues:
         subject = f"[Répartition géographique{label}][ALERTE] {len(issues)} anomalie(s)"
     else:
-        subject = f"[Répartition géographique{label}] {len(notices or [])} société(s) ajoutée(s)"
+        subject = f"[Répartition géographique{label}] {len(notices or [])} ajout(s) automatique(s)"
     body_lines = []
     if error:
         body_lines += ["La mise à jour de l'onglet \"répartition géographique\" a échoué :", error, ""]

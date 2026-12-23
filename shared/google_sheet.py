@@ -1277,6 +1277,135 @@ def _extend_edge_banded_ranges(worksheet, dest: int, issues: list) -> None:
         issues.append("Les couleurs alternées de l'onglet n'ont pas pu être étendues à la nouvelle colonne pays.")
 
 
+def _extend_row_banding(worksheet, inserted_at: int, count: int) -> None:
+    """Les alternances de couleurs ne s'étendent pas aux lignes insérées juste après leur dernière ligne : on élargit
+    celles qui finissent à `inserted_at` (index 0-based de la 1re ligne insérée) aux `count` nouvelles lignes."""
+    try:
+        metadata = _call_with_retry(worksheet.spreadsheet.fetch_sheet_metadata)
+        requests = []
+        for sheet in metadata.get("sheets", []):
+            if sheet["properties"]["sheetId"] != worksheet.id:
+                continue
+            for banded in sheet.get("bandedRanges", []):
+                banded_range = banded.get("range", {})
+                if banded_range.get("endRowIndex") == inserted_at and banded_range.get("startRowIndex", 0) < inserted_at:
+                    requests.append({"updateBanding": {
+                        "bandedRange": {"bandedRangeId": banded["bandedRangeId"],
+                                        "range": {**banded_range, "endRowIndex": inserted_at + count}},
+                        "fields": "range",
+                    }})
+        if requests:
+            _call_with_retry(worksheet.client.batch_update, worksheet.spreadsheet_id, {"requests": requests})
+    except Exception:
+        logger.exception("Extension des alternances de couleurs aux lignes ajoutées impossible.")
+
+
+_SUM_OF_CELLS = re.compile(r"^=SUM\(([A-Z]{1,3}\d+(?:[;,][A-Z]{1,3}\d+)*)\)$")
+
+
+def _ensure_geo_platform_block(worksheet, grid, geo_row: int, geo_col: int, platform: str, issues: list, notices: list) -> tuple:
+    """Crée le bloc de `platform` (ligne de plateforme + ligne "non investi") s'il manque dans 'Répartition
+    géographique', dans son secteur (voir PLATFORM_SECTIONS) et à sa place alphabétique, avec la mise en forme d'une
+    plateforme voisine. La ligne de plateforme somme ses sous-lignes et est ajoutée au total du secteur. Les sociétés
+    sont ensuite insérées par l'appelant. Retourne (grille à jour, True si le bloc vient d'être créé)."""
+    if find_first_cell_containing_below(grid, geo_row, geo_col, platform):
+        return grid, False
+
+    def name(row_idx: int) -> str:
+        row = grid[row_idx - 1]
+        return row[geo_col - 1].strip().casefold() if geo_col - 1 < len(row) else ""
+
+    platform_labels, section_labels = _label_kinds(grid, geo_col)
+    section_label = PLATFORM_SECTIONS.get(platform.strip().casefold(), "crowdlending")
+    rows = range(geo_row + 1, len(grid) + 1)
+    section_row = next((i for i in rows if name(i) == section_label), None)
+    section_end = next((i for i in rows if section_row and i > section_row and name(i) in section_labels), len(grid) + 1)
+    platform_rows = [i for i in range((section_row or section_end) + 1, section_end) if name(i) in platform_labels]
+    if not platform_rows:
+        issues.append(f"Secteur '{section_label}' sans plateforme reconnue : le bloc de '{platform}' n'a pas été créé (à ajouter à la main).")
+        return grid, False
+
+    new_key = _alphabetical_key(platform)
+    insert_row = next((i for i in platform_rows if _alphabetical_key(name(i)) > new_key), section_end)
+    previous_row = next((i for i in reversed(platform_rows) if i < insert_row), None)
+    template_row = previous_row or platform_rows[0]
+    template_uninvested_row = next(
+        (i for i in range(template_row + 1, len(grid) + 1) if name(i) == "non investi"), template_row + 1,
+    )
+
+    country_cols = []
+    for col_idx in range(geo_col + 2, len(grid[geo_row - 1]) + 1):
+        header = grid[geo_row - 1][col_idx - 1].strip()
+        if not header or header.casefold() in _GEO_NON_COUNTRY_HEADERS:
+            break
+        country_cols.append(col_idx)
+    platform_values = [""] * max([geo_col + 1, *country_cols])
+    platform_values[geo_col - 1] = platform
+    for col_idx in [geo_col + 1, *country_cols]:
+        letter = _col_letter(col_idx)
+        platform_values[col_idx - 1] = f"=SUM({letter}{insert_row + 1}:INDEX({letter}:{letter};ROW({letter}{insert_row + 2})-1))"
+    uninvested_values = [""] * (geo_col + 1)
+    uninvested_values[geo_col - 1] = "non investi"
+    uninvested_values[geo_col] = 0
+
+    logger.info("Plateforme '%s' absente de 'Répartition géographique' - création de son bloc en ligne %s.", platform, insert_row)
+    _call_with_retry(worksheet.insert_rows, [platform_values, uninvested_values], insert_row, value_input_option="USER_ENTERED")
+    _extend_row_banding(worksheet, insert_row - 1, 2)
+
+    width = len(grid[geo_row - 1])
+
+    def shifted(row_idx: int) -> int:
+        return row_idx + 2 if row_idx >= insert_row else row_idx
+
+    def row_range(row_idx: int) -> dict:
+        return {
+            "sheetId": worksheet.id, "startRowIndex": row_idx - 1, "endRowIndex": row_idx,
+            "startColumnIndex": 0, "endColumnIndex": width,
+        }
+
+    _call_with_retry(worksheet.client.batch_update, worksheet.spreadsheet_id, {"requests": [
+        {"copyPaste": {"source": row_range(shifted(source)), "destination": row_range(destination), "pasteType": "PASTE_FORMAT"}}
+        for source, destination in ((template_row, insert_row), (template_uninvested_row, insert_row + 1))
+    ]})
+
+    updates = []
+
+    def formulas_of(row_idx: int) -> list:
+        row = _call_with_retry(worksheet.get, f"{row_idx}:{row_idx}", value_render_option=ValueRenderOption.formula)
+        return row[0] if row else []
+
+    # La plateforme précédente somme "jusqu'à la ligne suivante" : sa borne a glissé après le nouveau bloc, on la recale.
+    if previous_row:
+        next_bound = re.compile(rf"ROW\((\$?[A-Z]{{1,3}}\$?){insert_row + 2}\)")
+        for col_idx, cell in enumerate(formulas_of(previous_row), start=1):
+            if isinstance(cell, str) and next_bound.search(cell):
+                updates.append({
+                    "range": rowcol_to_a1(previous_row, col_idx),
+                    "values": [[next_bound.sub(rf"ROW(\g<1>{insert_row})", cell)]],
+                })
+
+    # Total du secteur écrit comme liste de lignes de plateformes (ex. "=SUM(C4;C8)") : on y ajoute la nouvelle.
+    section_formulas = formulas_of(section_row)
+    for col_idx, cell in enumerate(section_formulas, start=1):
+        match = _SUM_OF_CELLS.match(cell.replace(" ", "")) if isinstance(cell, str) else None
+        letter = _col_letter(col_idx)
+        if match and all(ref.rstrip("0123456789") == letter for ref in re.split("[;,]", match.group(1))):
+            separator = "," if "," in match.group(1) else ";"
+            updates.append({
+                "range": rowcol_to_a1(section_row, col_idx),
+                "values": [[f"=SUM({match.group(1)}{separator}{letter}{insert_row})"]],
+            })
+    section_total = str(section_formulas[geo_col]) if geo_col < len(section_formulas) else ""
+    if not _SUM_OF_CELLS.match(section_total.replace(" ", "")) and "INDEX(" not in section_total:
+        issues.append(f"Total du secteur '{section_label}' non reconnu : vérifier qu'il compte bien la plateforme '{platform}'.")
+
+    if updates:
+        _call_with_retry(worksheet.batch_update, updates, value_input_option="USER_ENTERED")
+
+    notices.append(f"Plateforme '{platform}' absente de l'onglet : bloc créé en ligne {insert_row}.")
+    return _load_grid(worksheet), True
+
+
 def _notify_geo_columns_added(added_columns: list, context: str) -> None:
     """Prévient par mail qu'une ou plusieurs colonnes pays ont été créées automatiquement ; n'échoue jamais."""
     try:
@@ -1346,8 +1475,16 @@ def _insert_missing_geo_rows(worksheet, grid, geo_row, geo_col, target_col, plat
         ),
         None,
     )
+    # Bloc encore sans société : la ligne "non investi" donne la mise en forme.
+    format_row = template_row or next(
+        (
+            row_idx for row_idx in range(platform_row + 1, end_row)
+            if geo_col - 1 < len(grid[row_idx - 1]) and grid[row_idx - 1][geo_col - 1].strip().casefold() == "non investi"
+        ),
+        None,
+    )
     template_formula_cols = []
-    template_width = 0
+    template_width = max(len(grid[format_row - 1]), len(grid[geo_row - 1])) if format_row else 0
     if template_row:
         template_cells = _call_with_retry(
             worksheet.get, f"{template_row}:{template_row}", value_render_option=ValueRenderOption.formula,
@@ -1364,7 +1501,6 @@ def _insert_missing_geo_rows(worksheet, grid, geo_row, geo_col, target_col, plat
             if isinstance(cell, str) and cell.startswith("=")
             and col_idx not in country_block_cols and col_idx not in (geo_col, target_col)
         ]
-        template_width = max(len(grid[template_row - 1]), len(grid[geo_row - 1]))
 
     insert_row = end_row
     for lo in missing_loan_originators:
@@ -1389,7 +1525,9 @@ def _insert_missing_geo_rows(worksheet, grid, geo_row, geo_col, target_col, plat
             name, platform, insert_row, amount,
         )
         _call_with_retry(worksheet.insert_rows, [row_values], insert_row, value_input_option="USER_ENTERED")
-        if template_row:
+        # Avant la copie du format, qui créerait sinon une alternance de couleurs isolée sur la ligne.
+        _extend_row_banding(worksheet, insert_row - 1, 1)
+        if format_row:
             # Même format (nombres, bordures, couleurs) et mêmes formules annexes que la dernière société du bloc.
             def row_range(first_col: int, last_col: int, row_idx: int) -> dict:
                 return {
@@ -1398,7 +1536,7 @@ def _insert_missing_geo_rows(worksheet, grid, geo_row, geo_col, target_col, plat
                 }
 
             copy_requests = [{"copyPaste": {
-                "source": row_range(1, template_width, template_row),
+                "source": row_range(1, template_width, format_row),
                 "destination": row_range(1, template_width, insert_row),
                 "pasteType": "PASTE_FORMAT",
             }}]
@@ -1512,7 +1650,10 @@ def _fill_geographic_repartition_amounts(loan_originators: list, platform: str |
 
     `platform` (optionnel) : nom de la plateforme (tel qu'écrit dans la
     feuille, ex. "Peerberry") dont `loan_originators` est le relevé complet
-    des sociétés de prêt actuellement investies. Si fourni, toute société
+    des sociétés de prêt actuellement investies. Si fourni, son bloc est
+    créé s'il manque (voir _ensure_geo_platform_block), les sociétés ne sont
+    cherchées que dans ce bloc (un même nom peut exister sur une autre
+    plateforme), et toute société
     de prêt déjà listée dans le bloc de cette plateforme mais absente de
     `loan_originators` (= plus aucun investissement actuel dessus) reçoit
     un 0 explicite, au lieu de garder sa dernière valeur écrite (qui
@@ -1544,14 +1685,26 @@ def _fill_geographic_repartition_amounts(loan_originators: list, platform: str |
 
     geo_row, geo_col = geo_pos
 
+    block_created = False
+    if platform:
+        grid, block_created = _ensure_geo_platform_block(worksheet, grid, geo_row, geo_col, platform, issues, notices)
+
     grid = _ensure_geo_country_columns(
         worksheet, grid, geo_row, geo_col, [lo.get("country") for lo in loan_originators], platform or "", issues,
     )
 
     names = [lo["name"] for lo in loan_originators]
 
+    search_row, max_rows = geo_row, None
+    if platform:
+        search_row = find_first_cell_containing_below(grid, geo_row, geo_col, platform)
+        if not search_row:
+            issues.append(f"Ligne '{platform}' introuvable sous 'Répartition géographique' : aucun montant par société écrit.")
+            return
+        max_rows = _platform_block_max_rows(grid, geo_col, search_row, platform)
+
     # 1 seule passe en mémoire pour trouver toutes les lignes
-    rows_by_name = find_rows_by_texts_below(grid, geo_row, geo_col, names)
+    rows_by_name = find_rows_by_texts_below(grid, search_row, geo_col, names, max_rows=max_rows)
 
     missing = [name for name in names if name not in rows_by_name]
 
@@ -1649,10 +1802,16 @@ def _fill_geographic_repartition_amounts(loan_originators: list, platform: str |
         inserted_count = _insert_missing_geo_rows(
             worksheet, grid, geo_row, geo_col, target_col, platform, missing_loan_originators, issues, notices
         )
+        if block_created and inserted_count:
+            # Sociétés repliables sous la plateforme, comme dans les autres blocs.
+            _call_with_retry(worksheet.client.batch_update, worksheet.spreadsheet_id, {"requests": [{"addDimensionGroup": {"range": {
+                "sheetId": worksheet.id, "dimension": "ROWS",
+                "startIndex": search_row + 1, "endIndex": search_row + 1 + inserted_count,
+            }}}]})
 
     if not updates and not inserted_count:
         logger.warning("Aucun loan originator trouvé, rien à écrire.")
-        if not missing:
+        if names and not missing:
             issues.append("Aucun loan originator trouvé sous 'Répartition géographique' : rien n'a été écrit.")
         return
 
@@ -3322,6 +3481,8 @@ def get_geo_platform_snapshot(platform: str, next_label: str) -> dict:
             f"La cellule '{next_label}' n'a pas été trouvée sous '{platform}' "
             f"(elle délimite la fin du bloc {platform})."
         )
+    # Une plateforme ajoutée automatiquement entre les deux ne doit pas être lue avec ce bloc.
+    end_row = min(end_row, _find_geo_block_end_row(grid, geo_row, geo_col, platform_row, platform))
 
     header_row = grid[geo_row - 1]
     country_columns = {
