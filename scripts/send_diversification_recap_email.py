@@ -1,7 +1,6 @@
 """Sends one recap email listing every platform's "non investi" (uninvested
-cash) amount at the very end of the diversification GitHub Actions
-workflow (see .github/workflows/diversification.yml's final "recap" job,
-added 2026-08-10 per explicit user request: "à la fin du workflow
+cash) amount. No workflow runs it any more: it used to end the diversification
+one (added 2026-08-10 per explicit user request: "à la fin du workflow
 diversification avec github j'aimerais recevoir un mail récapitulatif des
 montants non investi des plateformes du workflow").
 
@@ -36,8 +35,7 @@ from shared.notifier import send_diversification_recap_email
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("send_diversification_recap_email")
 
-# Amounts of the last recap email actually sent, persisted across workflow
-# runs via actions/cache (see diversification.yml's recap_email job).
+# Amounts of the last recap email actually sent (only one is sent per change).
 STATE_PATH = Path(__file__).resolve().parent.parent / "diversification" / "uninvested_recap_state.json"
 
 WORKFLOW_PLATFORMS = [

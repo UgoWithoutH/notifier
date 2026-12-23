@@ -85,13 +85,6 @@ on:
         type: boolean
         required: false
         default: true
-      # Set the default to true to re-enable the recap email (also applies
-      # to the cron-job.org trigger, which relies on defaults).
-      send_recap_email:
-        description: "Envoyer le mail récap des montants non investis"
-        type: boolean
-        required: false
-        default: false
 
 permissions:
   contents: read
@@ -1202,53 +1195,3 @@ jobs:
       group: mintos-diversification
       cancel-in-progress: false
     steps: *mintos_retry_steps
-
-  recap_email:
-    needs: mintos_retry2
-    if: ${{ always() && inputs.send_recap_email }}
-    runs-on: ubuntu-22.04
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: requirements.txt
-
-      - name: Install Python dependencies
-        run: pip install -r requirements.txt
-
-      # Runs after every platform job above ("if: always()", regardless of
-      # any individual job's success/failure) - re-reads each platform's
-      # already-written "non investi" row from the Sheet and sends one
-      # recap email (see scripts/send_diversification_recap_email.py),
-      # only if an amount changed since the last email actually sent.
-      - name: Restore last sent recap amounts
-        uses: actions/cache/restore@v6
-        with:
-          path: diversification/uninvested_recap_state.json
-          key: uninvested-recap-state-${{ github.run_id }}
-          restore-keys: |
-            uninvested-recap-state-
-
-      - name: Send uninvested amounts recap email
-        env:
-          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
-          GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
-          SMTP_HOST: ${{ secrets.SMTP_HOST }}
-          SMTP_PORT: ${{ secrets.SMTP_PORT }}
-          SMTP_USER: ${{ secrets.SMTP_USER }}
-          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
-          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
-          EMAIL_TO: ${{ secrets.EMAIL_TO }}
-        run: python -m scripts.send_diversification_recap_email
-
-      - name: Save last sent recap amounts
-        if: always()
-        uses: actions/cache/save@v6
-        with:
-          path: diversification/uninvested_recap_state.json
-          key: uninvested-recap-state-${{ github.run_id }}

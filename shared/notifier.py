@@ -730,10 +730,9 @@ def send_bienpreter_geo_issues_email(issues: list, error: str | None = None) -> 
 
 
 def send_diversification_recap_email(amounts: dict, missing_platforms: list | None = None, error: str | None = None) -> bool:
-    """Sent once at the very end of the ".github/workflows/diversification.yml"
-    GitHub Actions workflow (a dedicated final job that runs after every
-    platform job, `if: always()`), summarizing the "non investi" (uninvested
-    cash) amount of every platform of that workflow, re-read straight from
+    """The recap of scripts/send_diversification_recap_email.py (no workflow
+    runs it any more), summarizing the "non investi" (uninvested
+    cash) amount of every platform, re-read straight from
     the "Répartition géographique" section of the Sheet via
     shared.google_sheet.get_geographic_repartition_uninvested_amounts()
     (added 2026-08-10, per explicit user request).
