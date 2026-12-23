@@ -1194,7 +1194,9 @@ jobs:
           # DNS line dropped: wg-quick would need resolvconf, the runner's DNS works through the tunnel.
           printf '%s\n' "$WG_CONFIG" | tr -d '\r' | sed '/^DNS/d' | sudo install -m 600 /dev/stdin /etc/wireguard/wg0.conf
           sudo wg-quick up wg0
-          curl -s --max-time 30 https://www.cloudflare.com/cdn-cgi/trace | grep -E '^(loc|colo)='
+          # Retried: the first request right after the tunnel comes up can fail.
+          trace=$(curl -sS --max-time 30 --retry 5 --retry-delay 3 --retry-all-errors https://www.cloudflare.com/cdn-cgi/trace)
+          grep -E '^(loc|colo)=' <<<"$trace"
 
       - name: Restore XIRR cashflow cache
         uses: actions/cache/restore@v6
