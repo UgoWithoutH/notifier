@@ -1,6 +1,8 @@
 import unittest
 from datetime import date
+from unittest import mock
 
+from monitors import mintos_invest_bot as bot
 from monitors.mintos_invest_bot import (
     ULID_ALPHABET,
     cents_plan,
@@ -37,6 +39,20 @@ def note(**overrides) -> dict:
     }
     values.update(overrides)
     return values
+
+
+class BlockedLoginTest(unittest.TestCase):
+    def test_run_fails_and_only_the_last_attempt_alerts(self):
+        for more_attempts, alerts in ((True, 0), (False, 1)):
+            with mock.patch.multiple(
+                bot, LOGIN_PASS=True, MORE_ATTEMPTS=more_attempts, RESET_PURCHASE_BLOCK=False,
+                load_state=mock.DEFAULT, save_state=mock.DEFAULT, _log_invest_diagnostics=mock.DEFAULT,
+                _alert_once=mock.DEFAULT, open_session=mock.Mock(side_effect=RuntimeError("CAPTCHA")),
+            ) as mocks:
+                with self.assertRaises(SystemExit) as raised:
+                    bot.run()
+            self.assertEqual(raised.exception.code, 1)
+            self.assertEqual(mocks["_alert_once"].call_count, alerts)
 
 
 class ResolveLenderIdsTest(unittest.TestCase):

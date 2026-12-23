@@ -116,10 +116,17 @@ on:
 permissions:
   contents: read
 
+# Platforms with *_retry jobs: every attempt but the last one has
+# "continue-on-error" so its failure doesn't fail the workflow, and sets the
+# "ok" output when its report step succeeded. The next attempt runs while no
+# "ok" is true; the last one is NOT "continue-on-error": the workflow only
+# fails if every attempt failed. *_retry2 reuses the steps of *_retry through a
+# YAML anchor (the github.job context keeps their cache keys and artifacts apart).
 jobs:
   swaper:
     if: ${{ inputs.run_swaper }}
     runs-on: ubuntu-22.04
+    continue-on-error: true
     concurrency:
       group: swaper-diversification
       cancel-in-progress: false
@@ -191,7 +198,6 @@ jobs:
       # swaper_retry job below re-runs it on a different runner.
       - name: Run Swaper diversification report
         id: report
-        continue-on-error: true
         env:
           SWAPER_EMAIL: ${{ secrets.SWAPER_EMAIL }}
           SWAPER_PASSWORD: ${{ secrets.SWAPER_PASSWORD }}
@@ -207,7 +213,7 @@ jobs:
         run: bash scripts/run_diversification_for_month_range.sh diversification.swaper_diversification "${{ github.event.inputs.start_month }}" "${{ github.event.inputs.end_month }}"
 
       - name: Report first attempt failure
-        if: steps.report.outcome == 'failure'
+        if: failure()
         run: echo "::warning::Swaper report failed on this runner, retrying on a new runner (swaper_retry job)."
 
       - name: Save persisted state (session cookies) for the next run
@@ -223,7 +229,7 @@ jobs:
 
   swaper_retry:
     needs: swaper
-    if: ${{ always() && needs.swaper.outputs.ok == 'false' }}
+    if: ${{ !cancelled() && inputs.run_swaper && needs.swaper.outputs.ok != 'true' }}
     runs-on: ubuntu-22.04
     concurrency:
       group: swaper-diversification
@@ -1144,9 +1150,12 @@ jobs:
     needs: income_marketplace
     if: ${{ always() && inputs.run_twino }}
     runs-on: ubuntu-22.04
+    continue-on-error: true
     concurrency:
       group: twino-diversification
       cancel-in-progress: false
+    outputs:
+      ok: ${{ steps.report.outcome == 'success' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -1203,6 +1212,7 @@ jobs:
       # One login for the whole range: twino_get_session.py reads
       # REPORT_DATE_MONTHS (last day of every month, JJ/MM/AAAA).
       - name: Run Twino diversification report
+        id: report
         env:
           TWINO_EMAIL: ${{ secrets.TWINO_EMAIL }}
           TWINO_PASSWORD: ${{ secrets.TWINO_PASSWORD }}
@@ -1260,16 +1270,19 @@ jobs:
             diversification/twino_rate_history_state.json
           key: twino-diversification-state-${{ github.run_id }}
 
-  # One more attempt (fresh runner, fresh WARP registration = new IP) only if
-  # the first attempt failed.
+  # Up to two more attempts (fresh runner, fresh WARP registration = new IP),
+  # only while the previous ones failed.
   twino_retry:
     needs: twino
-    if: ${{ always() && inputs.run_twino && needs.twino.result == 'failure' }}
+    if: ${{ !cancelled() && inputs.run_twino && needs.twino.outputs.ok != 'true' }}
     runs-on: ubuntu-22.04
+    continue-on-error: true
     concurrency:
       group: twino-diversification
       cancel-in-progress: false
-    steps:
+    outputs:
+      ok: ${{ steps.report.outcome == 'success' }}
+    steps: &twino_retry_steps
       - name: Checkout repository
         uses: actions/checkout@v7
 
@@ -1312,11 +1325,12 @@ jobs:
             diversification/twino_xirr_cashflows_state.json
             diversification/twino_duration_status_state.json
             diversification/twino_rate_history_state.json
-          key: twino-diversification-state-retry-${{ github.run_id }}
+          key: twino-diversification-state-${{ github.job }}-${{ github.run_id }}
           restore-keys: |
             twino-diversification-state-
 
       - name: Run Twino diversification report
+        id: report
         env:
           TWINO_EMAIL: ${{ secrets.TWINO_EMAIL }}
           TWINO_PASSWORD: ${{ secrets.TWINO_PASSWORD }}
@@ -1361,7 +1375,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: twino-challenge-retry
+          name: twino-challenge-${{ github.job }}
           path: diversification/twino_challenge.png
           if-no-files-found: ignore
 
@@ -1373,16 +1387,28 @@ jobs:
             diversification/twino_xirr_cashflows_state.json
             diversification/twino_duration_status_state.json
             diversification/twino_rate_history_state.json
-          key: twino-diversification-state-retry-${{ github.run_id }}
+          key: twino-diversification-state-${{ github.job }}-${{ github.run_id }}
+
+  twino_retry2:
+    needs: [twino, twino_retry]
+    if: ${{ !cancelled() && inputs.run_twino && needs.twino.outputs.ok != 'true' && needs.twino_retry.outputs.ok != 'true' }}
+    runs-on: ubuntu-22.04
+    concurrency:
+      group: twino-diversification
+      cancel-in-progress: false
+    steps: *twino_retry_steps
 
   # Lande: same Cloudflare Turnstile as Twino (see lande_get_session.py).
   lande:
-    needs: twino_retry
+    needs: twino_retry2
     if: ${{ always() && inputs.run_lande }}
     runs-on: ubuntu-22.04
+    continue-on-error: true
     concurrency:
       group: lande-diversification
       cancel-in-progress: false
+    outputs:
+      ok: ${{ steps.report.outcome == 'success' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -1428,6 +1454,7 @@ jobs:
             lande-diversification-state-
 
       - name: Run Lande diversification report
+        id: report
         env:
           LANDE_EMAIL: ${{ secrets.LANDE_EMAIL }}
           LANDE_PASSWORD: ${{ secrets.LANDE_PASSWORD }}
@@ -1485,12 +1512,15 @@ jobs:
 
   lande_retry:
     needs: lande
-    if: ${{ always() && inputs.run_lande && needs.lande.result == 'failure' }}
+    if: ${{ !cancelled() && inputs.run_lande && needs.lande.outputs.ok != 'true' }}
     runs-on: ubuntu-22.04
+    continue-on-error: true
     concurrency:
       group: lande-diversification
       cancel-in-progress: false
-    steps:
+    outputs:
+      ok: ${{ steps.report.outcome == 'success' }}
+    steps: &lande_retry_steps
       - name: Checkout repository
         uses: actions/checkout@v7
 
@@ -1530,11 +1560,12 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: diversification/lande_*_state.json
-          key: lande-diversification-state-retry-${{ github.run_id }}
+          key: lande-diversification-state-${{ github.job }}-${{ github.run_id }}
           restore-keys: |
             lande-diversification-state-
 
       - name: Run Lande diversification report
+        id: report
         env:
           LANDE_EMAIL: ${{ secrets.LANDE_EMAIL }}
           LANDE_PASSWORD: ${{ secrets.LANDE_PASSWORD }}
@@ -1579,7 +1610,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: lande-challenge-retry
+          name: lande-challenge-${{ github.job }}
           path: diversification/lande_challenge.png
           if-no-files-found: ignore
 
@@ -1588,18 +1619,30 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: diversification/lande_*_state.json
-          key: lande-diversification-state-retry-${{ github.run_id }}
+          key: lande-diversification-state-${{ github.job }}-${{ github.run_id }}
+
+  lande_retry2:
+    needs: [lande, lande_retry]
+    if: ${{ !cancelled() && inputs.run_lande && needs.lande.outputs.ok != 'true' && needs.lande_retry.outputs.ok != 'true' }}
+    runs-on: ubuntu-22.04
+    concurrency:
+      group: lande-diversification
+      cancel-in-progress: false
+    steps: *lande_retry_steps
 
   # Mintos: reCAPTCHA Enterprise on the login form. It is never solved or
   # bypassed: if a puzzle is shown the attempt fails with a screenshot and
-  # mintos_retry makes one more attempt on a fresh runner/WARP IP.
+  # mintos_retry then mintos_retry2 try again on a fresh runner/WARP IP.
   mintos:
-    needs: lande_retry
+    needs: lande_retry2
     if: ${{ always() && inputs.run_mintos }}
     runs-on: ubuntu-22.04
+    continue-on-error: true
     concurrency:
       group: mintos-diversification
       cancel-in-progress: false
+    outputs:
+      ok: ${{ steps.report.outcome == 'success' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -1653,6 +1696,7 @@ jobs:
         run: python -m scripts.seed_state_files MINTOS_STATE_SEED
 
       - name: Run Mintos diversification report
+        id: report
         env:
           MINTOS_EMAIL: ${{ secrets.MINTOS_EMAIL }}
           MINTOS_PASSWORD: ${{ secrets.MINTOS_PASSWORD }}
@@ -1684,12 +1728,15 @@ jobs:
 
   mintos_retry:
     needs: mintos
-    if: ${{ always() && inputs.run_mintos && needs.mintos.result == 'failure' }}
+    if: ${{ !cancelled() && inputs.run_mintos && needs.mintos.outputs.ok != 'true' }}
     runs-on: ubuntu-22.04
+    continue-on-error: true
     concurrency:
       group: mintos-diversification
       cancel-in-progress: false
-    steps:
+    outputs:
+      ok: ${{ steps.report.outcome == 'success' }}
+    steps: &mintos_retry_steps
       - name: Checkout repository
         uses: actions/checkout@v7
 
@@ -1729,7 +1776,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: diversification/mintos_*_state.json
-          key: mintos-diversification-state-retry-${{ github.run_id }}
+          key: mintos-diversification-state-${{ github.job }}-${{ github.run_id }}
           restore-keys: |
             mintos-diversification-state-
 
@@ -1739,6 +1786,7 @@ jobs:
         run: python -m scripts.seed_state_files MINTOS_STATE_SEED
 
       - name: Run Mintos diversification report
+        id: report
         env:
           MINTOS_EMAIL: ${{ secrets.MINTOS_EMAIL }}
           MINTOS_PASSWORD: ${{ secrets.MINTOS_PASSWORD }}
@@ -1757,7 +1805,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: mintos-challenge-retry
+          name: mintos-challenge-${{ github.job }}
           path: diversification/mintos_challenge.png
           if-no-files-found: ignore
 
@@ -1766,10 +1814,19 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: diversification/mintos_*_state.json
-          key: mintos-diversification-state-retry-${{ github.run_id }}
+          key: mintos-diversification-state-${{ github.job }}-${{ github.run_id }}
+
+  mintos_retry2:
+    needs: [mintos, mintos_retry]
+    if: ${{ !cancelled() && inputs.run_mintos && needs.mintos.outputs.ok != 'true' && needs.mintos_retry.outputs.ok != 'true' }}
+    runs-on: ubuntu-22.04
+    concurrency:
+      group: mintos-diversification
+      cancel-in-progress: false
+    steps: *mintos_retry_steps
 
   recap_email:
-    needs: mintos_retry
+    needs: mintos_retry2
     if: ${{ always() && inputs.send_recap_email }}
     runs-on: ubuntu-22.04
     steps:

@@ -15,7 +15,8 @@ a virtual display and WARP on a runner):
   2. MINTOS_LOGIN_PASS=1: logs in through
      diversification.mintos_get_session.login_and_get_cookies, then invests.
 Mintos' reCAPTCHA is never solved programmatically (repo policy): when the
-login is blocked the bot emails an alert (at most once every
+login is blocked the run fails so the workflow tries again on a new runner (two
+more attempts), and the last attempt emails an alert (at most once every
 SESSION_ALERT_INTERVAL_SECONDS).
 
 Endpoints (marketplace-api/v1, all under https://www.mintos.com/webapp/api):
@@ -44,6 +45,7 @@ empties its own cart afterwards.
 
 Optional env vars: MINTOS_BOT_MODE (live|dry, default live),
 MINTOS_RESET_PURCHASE_BLOCK=1 (lifts the pause that follows a failed purchase),
+MINTOS_MORE_ATTEMPTS=1 (no session alert, another attempt follows),
 MINTOS_MIN_INVESTMENT_AMOUNT (default 10), MINTOS_CRON_JOB_ID.
 """
 
@@ -108,6 +110,8 @@ MIN_INVESTMENT_AMOUNT = float(os.environ.get("MINTOS_MIN_INVESTMENT_AMOUNT", "10
 DRY_RUN = os.environ.get("MINTOS_BOT_MODE", "live").strip().lower() == "dry"
 LOGIN_PASS = os.environ.get("MINTOS_LOGIN_PASS") == "1"
 RESET_PURCHASE_BLOCK = os.environ.get("MINTOS_RESET_PURCHASE_BLOCK") == "1"
+# Set by the workflow when another attempt follows a failed one: the session alert is left to the last one.
+MORE_ATTEMPTS = os.environ.get("MINTOS_MORE_ATTEMPTS") == "1"
 NEED_LOGIN_EXIT_CODE = 75
 
 MAX_PASSES = 3
@@ -653,7 +657,8 @@ def run() -> None:
     except Exception as exc:
         log.exception("Could not open a Mintos session.")
         _log_invest_diagnostics("session_error", error=str(exc), traceback=traceback.format_exc())
-        _alert_once(state, str(exc), run_started_at=run_started_at)
+        if not MORE_ATTEMPTS:
+            _alert_once(state, str(exc), run_started_at=run_started_at)
 
     if session is None or balance is None:
         log.info("Skipping auto-invest: no authenticated session/balance available this run.")
@@ -718,6 +723,10 @@ def run() -> None:
             )
 
     save_state(STATE_FILE, state)
+
+    if LOGIN_PASS and session is None:
+        # Login blocked: fail so the workflow tries again on a new runner.
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -23,10 +23,16 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # A failed attempt (typically a blocked login) is retried twice, each time on
+  # a fresh runner (new WARP IP). Only a failure of all three fails the
+  # workflow. The retries reuse these steps through a YAML anchor.
   mintos:
     runs-on: ubuntu-22.04
+    continue-on-error: true
+    outputs:
+      ok: ${{ steps.done.outputs.ok }}
 
-    steps:
+    steps: &bot_steps
       - name: Checkout repository
         uses: actions/checkout@v7
 
@@ -47,13 +53,14 @@ jobs:
             monitors/mintos_invest_state.json
             monitors/mintos_cron_schedule_state.json
             monitors/mintos_invest_session_state.json
-          key: mintos-state-${{ github.run_id }}
+          key: mintos-state-${{ github.run_id }}-${{ github.job }}
           restore-keys: |
             mintos-state-
 
       - name: Run Mintos invest bot
         id: bot
         env:
+          MINTOS_MORE_ATTEMPTS: ${{ github.job != 'mintos_retry2' && '1' || '0' }}
           MINTOS_BOT_MODE: ${{ github.event.inputs.mode || 'live' }}
           MINTOS_RESET_PURCHASE_BLOCK: ${{ github.event.inputs.reset_purchase_block == 'true' && '1' || '0' }}
           CRON_JOB_API_KEY: ${{ secrets.CRON_JOB_API_KEY }}
@@ -75,8 +82,8 @@ jobs:
           exit $code
 
       # Only when the persisted session is gone: same real-Chrome login as the
-      # diversification report. A reCAPTCHA puzzle is never solved: the bot then
-      # emails an alert and the next scheduled run tries again on a new runner.
+      # diversification report. A reCAPTCHA puzzle is never solved: the run
+      # fails and is retried on a new runner, the last attempt emails an alert.
       - name: Install Xvfb (virtual display for a non-headless Chrome)
         if: steps.bot.outputs.need_login == 'true'
         run: |
@@ -103,6 +110,7 @@ jobs:
       - name: Run Mintos invest bot (with login)
         if: steps.bot.outputs.need_login == 'true'
         env:
+          MINTOS_MORE_ATTEMPTS: ${{ github.job != 'mintos_retry2' && '1' || '0' }}
           MINTOS_BOT_MODE: ${{ github.event.inputs.mode || 'live' }}
           MINTOS_RESET_PURCHASE_BLOCK: ${{ github.event.inputs.reset_purchase_block == 'true' && '1' || '0' }}
           CRON_JOB_API_KEY: ${{ secrets.CRON_JOB_API_KEY }}
@@ -125,9 +133,13 @@ jobs:
         if: failure() && steps.bot.outputs.need_login == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: mintos-challenge
+          name: mintos-challenge-${{ github.job }}
           path: diversification/mintos_challenge.png
           if-no-files-found: ignore
+
+      - name: Mark the attempt as successful
+        id: done
+        run: echo "ok=true" >> "$GITHUB_OUTPUT"
 
       - name: Save persisted state (mail gates + cart safety + cron schedule + session) for the next run
         if: always()
@@ -137,4 +149,19 @@ jobs:
             monitors/mintos_invest_state.json
             monitors/mintos_cron_schedule_state.json
             monitors/mintos_invest_session_state.json
-          key: mintos-state-${{ github.run_id }}
+          key: mintos-state-${{ github.run_id }}-${{ github.job }}
+
+  mintos_retry:
+    needs: mintos
+    if: ${{ !cancelled() && needs.mintos.outputs.ok != 'true' }}
+    runs-on: ubuntu-22.04
+    continue-on-error: true
+    outputs:
+      ok: ${{ steps.done.outputs.ok }}
+    steps: *bot_steps
+
+  mintos_retry2:
+    needs: [mintos, mintos_retry]
+    if: ${{ !cancelled() && needs.mintos.outputs.ok != 'true' && needs.mintos_retry.outputs.ok != 'true' }}
+    runs-on: ubuntu-22.04
+    steps: *bot_steps
