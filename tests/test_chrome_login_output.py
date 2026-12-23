@@ -96,5 +96,21 @@ class SwaperLoginRetryTest(unittest.TestCase):
         self.assertFalse(domain.search(".google.com"))
 
 
+class SwaperEmailTest(unittest.TestCase):
+    def test_a_failed_login_sends_no_email(self):
+        with mock.patch.multiple(
+            swaper, SWAPER_EMAIL="a@b.c", SWAPER_PASSWORD="x",
+            begin_run=mock.Mock(return_value=(False, None)), apply_startup_jitter=mock.DEFAULT,
+            load_state=mock.Mock(return_value={}), save_state=mock.DEFAULT,
+            sync_playwright=mock.DEFAULT, open_swaper_page=mock.DEFAULT,
+            login_and_report=mock.Mock(side_effect=swaper.SwaperInvalidCredentials("refused")),
+            resolve_schedule_minutes=mock.Mock(return_value=None),
+            send_swaper_investment_summary_email=mock.DEFAULT,
+        ) as patched:
+            with self.assertRaises(SystemExit):
+                swaper.run()
+        patched["send_swaper_investment_summary_email"].assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

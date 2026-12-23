@@ -24,8 +24,10 @@ concurrency:
 jobs:
   swaper:
     runs-on: ubuntu-22.04
+    outputs:
+      login_failed: ${{ steps.report.outputs.login == 'failure' }}
 
-    steps:
+    steps: &swaper_steps
       - name: Checkout repository
         uses: actions/checkout@v7
 
@@ -90,7 +92,7 @@ jobs:
             monitors/swaper_storage_state.json
             monitors/swaper_state.json
             monitors/cron_schedule_state.json
-          key: swaper-state-${{ github.run_id }}
+          key: swaper-state-${{ github.run_id }}-${{ github.job }}
           restore-keys: |
             swaper-state-
 
@@ -110,6 +112,8 @@ jobs:
 
       - name: Run Swaper monitor
         id: report
+        # The last step decides whether this failure fails the job.
+        continue-on-error: true
         env:
           SWAPER_EMAIL: ${{ secrets.SWAPER_EMAIL }}
           SWAPER_PASSWORD: ${{ secrets.SWAPER_PASSWORD }}
@@ -150,4 +154,17 @@ jobs:
             monitors/swaper_storage_state.json
             monitors/swaper_state.json
             monitors/cron_schedule_state.json
-          key: swaper-state-${{ github.run_id }}
+          key: swaper-state-${{ github.run_id }}-${{ github.job }}
+
+      # A failed login of the first attempt leaves the job green: swaper_retry takes over.
+      - name: Fail the job unless swaper_retry takes over
+        if: steps.report.outcome == 'failure' && (github.job == 'swaper_retry' || steps.report.outputs.login != 'failure')
+        run: exit 1
+
+  # Only after a failed login, hence before anything could be bought: Swaper refuses valid credentials from some
+  # runners (reCAPTCHA). A single retry, each run already tries to log in twice.
+  swaper_retry:
+    needs: swaper
+    if: ${{ !cancelled() && needs.swaper.outputs.login_failed == 'true' }}
+    runs-on: ubuntu-22.04
+    steps: *swaper_steps

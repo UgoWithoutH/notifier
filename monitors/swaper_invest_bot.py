@@ -5,7 +5,8 @@ open_swaper_page(): Chrome must be installed, and a window opens when run locall
 uninvested account balance via the site's own API (using the authenticated
 browser session so cookies are sent automatically), and invests it in the
 manual loans available (see below). The only email is a recap, sent when an
-investment was attempted this run or an error occurred.
+investment was attempted this run or an error occurred after the login (a failed
+login sends none: swaper-invest-bot.yml retries it once on another runner).
 
 Required env vars:
     SWAPER_EMAIL, SWAPER_PASSWORD          -> Swaper account credentials
@@ -30,7 +31,7 @@ check en boucle"). If nothing is available/investable this run, the run
 simply stops and the next externally-triggered run (cron-job.org) checks
 again - no waiting/retrying inside the same process. If an unexpected error
 occurs anywhere during login/discovery/investing, the bot stops immediately
-(never keeps retrying blindly) and the run's summary email is STILL sent at
+(never keeps retrying blindly) and, once logged in, the run's summary email is STILL sent at
 the end no matter what (with the error included in its body) - see
 `run_error` in `run()`.
 For each available loan (in listing
@@ -1194,6 +1195,7 @@ def run() -> None:
     # something safe to work with instead of raising a NameError that would
     # itself skip sending the email.
     run_error = None
+    logged_in = False
     payload = None
     captured_api_calls = []
     investment_attempts = []
@@ -1210,6 +1212,7 @@ def run() -> None:
 
         try:
             login_and_report(page)
+            logged_in = True
             # Registered only AFTER login() fully returns, never during
             # credentials/2FA - see _record_api_response()'s docstring.
             page.on("response", lambda response: _record_api_response(captured_api_calls, response))
@@ -1585,8 +1588,9 @@ def run() -> None:
     log.info("Balance %s, %d loan(s) available.", "positive" if balance > 0 else "zero/unavailable", len(loans))
 
     # The only Swaper email: sent when an investment was attempted this run
-    # or an error occurred (explicit user request, 2026-10-21).
-    if investment_attempts or run_error:
+    # or an error occurred (explicit user request, 2026-10-21). None for a
+    # failed login: the workflow retries it on another runner.
+    if investment_attempts or (run_error and logged_in):
         log.info(
             "Sending Swaper investment summary email (%d attempt(s) this run, error=%s).",
             len(investment_attempts), run_error,
