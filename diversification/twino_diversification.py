@@ -85,6 +85,7 @@ from shared.google_sheet import (
     fill_remaining_duration_amounts,
     french_country_name,
 )
+from shared.http_session import browser_session
 from shared.monthly_yield_waterfall import compute_monthly_yield_shares
 from shared.rate_sheet import fill_rate_amounts
 from shared.remaining_duration import RateWeights
@@ -188,10 +189,11 @@ def build_session() -> requests.Session:
     return build_session_from_cookies(TWINO_HAZELCAST_SESSION_ID, TWINO_CF_CLEARANCE, TWINO_USER_AGENT)
 
 
-def build_session_from_cookies(session_id: str, cf_clearance: str, user_agent: str) -> requests.Session:
-    session = requests.Session()
+def build_session_from_cookies(session_id: str, cf_clearance: str, user_agent: str, languages=None) -> requests.Session:
     # cf_clearance is bound to the User-Agent of the browser that passed Cloudflare.
-    session.headers.update({"User-Agent": user_agent or "Mozilla/5.0", "Accept": "application/json"})
+    session = browser_session(
+        user_agent or "Mozilla/5.0", "application/json, text/plain, */*", f"{SITE_ORIGIN}/", languages,
+    )
     session.cookies.set("hazelcast.sessionId", session_id, domain="www.twino.eu", path="/")
     session.cookies.set("cf_clearance", cf_clearance, domain=".twino.eu", path="/")
     return session
@@ -211,7 +213,7 @@ def _get_json(session: requests.Session, url: str):
 
 
 def _post_json(session: requests.Session, url: str, body: dict):
-    response = session.post(url, json=body, timeout=REQUEST_TIMEOUT_SECONDS)
+    response = session.post(url, json=body, headers={"Origin": SITE_ORIGIN}, timeout=REQUEST_TIMEOUT_SECONDS)
     _check_response(response)
     return response.json()
 

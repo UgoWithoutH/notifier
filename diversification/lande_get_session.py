@@ -86,7 +86,7 @@ load_dotenv()
 # Loaded before the project imports below: shared.google_sheet reads its settings at import time.
 load_dotenv(Path(__file__).resolve().parent.parent / "to_ignore")
 
-from diversification.lande_diversification import run as run_diversification
+from diversification.lande_diversification import build_session_from_cookies, run as run_diversification
 from shared.browser_stealth import close_real_chrome, human_mouse_wander, human_pause, human_type
 from shared.ci_chrome import IN_CI, capture_evidence, chrome_ci_flags, find_chrome, wait_for_site_page
 from shared.report_date import REPORT_DATE_ENV_VAR, get_report_date_list
@@ -105,13 +105,6 @@ PROFILE_DIR = os.path.join(os.path.expanduser("~"), ".lande_get_session_chrome_p
 LANDE_EMAIL = os.environ.get("LANDE_EMAIL")
 LANDE_PASSWORD = os.environ.get("LANDE_PASSWORD")
 LANDE_TOTP_SECRET = os.environ.get("LANDE_TOTP_SECRET")
-def build_session_from_cookies(cookies: dict) -> requests.Session:
-    session = requests.Session()
-    session.headers.update({"User-Agent": "Mozilla/5.0"})
-    session.cookies.set("cf_clearance", cookies["cf_clearance"], domain=".lande.finance", path="/")
-    session.cookies.set("lande_session", cookies["lande_session"], domain=".lande.finance", path="/")
-    session.cookies.set("XSRF-TOKEN", cookies["XSRF-TOKEN"], domain=".lande.finance", path="/")
-    return session
 
 
 def _submit_credentials(page) -> None:
@@ -222,6 +215,8 @@ def main() -> None:
                 page.wait_for_timeout(1000)
 
         raw_cookies = context.cookies()
+        user_agent = page.evaluate("() => navigator.userAgent")
+        languages = page.evaluate("() => navigator.languages")
         # Dedicated Chrome profile: quit it (closes every tab) now the cookies are read.
         close_real_chrome(browser)
         try:
@@ -235,7 +230,7 @@ def main() -> None:
         log.error("Could not find cookie(s) %s after login - got: %r", missing, list(wanted.keys()))
         sys.exit(1)
 
-    session = build_session_from_cookies(wanted)
+    session = build_session_from_cookies(wanted, user_agent, languages)
     report_dates = get_report_date_list()
     log.info("Session captured - reusing it for %d month(s) (no re-login needed)...", len(report_dates))
     for i, report_date in enumerate(report_dates, start=1):

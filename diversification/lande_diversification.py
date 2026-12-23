@@ -193,6 +193,8 @@ Required env vars:
     LANDE_CF_CLEARANCE, LANDE_LANDE_SESSION, LANDE_XSRF_TOKEN
                                             -> session cookies, see
                                                lande_get_session.py
+    LANDE_USER_AGENT (optional)             -> User-Agent of the browser
+                                               those cookies come from
     GOOGLE_SHEET_ID, GOOGLE_CREDENTIALS     -> used to write this month's
                                                totals to the Google Sheet via
                                                fill_current_month_amounts()
@@ -220,6 +222,7 @@ from shared.google_sheet import (
 )
 from shared.rate_sheet import fill_rate_amounts
 from shared.flow_types import report_unknown_flow_types
+from shared.http_session import browser_session
 from shared.remaining_duration import RateWeights, base_term_from_days, overdue_months_and_days, remaining_months_and_days
 from shared.report_date import get_report_date, is_current_month
 from shared.retry import retry_call
@@ -280,11 +283,19 @@ SESSION_EXPIRED_MESSAGE = (
 
 
 def build_session() -> requests.Session:
-    s = requests.Session()
-    s.headers.update({"User-Agent": _USER_AGENT})
-    s.cookies.set("cf_clearance", LANDE_CF_CLEARANCE, domain=".lande.finance", path="/")
-    s.cookies.set("lande_session", LANDE_LANDE_SESSION, domain=".lande.finance", path="/")
-    s.cookies.set("XSRF-TOKEN", LANDE_XSRF_TOKEN, domain=".lande.finance", path="/")
+    return build_session_from_cookies(
+        {"cf_clearance": LANDE_CF_CLEARANCE, "lande_session": LANDE_LANDE_SESSION, "XSRF-TOKEN": LANDE_XSRF_TOKEN},
+        os.environ.get("LANDE_USER_AGENT") or _USER_AGENT,
+    )
+
+
+def build_session_from_cookies(cookies: dict, user_agent: str, languages=None) -> requests.Session:
+    # cf_clearance is bound to the User-Agent of the browser that passed Cloudflare.
+    s = browser_session(
+        user_agent, "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", OVERVIEW_URL, languages,
+    )
+    for name in ("cf_clearance", "lande_session", "XSRF-TOKEN"):
+        s.cookies.set(name, cookies[name], domain=".lande.finance", path="/")
     return s
 
 

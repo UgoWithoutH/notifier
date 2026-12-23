@@ -211,6 +211,7 @@ def main() -> None:
 
         raw_cookies = context.cookies()
         user_agent = page.evaluate("() => navigator.userAgent")
+        languages = page.evaluate("() => navigator.languages")
         # Dedicated Chrome profile: quit it (closes every tab) now the cookies are read.
         close_real_chrome(browser)
         try:
@@ -224,7 +225,7 @@ def main() -> None:
         log.error("Could not find cookie(s) %s after login - got: %r", missing, list(wanted.keys()))
         sys.exit(1)
 
-    session = build_session_from_cookies(wanted["hazelcast.sessionId"], wanted["cf_clearance"], user_agent)
+    session = build_session_from_cookies(wanted["hazelcast.sessionId"], wanted["cf_clearance"], user_agent, languages)
     report_dates = get_report_date_list()
     log.info("Session captured - reusing it for %d month(s) (no re-login needed)...", len(report_dates))
     for i, report_date in enumerate(report_dates, start=1):
