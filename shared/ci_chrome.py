@@ -1,7 +1,7 @@
-"""Helpers shared by the *_get_session.py logins (Twino, Lande, Mintos) so they also run on a GitHub Actions runner.
+"""Helpers shared by the real-Chrome logins (Twino, Lande, Mintos, Swaper) so they also run on a GitHub Actions runner.
 
 On a runner (Linux, datacenter IP, no display) the real Google Chrome is started as a plain process on a virtual
-display (`xvfb-run`, Chrome must NOT be headless - see the "twino" job of .github/workflows/diversification.yml) and
+display (`xvfb-run`, Chrome must NOT be headless - see the "twino" job of .github/workflows/diversification-protected.yml) and
 nobody can help, so:
 - Cloudflare's "Verify you are human" checkbox, which shows up for datacenter IPs and never passes by itself, is
   clicked with real X events (xdotool, not CDP: Turnstile detects CDP-driven clicks) - verified 2026-12-18 on Twino;
@@ -9,6 +9,7 @@ nobody can help, so:
 Locally (not in CI) none of this is active: the user solves any challenge by hand, exactly as before.
 """
 
+import contextlib
 import json
 import logging
 import os
@@ -21,7 +22,7 @@ from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
-from shared.browser_stealth import human_pause
+from shared.browser_stealth import close_real_chrome, human_pause
 
 log = logging.getLogger("ci_chrome")
 
@@ -38,6 +39,14 @@ CHALLENGE_TITLES = ("un instant", "just a moment", "attention required", "perfor
 CHECKBOX_VIEWPORT_POS = (213, 337)
 # Screenshots of a login that never passed, uploaded as artifacts by the workflows.
 EVIDENCE_DIR = Path(__file__).resolve().parent.parent / "diversification"
+
+
+def set_login_output(outcome: str) -> None:
+    """Tells the workflow that Chrome was used and how the login ended: it then saves or empties the Chrome profile."""
+    path = os.environ.get("GITHUB_OUTPUT")
+    if path:
+        with open(path, "a", encoding="utf-8") as output:
+            output.write(f"login={outcome}\n")
 
 
 def find_chrome() -> str:
@@ -63,6 +72,41 @@ def chrome_ci_flags() -> list:
         "--no-sandbox", "--disable-dev-shm-usage", "--window-size=1280,900", "--password-store=basic",
         "--use-angle=gl", "--ignore-gpu-blocklist",
     ]
+
+
+def _wait_for_debug_port(port: int, timeout: float = 30) -> None:
+    deadline = time.time() + timeout
+    while True:
+        try:
+            with urllib.request.urlopen(f"http://localhost:{port}/json/version", timeout=1):
+                return
+        except OSError:
+            if time.time() > deadline:
+                raise RuntimeError(f"Chrome did not expose the debug port {port}.")
+            time.sleep(0.5)
+
+
+@contextlib.contextmanager
+def real_chrome(playwright, profile_dir: str, port: int, flags: tuple = (), timezone: str | None = None):
+    """Starts the real Chrome on `profile_dir` and yields its context, attached over CDP. Quits it on exit, so the
+    profile is complete on disk when the workflow archives it."""
+    env = {**os.environ, "TZ": timezone} if timezone else None
+    process = subprocess.Popen([
+        find_chrome(), f"--remote-debugging-port={port}", f"--user-data-dir={profile_dir}",
+        "--no-first-run", "--no-default-browser-check", *chrome_ci_flags(), *flags, "about:blank",
+    ], env=env)
+    browser = None
+    try:
+        _wait_for_debug_port(port)
+        browser = playwright.chromium.connect_over_cdp(f"http://localhost:{port}")
+        yield browser.contexts[0]
+    finally:
+        if browser is not None:
+            close_real_chrome(browser)
+        try:
+            process.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            process.kill()
 
 
 def site_tabs(port: int, domain: str) -> list:

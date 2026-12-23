@@ -8,7 +8,7 @@ investor area and of the frontend bundles).
 
 LOCAL helper + optional GitHub Actions job: the login is done by
 `twino_get_session.py` (real Chrome + email/password + TOTP, also run by the
-"twino" job of diversification.yml under xvfb), which hands an authenticated
+"twino" job of diversification-protected.yml under xvfb), which hands an authenticated
 `requests.Session` to `run(session=...)`. This module itself is pure HTTP.
 
 Auth:
@@ -119,7 +119,7 @@ SESSION_EXPIRED_MESSAGE = (
     "Twino session looks expired or invalid (HTTP 401/403 from the API). Run "
     "`python -m diversification.twino_get_session` (it logs in again and "
     "fetches the data with a fresh session; also run by the \"twino\" job of "
-    "diversification.yml)."
+    "diversification-protected.yml)."
 )
 
 # Transaction types of the account-statement filter of the web UI (the full list the API knows about).

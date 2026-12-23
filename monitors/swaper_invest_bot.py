@@ -1,6 +1,7 @@
 """Swaper investment bot.
 
-Logs into swaper.com with Playwright, fetches the available loans and the
+Logs into swaper.com in the real Google Chrome with a persistent profile, driven by Playwright (see
+open_swaper_page(): Chrome must be installed, and a window opens when run locally), fetches the available loans and the
 uninvested account balance via the site's own API (using the authenticated
 browser session so cookies are sent automatically), and sends an email
 notification only once per positive-balance cycle: when balance is > 0 and
@@ -234,12 +235,17 @@ stays exactly as before (still the only step needing a real browser for
 its own reCAPTCHA-related reasons). No more session cookie syncing needed
 at the end of the run since the browser context IS the source of truth
 throughout.
+
+Since 2026-12-23 that browser is no longer Playwright's headless Chromium but the real Chrome, like the Twino, Lande
+and Mintos logins: its profile is kept between runs (on GitHub, encrypted in the Actions cache and shared with the
+diversification report, emptied after a failed login) so reCAPTCHA sees the same browser again.
 """
 
 
 import contextlib
 import json
 import os
+import re
 import sys
 import time
 import logging
@@ -259,9 +265,8 @@ from shared.robot_config import (
     Candidate, begin_run, build_tracker, get_platform_config, match_name, plan_allocations,
     resolve_schedule_minutes,
 )
-from shared.browser_stealth import (
-    get_context_options, get_launch_options, apply_stealth, human_pause, human_mouse_wander, human_type,
-)
+from shared.browser_stealth import human_pause, human_mouse_wander, human_type
+from shared.ci_chrome import real_chrome, set_login_output
 
 DEFAULT_STATE = {
     "missing_loans": {},
@@ -275,6 +280,9 @@ log = logging.getLogger("swaper_monitor")
 LOGIN_URL = "https://swaper.com/en/login"
 STATE_FILE = Path(__file__).parent / "swaper_state.json"
 STORAGE_STATE_FILE = Path(__file__).parent / "swaper_storage_state.json"
+# Same naming as the other real-Chrome logins: scripts/chrome_profile_cache.sh relies on it.
+CHROME_PROFILE_DIR = os.path.join(os.path.expanduser("~"), ".swaper_get_session_chrome_profile")
+CHROME_DEBUG_PORT = 9555
 CRON_SCHEDULE_STATE_FILE = Path(__file__).parent / "cron_schedule_state.json"
 
 SWAPER_EMAIL = os.environ.get("SWAPER_EMAIL")
@@ -508,7 +516,8 @@ def login(page) -> None:
             )
             pause = (30.0, 60.0)
         try:
-            page.context.clear_cookies()
+            # Swaper's own only: Google's cookies are the reCAPTCHA history the profile is kept for.
+            page.context.clear_cookies(domain=re.compile(r"(^|\.)swaper\.com$"))
             page.evaluate("() => { localStorage.clear(); sessionStorage.clear(); }")
         except Exception:
             pass
@@ -623,6 +632,38 @@ def _login_attempt(page) -> None:
         page.remove_listener("response", _log_post)
         page.remove_listener("requestfailed", _log_failed)
     log.info("Logged in successfully, current URL: %s", page.url)
+
+
+@contextlib.contextmanager
+def open_swaper_page(playwright, storage_state_file: Path):
+    """The page every Swaper run logs in and works in: like Twino, Lande and Mintos, the real Chrome with a persistent
+    profile (kept between runs by the workflows on GitHub), so reCAPTCHA sees the same browser again. It is never
+    headless: a window opens locally, and the workflows provide xvfb."""
+    with real_chrome(
+        playwright, CHROME_PROFILE_DIR, CHROME_DEBUG_PORT,
+        flags=("--window-size=1920,1080", "--lang=en-US"), timezone="Europe/Paris",
+    ) as context:
+        if storage_state_file.exists():
+            # Session cookies do not survive a Chrome restart. Only the missing ones are added: the profile's own
+            # may be newer than this file, the bot and the report sharing it.
+            saved = json.loads(storage_state_file.read_text(encoding="utf-8"))["cookies"]
+            kept = {(c["name"], c["domain"], c["path"]) for c in context.cookies()}
+            missing = [c for c in saved if (c["name"], c["domain"], c["path"]) not in kept]
+            if missing:
+                context.add_cookies(missing)
+        yield context.pages[0] if context.pages else context.new_page()
+
+
+def login_and_report(page) -> None:
+    """login(), telling the workflow how it ended: it then keeps or empties the Chrome profile."""
+    try:
+        login(page)
+    except SwaperMaintenanceMode:
+        raise  # says nothing about the profile: leave the saved one as it is
+    except Exception:
+        set_login_output("failure")
+        raise
+    set_login_output("success")
 
 
 def _record_http_call(captured: list, method: str, url: str, request_headers: dict, request_body, result: dict) -> None:
@@ -1133,7 +1174,7 @@ def _invest_loans_via_ui(page, loans: list, shares: dict, captured_api_calls: li
     return attempts
 
 
-def run(headless: bool = True) -> None:
+def run() -> None:
     # Before the startup wait: schedule check against the sheet + stop if no market is active.
     disabled, wait_range = begin_run("Swaper", SWAPER_CRON_JOB_ID, CRON_SCHEDULE_STATE_FILE)
     if disabled:
@@ -1166,20 +1207,11 @@ def run(headless: bool = True) -> None:
     originator_loans = {}
     robot_config = None
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=headless, **get_launch_options())
-        storage_state = str(STORAGE_STATE_FILE) if STORAGE_STATE_FILE.exists() else None
-        context = browser.new_context(
-            storage_state=storage_state,
-            locale="en-US",
-            timezone_id="Europe/Paris",
-            **get_context_options(browser),
-        )
-        apply_stealth(context)
-        page = context.new_page()
+    with sync_playwright() as p, open_swaper_page(p, STORAGE_STATE_FILE) as page:
+        context = page.context
 
         try:
-            login(page)
+            login_and_report(page)
             # Registered only AFTER login() fully returns, never during
             # credentials/2FA - see _record_api_response()'s docstring.
             page.on("response", lambda response: _record_api_response(captured_api_calls, response))
@@ -1548,7 +1580,6 @@ def run(headless: bool = True) -> None:
                 context.storage_state(path=str(STORAGE_STATE_FILE))
             except Exception:
                 log.exception("Failed to persist storage state.")
-        browser.close()
 
     loans = extract_loans(payload)
     balance = extract_balance(payload)
@@ -1592,6 +1623,4 @@ def run(headless: bool = True) -> None:
 
 
 if __name__ == "__main__":
-    # Set headless=False locally (e.g. via `python swaper_invest_bot.py --show`) to
-    # watch the browser and debug the login flow if selectors need adjusting.
-    run(headless="--show" not in sys.argv)
+    run()

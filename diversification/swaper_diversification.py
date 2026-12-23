@@ -2,7 +2,8 @@
 
 Same family as afranga_diversification.py / peerberry_diversification.py /
 lendermarket_diversification.py / loanch_diversification.py: logs into
-swaper.com (reusing swaper_invest_bot.login(), which already handles
+swaper.com (reusing swaper_invest_bot's browser and login: open_swaper_page(), the real Chrome with a persistent
+profile - a window opens when run locally - and login_and_report(), which already handles
 email/password + TOTP 2FA - not duplicated here) and reads the "Loan
 Originator Breakdown" widget on the Open Investments page
 (https://swaper.com/en/investments/open-investments), which shows one
@@ -134,8 +135,9 @@ load_dotenv()
 
 from playwright.sync_api import sync_playwright
 
-from shared.browser_stealth import get_context_options, get_launch_options, apply_stealth
-from monitors.swaper_invest_bot import login, SWAPER_EMAIL, SWAPER_PASSWORD, fetch_loans, extract_balance
+from monitors.swaper_invest_bot import (
+    login_and_report, open_swaper_page, SWAPER_EMAIL, SWAPER_PASSWORD, fetch_loans, extract_balance,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("swaper_diversification")
@@ -1320,7 +1322,7 @@ def compute_xirr_block_as_of(page, all_entries: list, xirr_cashflow_entries: lis
     return result
 
 
-def run(headless: bool = True) -> None:
+def run() -> None:
     if not SWAPER_EMAIL or not SWAPER_PASSWORD:
         log.error("SWAPER_EMAIL and SWAPER_PASSWORD environment variables are required.")
         sys.exit(1)
@@ -1332,26 +1334,16 @@ def run(headless: bool = True) -> None:
     # real current month, decided once up front.
     current_month = is_current_month()
 
-    log.info("Starting Swaper diversification run (headless=%s, storage_state_exists=%s).", headless, STORAGE_STATE_FILE.exists())
+    log.info("Starting Swaper diversification run (storage_state_exists=%s).", STORAGE_STATE_FILE.exists())
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=headless, **get_launch_options())
-        storage_state = str(STORAGE_STATE_FILE) if STORAGE_STATE_FILE.exists() else None
-        context = browser.new_context(
-            storage_state=storage_state,
-            locale="en-US",
-            timezone_id="Europe/Paris",
-            **get_context_options(browser),
-        )
-        apply_stealth(context)
-        page = context.new_page()
+    with sync_playwright() as p, open_swaper_page(p, STORAGE_STATE_FILE) as page:
+        context = page.context
 
         try:
-            login(page)
+            login_and_report(page)
             breakdown = fetch_breakdown(page)
         except Exception:
             log.exception("Failed to log in or fetch Swaper's loan originator breakdown.")
-            browser.close()
             sys.exit(1)
 
         def _fetch_interest_received():
@@ -1364,7 +1356,6 @@ def run(headless: bool = True) -> None:
             interest_received = statement_totals["earned_interest"]
         except Exception:
             log.exception("Failed to fetch this month's Interest Received - aborting rather than writing 0 to the Sheet.")
-            browser.close()
             sys.exit(1)
 
         def _fetch_referral_bonus():
@@ -1377,7 +1368,6 @@ def run(headless: bool = True) -> None:
             referral_bonus_earned = retry_call(_fetch_referral_bonus, "the referral bonus earned")
         except Exception:
             log.exception("Failed to fetch the referral bonus earned - aborting rather than writing 0 to the Sheet.")
-            browser.close()
             sys.exit(1)
 
         try:
@@ -1454,7 +1444,6 @@ def run(headless: bool = True) -> None:
         # Persist cookies/local storage so the next run can skip login (and
         # 2FA) while the session remains valid.
         context.storage_state(path=str(STORAGE_STATE_FILE))
-        browser.close()
 
     originators = compute_amounts(breakdown)
     log.info(
@@ -1852,6 +1841,4 @@ def run(headless: bool = True) -> None:
 
 
 if __name__ == "__main__":
-    # Set headless=False locally (e.g. via `python swaper_diversification.py --show`)
-    # to watch the browser and debug the login flow if selectors need adjusting.
-    run(headless="--show" not in sys.argv)
+    run()

@@ -98,7 +98,7 @@ load_dotenv(Path(__file__).resolve().parent.parent / "to_ignore")
 from diversification.mintos_diversification import SESSION_STATE_FILE, fetch_account_summary
 from diversification.mintos_diversification import run as run_diversification
 from shared.browser_stealth import close_real_chrome, human_mouse_wander, human_pause, human_type
-from shared.ci_chrome import IN_CI, capture_evidence, chrome_ci_flags, find_chrome
+from shared.ci_chrome import IN_CI, capture_evidence, chrome_ci_flags, find_chrome, set_login_output
 from shared.report_date import REPORT_DATE_ENV_VAR, get_report_date_list
 from shared.session_cache import get_or_refresh_session
 
@@ -251,19 +251,11 @@ def build_session_from_cookies(cookies: dict) -> requests.Session:
     return session
 
 
-def _set_login_output(outcome: str) -> None:
-    """Tells the workflow that Chrome was used and how the login ended: it then saves or empties the Chrome profile."""
-    path = os.environ.get("GITHUB_OUTPUT")
-    if path:
-        with open(path, "a", encoding="utf-8") as output:
-            output.write(f"login={outcome}\n")
-
-
 def login_and_get_cookies() -> dict:
     """Logs into Mintos in real Chrome (see the module docstring) and returns
     the {"PHPSESSID", "MW_SESSION_ID"} cookies. Exits (SystemExit) when the
     login cannot be completed, e.g. a CAPTCHA puzzle on a runner."""
-    _set_login_output("failure")
+    set_login_output("failure")
     _ensure_real_chrome_running()
     with sync_playwright() as p:
         browser = p.chromium.connect_over_cdp(CDP_URL)
@@ -322,7 +314,7 @@ def login_and_get_cookies() -> dict:
         log.error("Could not find PHPSESSID/MW_SESSION_ID cookies after login - got: %r", list(wanted.keys()))
         sys.exit(1)
 
-    _set_login_output("success")
+    set_login_output("success")
     return wanted
 
 

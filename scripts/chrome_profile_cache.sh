@@ -4,7 +4,7 @@
 # holds session cookies.
 #
 # Usage: chrome_profile_cache.sh restore|save <platform>
-# Needs CHROME_PROFILE_KEY; "save" also reads LOGIN_OUTCOME (outcome of the login step).
+# Needs CHROME_PROFILE_KEY; "save" also reads LOGIN_OUTCOME (outcome of the login itself, not of what follows it).
 set -euo pipefail
 
 action="$1"
@@ -36,7 +36,7 @@ case "$action" in
     if [[ "${LOGIN_OUTCOME:-}" != "success" ]]; then
       # An empty archive replaces the profile, in case it is what the site refused.
       : > "$archive"
-      echo "The run failed: the next one starts with an empty Chrome profile."
+      echo "The login failed: the next run starts with an empty Chrome profile."
       exit 0
     fi
     # Caches and downloaded components are rebuilt by Chrome; Singleton* are the locks of this machine.

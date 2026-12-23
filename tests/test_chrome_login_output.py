@@ -1,0 +1,100 @@
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from diversification import lande_get_session as lande
+from monitors import swaper_invest_bot as swaper
+
+
+class LoginOutputTest(unittest.TestCase):
+    """The workflow keeps or empties the Chrome profile from the last `login=` line written by the script."""
+
+    def _run(self, page_displayed: bool) -> str:
+        playwright = mock.MagicMock()
+        browser = playwright.return_value.__enter__.return_value.chromium.connect_over_cdp.return_value
+        context = browser.contexts[0]
+        context.pages = [mock.MagicMock(url="https://lande.finance/investor")]
+        context.cookies.return_value = [
+            {"name": name, "value": "x"} for name in ("cf_clearance", "lande_session", "XSRF-TOKEN")
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "github_output"
+            output.touch()
+            with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}), \
+                    mock.patch.object(lande.subprocess, "Popen"), \
+                    mock.patch.multiple(
+                        lande, IN_CI=False, sync_playwright=playwright, find_chrome=mock.DEFAULT,
+                        _debug_port_open=mock.Mock(return_value=True),
+                        _wait_for_login_page=mock.Mock(return_value=page_displayed),
+                        human_mouse_wander=mock.DEFAULT, close_real_chrome=mock.DEFAULT,
+                        build_session_from_cookies=mock.DEFAULT,
+                        get_report_date_list=mock.Mock(return_value=[None]),
+                        run_diversification=mock.Mock(side_effect=RuntimeError("sheet error")),
+                    ):
+                with self.assertRaises(RuntimeError if page_displayed else SystemExit):
+                    lande.main()
+            return output.read_text(encoding="utf-8").splitlines()[-1]
+
+    def test_error_after_the_login_keeps_the_profile(self):
+        self.assertEqual(self._run(page_displayed=True), "login=success")
+
+    def test_blocked_login_empties_the_profile(self):
+        self.assertEqual(self._run(page_displayed=False), "login=failure")
+
+
+class SwaperLoginOutputTest(unittest.TestCase):
+    def _written(self, login_error=None) -> str:
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "github_output"
+            output.touch()
+            with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}), \
+                    mock.patch.object(swaper, "login", side_effect=login_error):
+                try:
+                    swaper.login_and_report(mock.MagicMock())
+                except RuntimeError:
+                    pass
+            return output.read_text(encoding="utf-8").strip()
+
+    def test_outcome_of_the_login(self):
+        self.assertEqual(self._written(), "login=success")
+        self.assertEqual(self._written(swaper.SwaperInvalidCredentials("refused")), "login=failure")
+
+    def test_maintenance_leaves_the_profile_as_it_is(self):
+        self.assertEqual(self._written(swaper.SwaperMaintenanceMode("maintenance")), "")
+
+
+class SwaperCookieRestoreTest(unittest.TestCase):
+    def test_the_saved_file_does_not_overwrite_the_profile_cookies(self):
+        def cookie(name, value):
+            return {"name": name, "value": value, "domain": "swaper.com", "path": "/"}
+
+        context = mock.MagicMock()
+        context.cookies.return_value = [cookie("trusted", "from-profile")]
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder) / "state.json"
+            state.write_text(json.dumps({"cookies": [cookie("trusted", "old"), cookie("session", "x")]}), encoding="utf-8")
+            with mock.patch.object(swaper, "real_chrome") as chrome:
+                chrome.return_value.__enter__.return_value = context
+                with swaper.open_swaper_page(mock.MagicMock(), state):
+                    pass
+        context.add_cookies.assert_called_once_with([cookie("session", "x")])
+
+
+class SwaperLoginRetryTest(unittest.TestCase):
+    def test_a_refused_login_keeps_the_google_cookies(self):
+        page = mock.MagicMock()
+        with mock.patch.object(swaper, "human_pause"), mock.patch.object(
+            swaper, "_login_attempt", side_effect=[swaper.SwaperInvalidCredentials("refused"), None],
+        ):
+            swaper.login(page)
+        domain = page.context.clear_cookies.call_args.kwargs["domain"]
+        self.assertTrue(domain.search("swaper.com"))
+        self.assertTrue(domain.search(".swaper.com"))
+        self.assertFalse(domain.search(".google.com"))
+
+
+if __name__ == "__main__":
+    unittest.main()

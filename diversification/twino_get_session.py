@@ -28,7 +28,7 @@ Flow:
 Usage: `python -m diversification.twino_get_session` (also run by
 run_manual_platform.ps1).
 
-GitHub Actions: the "twino" job of diversification.yml runs this same script
+GitHub Actions: the "twino" job of diversification-protected.yml runs this same script
 under `xvfb-run` (Chrome must NOT be headless) with the runner's own Google
 Chrome and the TWINO_* repository secrets. Nobody can help there, so waits are
 shortened. From a runner's datacenter IP Cloudflare shows a "Verify you are
@@ -64,7 +64,9 @@ from playwright.sync_api import sync_playwright
 
 from diversification.twino_diversification import build_session_from_cookies, run as run_diversification
 from shared.browser_stealth import close_real_chrome, human_mouse_wander, human_pause, human_type
-from shared.ci_chrome import IN_CI, capture_evidence, chrome_ci_flags, click_checkbox_candidates, find_chrome, wait_for_site_page
+from shared.ci_chrome import (
+    IN_CI, capture_evidence, chrome_ci_flags, click_checkbox_candidates, find_chrome, set_login_output, wait_for_site_page,
+)
 from shared.report_date import REPORT_DATE_ENV_VAR, get_report_date_list
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -157,6 +159,7 @@ def main() -> None:
         log.error("TWINO_EMAIL and TWINO_PASSWORD environment variables are required.")
         sys.exit(1)
 
+    set_login_output("failure")
     chrome_path = find_chrome()
     log.info("Launching real Chrome (%s) with a persistent profile, remote debugging on :%s ...", chrome_path, DEBUG_PORT)
     subprocess.Popen([
@@ -226,6 +229,7 @@ def main() -> None:
     if missing:
         log.error("Could not find cookie(s) %s after login - got: %r", missing, list(wanted.keys()))
         sys.exit(1)
+    set_login_output("success")
 
     session = build_session_from_cookies(wanted["hazelcast.sessionId"], wanted["cf_clearance"], user_agent, languages)
     report_dates = get_report_date_list()

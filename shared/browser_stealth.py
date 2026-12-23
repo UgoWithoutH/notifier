@@ -1,9 +1,12 @@
-"""Shared bot-evasion helpers for the Playwright-driven monitors (Swaper,
-Lendermarket, PeerBerry): a rotating pool of realistic desktop Chrome
+"""Shared bot-evasion helpers.
+
+For the scripts driving Playwright's Chromium (Income Marketplace): a rotating pool of realistic desktop Chrome
 UA/viewport combos (instead of Playwright's default, which advertises
-"HeadlessChrome" or a mismatched version - one of the easiest bot signals),
+"HeadlessChrome" or a mismatched version - one of the easiest bot signals) and
 an init script that patches over the most common "is this a real browser?"
-checks, and behavioral helpers (human_pause/human_mouse_wander/human_type,
+checks. The real-Chrome logins (Twino, Lande, Mintos, Swaper) use neither: they keep Chrome's own fingerprint.
+
+For every browser login: behavioral helpers (human_pause/human_mouse_wander/human_type,
 at the bottom of this file) that avoid the instant, uniformly-timed
 interactions (`.fill()`, zero mouse movement) that behavioral bot detection
 watches for.
@@ -82,7 +85,7 @@ if (originalQuery) {{
 
 
 def get_launch_options() -> dict:
-    """Extra kwargs for `chromium.launch(...)`. Swaper-only for now: Playwright's
+    """Extra kwargs for `chromium.launch(...)`: Playwright's
     default headless build (chrome-headless-shell) sends a `HeadlessChrome`
     Sec-CH-UA brand and exposes no plugins, both easy bot signals. When
     stealth is enabled, `channel="chromium"` selects the full Chromium in

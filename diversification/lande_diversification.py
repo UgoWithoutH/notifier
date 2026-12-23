@@ -4,7 +4,7 @@ fetcher.
 Same family as mintos_diversification.py: pure `requests` (no Playwright at
 runtime), authenticated with 3 session cookies captured by the separate
 lande_get_session.py helper (see that file's docstring: it runs locally or in
-the "lande" job of diversification.yml). No email is sent - same as every other
+the "lande" job of diversification-protected.yml). No email is sent - same as every other
 diversification script; feeds fill_current_month_amounts() (see
 google_sheet.py) so it can be filled into the Google Sheet.
 
@@ -27,7 +27,7 @@ present) with `--remote-debugging-port`, let the user log in 100%
 manually locally (the Turnstile challenge passes normally in this genuinely
 non-automated browser; on GitHub Actions the same real Chrome runs under
 xvfb and shared/ci_chrome.py clicks the Turnstile checkbox with xdotool, see
-the "lande" job of diversification.yml), THEN attach Playwright via `connect_over_cdp()`
+the "lande" job of diversification-protected.yml), THEN attach Playwright via `connect_over_cdp()`
 purely to read the resulting cookies - see lande_get_session.py. Once
 past login, the actual DATA endpoints are NOT bot-protected at all: a
 plain `requests.Session()` seeded with the captured cookies (cf_clearance,
@@ -278,7 +278,7 @@ SESSION_EXPIRED_MESSAGE = (
     "Lande session looks expired or invalid (got redirected to /login or "
     "couldn't find the expected data on the page). Run "
     "`python -m diversification.lande_get_session` to log in again (it is "
-    "also what the \"lande\" job of diversification.yml runs)."
+    "also what the \"lande\" job of diversification-protected.yml runs)."
 )
 
 

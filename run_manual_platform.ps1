@@ -1,15 +1,16 @@
 <#
 Runs the manual-login helpers for Mintos, Lande and Twino, one
-after the other. They all also run in the "Diversification Reports"
-workflow; use this script for a local run or if a platform fails there.
+after the other. Mintos also runs in the "Diversification Reports" workflow,
+Lande and Twino in "Diversification Reports (anti-bot)"; use this script for a
+local run or if a platform fails there.
 They open a real browser window and may need you to solve a
 CAPTCHA/Turnstile challenge by hand - just follow the on-screen prompts.
 Each platform still runs even if another one fails.
 
 By default (nothing passed, or everything left blank at the prompt),
 fetches the CURRENT month. To backfill a single past/future month, or a
-range of several months (mirrors the "Diversification Reports" GitHub
-workflow's start_month/end_month inputs), pass -StartMonth/-EndMonth
+range of several months (mirrors those GitHub
+workflows' start_month/end_month inputs), pass -StartMonth/-EndMonth
 (MM/AAAA, inclusive range) - each platform logs in/opens the
 browser only ONCE, then reuses that same session for every month in the
 range (REPORT_DATE set to the LAST day of each month in turn). Passing

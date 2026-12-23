@@ -8,7 +8,7 @@ session, with no copy-pasting required.
 Runs both locally (you pass the Cloudflare check by hand) and on a GitHub
 runner (Chrome on a virtual display, the Cloudflare checkbox is clicked
 automatically with xdotool, see shared/ci_chrome.py and the "lande" job of
-.github/workflows/diversification.yml, which connects Proton VPN first
+.github/workflows/diversification-protected.yml, which connects Proton VPN first
 because the check no longer passes from plain runner or Cloudflare WARP IPs).
 
 Why login is manual here, AND why it's launched so differently from every
@@ -89,7 +89,7 @@ load_dotenv(Path(__file__).resolve().parent.parent / "to_ignore")
 
 from diversification.lande_diversification import build_session_from_cookies, run as run_diversification
 from shared.browser_stealth import close_real_chrome, human_mouse_wander, human_pause, human_type
-from shared.ci_chrome import IN_CI, capture_evidence, chrome_ci_flags, find_chrome, wait_for_site_page
+from shared.ci_chrome import IN_CI, capture_evidence, chrome_ci_flags, find_chrome, set_login_output, wait_for_site_page
 from shared.report_date import REPORT_DATE_ENV_VAR, get_report_date_list
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -152,6 +152,7 @@ def _debug_port_open() -> bool:
 
 
 def main() -> None:
+    set_login_output("failure")
     chrome_path = find_chrome()
     log.info("Launching real Chrome (%s) with a persistent profile, remote debugging on :%s ...", chrome_path, DEBUG_PORT)
     subprocess.Popen([
@@ -230,6 +231,7 @@ def main() -> None:
     if missing:
         log.error("Could not find cookie(s) %s after login - got: %r", missing, list(wanted.keys()))
         sys.exit(1)
+    set_login_output("success")
 
     session = build_session_from_cookies(wanted, user_agent, languages)
     report_dates = get_report_date_list()

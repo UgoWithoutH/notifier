@@ -29,7 +29,8 @@ per-date/per-entry closing balance) - see their own module docstrings and
 `fill_current_month_amounts()`'s `skip_total` param in shared/google_sheet.py.
 Every other *_diversification.py still skips "total" entirely for a
 backfilled month. lande_diversification.py/mintos_diversification.py/
-twino_diversification.py are run by diversification.yml through their
+twino_diversification.py are run by diversification.yml (Mintos) and diversification-protected.yml (Lande, Twino)
+through their
 *_get_session.py helpers (a single login for the whole month range, see
 scripts/run_get_session_for_month_range.sh), and can also be run locally with
 REPORT_DATE set to a past date: Lande's "total" already comes from its own tax-report

@@ -39,7 +39,7 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements.txt
 
-      - name: Prepare APT for Playwright
+      - name: Prepare APT
         run: |
           echo "Before cleanup:"
           sudo ls -la /etc/apt/sources.list.d || true
@@ -60,7 +60,7 @@ jobs:
             /etc/apt/sources.list || true
 
           # Remove Google Chrome repository.
-          # Playwright downloads and manages its own Chromium,
+          # The Chrome preinstalled on the runner is used as is,
           # so this repository is not required.
           sudo find /etc/apt/sources.list.d -maxdepth 1 -type f \
             \( -name "*google*" -o -name "*chrome*" \) \
@@ -78,34 +78,10 @@ jobs:
 
           sudo apt-get update -o Acquire::Retries=0 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 || true
 
-      - name: Cache Playwright browsers
-        uses: actions/cache@v6
-        id: playwright-cache
-        with:
-          path: ~/.cache/ms-playwright
-          # "-v2" bump (2026-07-31): the previous cache was populated before
-          # Playwright started shipping chrome-headless-shell as a separate
-          # download, so headless launches failed with "Executable doesn't
-          # exist" despite a cache hit. Bumping invalidates that stale entry.
-          key: ${{ runner.os }}-playwright-v2-${{ hashFiles('requirements.txt') }}
-
-      - name: Install Playwright Chromium (cache miss only)
-        if: steps.playwright-cache.outputs.cache-hit != 'true'
+      - name: Install Xvfb (virtual display for a non-headless Chrome)
         run: |
-          playwright install chromium
-          # Ubuntu apt mirrors can be unreachable for hours; the image already ships the core libs.
-          playwright install-deps chromium || echo "::warning::install-deps failed (apt unreachable), continuing"
-
-      - name: Install Playwright OS dependencies (cache hit)
-        if: steps.playwright-cache.outputs.cache-hit == 'true'
-        # Also re-run `playwright install` (not just install-deps): a cache
-        # populated before Playwright started shipping the separate
-        # chrome-headless-shell binary would otherwise never get it.
-        # This is a no-op download-wise if the binary is already present.
-        run: |
-          playwright install chromium
-          # Ubuntu apt mirrors can be unreachable for hours; the image already ships the core libs.
-          playwright install-deps chromium || echo "::warning::install-deps failed (apt unreachable), continuing"
+          sudo apt-get install -y xvfb || echo "::warning::apt install failed, relying on the runner image"
+          google-chrome --version
 
       - name: Restore persisted state (session cookies + seen loan IDs + cron schedule)
         uses: actions/cache/restore@v6
@@ -118,7 +94,22 @@ jobs:
           restore-keys: |
             swaper-state-
 
+      # Same Chrome profile as the diversification report's login (encrypted, see scripts/chrome_profile_cache.sh).
+      - name: Restore encrypted Chrome profile
+        uses: actions/cache/restore@v6
+        with:
+          path: chrome-profile-swaper.tar.gz.gpg
+          key: chrome-profile-swaper-${{ github.run_id }}-${{ github.job }}-${{ github.run_attempt }}
+          restore-keys: |
+            chrome-profile-swaper-
+
+      - name: Decrypt Chrome profile
+        env:
+          CHROME_PROFILE_KEY: ${{ secrets.CHROME_PROFILE_KEY }}
+        run: bash scripts/chrome_profile_cache.sh restore swaper
+
       - name: Run Swaper monitor
+        id: report
         env:
           SWAPER_EMAIL: ${{ secrets.SWAPER_EMAIL }}
           SWAPER_PASSWORD: ${{ secrets.SWAPER_PASSWORD }}
@@ -135,7 +126,21 @@ jobs:
           FORCE_TEST_EMAIL: ${{ github.event.inputs.force_test_email }}
           GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
           GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
-        run: python -m monitors.swaper_invest_bot
+        run: xvfb-run -a --server-args="-screen 0 1920x1080x24" python -m monitors.swaper_invest_bot
+
+      - name: Encrypt Chrome profile
+        if: ${{ !cancelled() && steps.report.outputs.login }}
+        env:
+          CHROME_PROFILE_KEY: ${{ secrets.CHROME_PROFILE_KEY }}
+          LOGIN_OUTCOME: ${{ steps.report.outputs.login }}
+        run: bash scripts/chrome_profile_cache.sh save swaper
+
+      - name: Save encrypted Chrome profile
+        if: ${{ !cancelled() && steps.report.outputs.login }}
+        uses: actions/cache/save@v6
+        with:
+          path: chrome-profile-swaper.tar.gz.gpg
+          key: chrome-profile-swaper-${{ github.run_id }}-${{ github.job }}-${{ github.run_attempt }}
 
       - name: Save persisted state (session cookies + seen loan IDs + cron schedule) for the next run
         if: always()
