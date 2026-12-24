@@ -4,10 +4,25 @@ pondérations, barèmes par critère et règles de lecture (rien n'est saisi à 
 Le HTML rendu côté serveur est stable : chaque grille est un <table> "Critère / Ce qu'on
 mesure / Calcul / Poids" dont chaque <tbody> contient la ligne du critère puis une ligne
 de détail (explication + barème <li> "seuil / note").
+
+La web app recopie à la main les barèmes et les règles (NotesBilansBaremes.js). La méthode
+recopiée est mémorisée (empreintes seulement, pas le texte du site) dans
+bilans_methodo_reference.json : la synchronisation signale par email tout écart avec le site.
+Après avoir mis la web app à jour, régénérer la référence (puis la committer) :
+python -m scripts.bilans_methodo
 """
+import hashlib
 import html
+import json
 import re
 import unicodedata
+from pathlib import Path
+
+from scripts.site_drift import PREFIX
+
+REFERENCE_FILE = Path(__file__).parent / "bilans_methodo_reference.json"
+# Compteurs du site ("Marketplace | 25 plateformes") : ils évoluent sans que la méthode change.
+COUNT_LINE = re.compile(r"\| \d+ (?:plateformes?|sociétés?)$")
 
 CRITERIA_KEYS = {"rentabilite": "rentabilite", "fondspropres": "fonds_propres", "impayes": "impayes",
                  "tresorerie": "tresorerie", "fiabilite": "fiabilite"}
@@ -102,3 +117,55 @@ def parse_methodo(page: str) -> dict:
             weights.setdefault(c["grid"], {})[key] = c["weight"] / 100
     weights = {g: w for g, w in weights.items() if abs(sum(w.values()) - 1) < 0.001}
     return {"criteria": criteria, "rules": rules, "weights": weights}
+
+
+def snapshot(methodo: dict) -> dict[str, list[str]]:
+    """La méthode affichée par le site, à plat : {critère ou rubrique: lignes}."""
+    out = {}
+    for c in methodo["criteria"]:
+        out[f"{c['grid_label']} / {c['name']}"] = [
+            f"Poids : {c['weight']}", f"Mesure : {c['measures']}", f"Calcul : {c['formula']}",
+            *c["explanation"].split("\n"), *(f"{threshold} → {score}" for threshold, score in c["scale"])]
+    for title, line in methodo["rules"]:
+        if not COUNT_LINE.search(line):
+            out.setdefault(f"Règles / {title}", []).append(line)
+    return out
+
+
+def fingerprint(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+
+
+def methodo_changes(methodo: dict, reference: dict | None = None) -> list[str]:
+    """Nouveautés (format site_drift) : ce qui diffère entre le site et la référence
+    ({critère ou rubrique: empreintes des lignes})."""
+    if reference is None:
+        reference = json.loads(REFERENCE_FILE.read_text(encoding="utf-8"))
+    current = snapshot(methodo)
+    changes = []
+    for key in dict.fromkeys([*current, *reference]):
+        known, lines = reference.get(key, []), current.get(key, [])
+        hashes = [fingerprint(line) for line in lines]
+        added = [line for line, h in zip(lines, hashes) if h not in known]
+        removed = len(set(known) - set(hashes))
+        if added or removed:
+            # La version distingue deux changements successifs (nouveautés signalées une seule fois).
+            changes.append(f"{PREFIX} : méthode de notation, « {key} » modifié (version "
+                           f"{fingerprint(chr(10).join(lines))}, {removed} ligne(s) retirée(s)). Nouveau sur le "
+                           f"site : {' / '.join(added) or '(rien)'}. À reporter dans NotesBilansBaremes.js "
+                           "(web app), puis lancer « python -m scripts.bilans_methodo ».")
+    return changes
+
+
+def update_reference() -> None:
+    from scripts.sync_bilans_financiers import fetch_page
+
+    methodo = parse_methodo(fetch_page())
+    if len(methodo["weights"]) != 2 or not all(c["scale"] for c in methodo["criteria"]):
+        raise RuntimeError("Méthode de notation incomplète dans la page : référence non modifiée.")
+    reference = {key: [fingerprint(line) for line in lines] for key, lines in snapshot(methodo).items()}
+    REFERENCE_FILE.write_text(json.dumps(reference, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    update_reference()

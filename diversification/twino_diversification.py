@@ -75,6 +75,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+from shared import duration_status_history, rate_history
 from shared.flow_types import report_unknown_flow_types
 from shared.google_sheet import (
     fill_current_month_amounts,
@@ -176,6 +177,13 @@ NON_CASH_ACCOUNT_TYPES = {"ASSET_VALUE"}
 SHARES_COUNTRIES = ["PL", "VN", "PH"]
 SHARES_INITIAL_TERMS = ["TERM_1_TO_3_MONTHS", "TERM_4_TO_11_MONTHS", "TERM_MORE_THAN_12_MONTHS"]
 UNKNOWN_COUNTRY_LABEL = "Autres"
+# "My investments" only gives the country of a security, and Twino has one lending company per country.
+# Names as in the "notes bilans" sheet, so the web app attaches the invested amounts to them.
+LENDER_BY_COUNTRY = {
+    "Pologne": "Fincard",
+    "Vietnam": "Hoang Kim Nhat Company Limited (Vamo)",
+    "Philippines": "Vamo Lending Inc.",
+}
 
 XIRR_HISTORY_START_DATE = date(2000, 1, 1)
 # Re-fetch this many days before the cache frontier: rows can show up in the statement after their own processing date.
@@ -438,33 +446,58 @@ def fetch_holdings(session: requests.Session) -> list:
     return holdings
 
 
-def countries_from_holdings(holdings: list) -> list:
-    """Per-country invested totals [{"name", "country", "amount"}], the grouping key of the geographic repartition."""
-    totals = {}
+def _lender_and_country(raw_country) -> tuple[str, str | None]:
+    """(name of the line in the sheets, French country name) of a holding."""
+    country = french_country_name(raw_country) if raw_country else None
+    if country and country not in LENDER_BY_COUNTRY:
+        log.warning("No lending company known for '%s': the country is used as its name.", country)
+    return LENDER_BY_COUNTRY.get(country, country or UNKNOWN_COUNTRY_LABEL), country
+
+
+def lenders_from_holdings(holdings: list) -> list:
+    """Per-lender invested totals [{"name", "country", "amount"}], the grouping key of the geographic repartition."""
+    totals, countries = {}, {}
     for h in holdings:
-        name = french_country_name(h["country"]) if h["country"] else None
-        name = name or UNKNOWN_COUNTRY_LABEL
+        name, country = _lender_and_country(h["country"])
         totals[name] = totals.get(name, 0.0) + h["amount"]
+        countries[name] = country
     return [
-        {"name": name, "amount": round(amount, 2), **({} if name == UNKNOWN_COUNTRY_LABEL else {"country": name})}
+        {"name": name, "amount": round(amount, 2), **({"country": countries[name]} if countries[name] else {})}
         for name, amount in sorted(totals.items(), key=lambda item: item[1], reverse=True)
     ]
 
 
 def aggregate_remaining_durations(holdings: list, rates: RateWeights) -> dict:
-    """{country: {(months, 0): amount}} and fills `rates` (weighted by amount, per country and remaining term)."""
+    """{lender: {(months, 0): amount}} and fills `rates` (weighted by amount, per lender and remaining term)."""
     result = {}
     for h in holdings:
         if h["remaining_months"] is None:
             log.warning("No remaining term for a holding of %.2f EUR - skipped in the 'durée' sheet.", h["amount"])
             continue
-        name = (french_country_name(h["country"]) if h["country"] else None) or UNKNOWN_COUNTRY_LABEL
+        name = _lender_and_country(h["country"])[0]
         term = (h["remaining_months"], 0)
         durations = result.setdefault(name, {})
         durations[term] = durations.get(term, 0.0) + h["amount"]
         base_term = (h["base_months"], 0) if h["base_months"] else None
         rates.add(name, term, h["amount"], h["rate"], base_term=base_term)
     return result
+
+
+def _rename_country_history() -> None:
+    """Moves the 'durée' / 'taux' histories recorded under a country name to its lending company: the sheets would
+    otherwise keep a line for the country as long as its history is in the horizon."""
+    renames = {country.casefold(): lender for country, lender in LENDER_BY_COUNTRY.items()}
+    for history in (duration_status_history, rate_history):
+        path = history.state_path(PLATFORM)
+        days, names, runs = history.load_history(path)
+        changed = False
+        for entries in (names, *days.values(), *runs.values()):
+            for old in renames.keys() & entries.keys():
+                value = entries.pop(old)
+                entries.setdefault(renames[old].casefold(), renames[old] if entries is names else value)
+                changed = True
+        if changed:
+            history.save_history(path, days, names, runs)
 
 
 def run(session: requests.Session | None = None) -> None:
@@ -695,11 +728,12 @@ def run(session: requests.Session | None = None) -> None:
     fill_current_month_bonus_breakdown(platform=PLATFORM, breakdown=bonus_breakdown)
 
     if current_month and holdings is not None:
-        fill_geographic_repartition_amounts(countries_from_holdings(holdings), platform=PLATFORM)
+        fill_geographic_repartition_amounts(lenders_from_holdings(holdings), platform=PLATFORM)
         fill_geographic_repartition_uninvested_amount(PLATFORM, overview["cash_balance"])
 
         duration_rates = RateWeights()
         remaining_durations = aggregate_remaining_durations(holdings, duration_rates)
+        _rename_country_history()
         try:
             fill_remaining_duration_amounts(PLATFORM, remaining_durations, rates=duration_rates, reclassify_buyback=False)
         except Exception:

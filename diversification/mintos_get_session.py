@@ -21,7 +21,7 @@ it in the visible window, then continues automatically from there
 (including automating the 2FA step that follows, so you don't need to
 type your TOTP code either).
 
-On a GitHub runner (the "mintos" job of .github/workflows/diversification.yml,
+On a GitHub runner (the "mintos" job of .github/workflows/diversification-protected.yml,
 Chrome on a virtual display, behind a Cloudflare WARP IP - the puzzle was shown
 7 times out of 7 from plain runner IPs) nobody can solve the puzzle: if it
 appears, the script keeps a screenshot (mintos_challenge.png) and fails right

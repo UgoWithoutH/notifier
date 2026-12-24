@@ -13,7 +13,11 @@ Pour chaque plateforme listée dans l'onglet (sections "Crowdlending", ...) :
 - le pays du siège de chaque société de prêts (colonne "Pays du siège", écrite sur
   la ligne de la société, en français) est lu dans les données de la page.
 
-Les pondérations de la note sont lues dans la page du site (valeurs de secours sinon).
+Les pondérations de la note sont lues dans la page du site (valeurs de secours sinon). Un email
+signale tout changement des barèmes ou des règles du site (voir scripts/bilans_methodo.py).
+L'identifiant du site est mémorisé sur chaque plateforme / société : un renommage est suivi sans
+changer le libellé du Sheet. Les noms sans correspondance entre onglets sont signalés par email
+(voir scripts/name_matching.py).
 Données : bilans, plateformes, sociétés et liens embarqués dans la page publique (payload Next.js), la
 suite des bilans étant chargée via /api/public/bilans-financiers/tous (les filtres du site sont purement
 côté navigateur) ; seuls les bilans des plateformes / sociétés du Sheet reçoivent leur analyse.
@@ -38,7 +42,8 @@ from datetime import datetime
 import requests
 from gspread.utils import rowcol_to_a1
 
-from scripts.bilans_methodo import parse_methodo
+from scripts.bilans_methodo import methodo_changes, parse_methodo
+from scripts.name_matching import check_names
 from scripts.site_drift import new_keys, new_values, notify_novelties
 from shared.google_sheet import _call_with_retry, get_worksheet_by_name
 from shared.notifier import send_bilans_sync_issues_email, send_new_bilans_email
@@ -78,6 +83,8 @@ COLUMNS = [
     "Score rentabilité", "Score fonds propres", "Score impayés", "Score trésorerie", "Score fiabilité",
     "Détail de la note", "Note /5", "Alertes", "PDF 1", "PDF 2", "PDF 3", "Analyse IA", "Mis à jour le",
     "Commentaire plateforme / société",
+    # Identifiant ("P12" plateforme, "S45" société) et nom sur le site : suivi des renommages.
+    "ID site", "Nom sur le site",
 ]
 FIRST_DATA_COL = 2  # colonne B (la colonne A contient les noms)
 INTEGER_COLUMNS = {"CA brut (devise)", "CA brut (€)", "Résultat net (devise)",
@@ -86,7 +93,7 @@ INTEGER_COLUMNS = {"CA brut (devise)", "CA brut (€)", "Résultat net (devise)"
                    "Dépréciations (devise)", "Charges d'exploitation (devise)"}
 TEXT_COLUMNS = {"PDF 1", "PDF 2", "PDF 3", "Exercice", "Type de compte", "Pays du siège", "Audit", "Auditeur",
                 "Opinion d'audit", "Normes comptables", "Devise", "Détail de la note", "Alertes",
-                "Analyse IA", "Mis à jour le", "Commentaire plateforme / société"}
+                "Analyse IA", "Mis à jour le", "Commentaire plateforme / société", "ID site", "Nom sur le site"}
 
 # Pondérations de secours de la note /5 (V2), utilisées seulement si la page du site ne peut
 # pas être lue. Un critère sans objet (score absent) est retiré et la note est ramenée
@@ -436,6 +443,8 @@ def bilan_line(row: dict, weights: dict = WEIGHTS) -> list:
         "Analyse IA": row.get("ia_analyse") or "",
         "Mis à jour le": row.get("updated_at") or "",
         "Commentaire plateforme / société": "",
+        "ID site": "",
+        "Nom sur le site": "",
     }
     return [values[c] for c in COLUMNS]
 
@@ -445,7 +454,10 @@ def sorted_bilans(rows: list[dict]) -> list[dict]:
 
 
 def parse_sheet(grid: list[list[str]], platform_names: set[str]) -> list[dict]:
-    """Lignes de structure du Sheet : section / plateforme (+ sociétés existantes)."""
+    """Lignes de structure du Sheet : section / plateforme (+ sociétés existantes), avec pour chacune
+    l'identifiant et le nom du site mémorisés ("site")."""
+    header = [str(c).strip() for c in (grid[0] if grid else [])]
+    columns = [header.index(c) if c in header else None for c in ("ID site", "Nom sur le site")]
     items: list[dict] = []
     current_platform = None
     section_has_platform = False
@@ -454,15 +466,17 @@ def parse_sheet(grid: list[list[str]], platform_names: set[str]) -> list[dict]:
         if i == 0 or not b:
             continue  # titre ou ligne de bilan (régénérée)
         n = norm(b)
+        site = tuple(str(raw[c]).strip() if c is not None and len(raw) > c else "" for c in columns)
         if n.startswith("crowd") or n == "bourse":
             items.append({"kind": "section", "b": b})
             current_platform, section_has_platform = None, False
-        elif n in platform_names or n in EXTRA_PLATFORMS or not section_has_platform:
-            current_platform = {"kind": "platform", "b": b, "companies": []}
+        elif n in platform_names or n in EXTRA_PLATFORMS or not section_has_platform or site[0].startswith("P"):
+            current_platform = {"kind": "platform", "b": b, "companies": [], "site": site, "company_sites": {}}
             items.append(current_platform)
             section_has_platform = True
         else:
             current_platform["companies"].append(b)
+            current_platform["company_sites"][b] = site
     # Une plateforme dupliquée (ex. ligne société ajoutée par erreur) : on garde la dernière.
     last_index = {norm(i["b"]): idx for idx, i in enumerate(items) if i["kind"] == "platform"}
     return [i for idx, i in enumerate(items) if i["kind"] != "platform" or last_index[norm(i["b"])] == idx]
@@ -470,9 +484,11 @@ def parse_sheet(grid: list[list[str]], platform_names: set[str]) -> list[dict]:
 
 def build_grid(header: list[str], items: list[dict], rows: list[dict],
                plateformes: list[dict], societes: list[dict], links: list[dict],
-               weights: dict = WEIGHTS, kept_bilan_ids: set | None = None):
+               weights: dict = WEIGHTS, kept_bilan_ids: set | None = None, renames: list | None = None):
     """`kept_bilan_ids`, s'il est fourni, reçoit les identifiants des bilans retenus pour le Sheet
-    (permet de ne récupérer les analyses que de ceux-là)."""
+    (permet de ne récupérer les analyses que de ceux-là). Les plateformes et sociétés sont retrouvées
+    par leur identifiant mémorisé, sinon par leur nom ; le libellé du Sheet est conservé et `renames`
+    reçoit (libellé, ancien nom, nouveau nom) quand le site les a renommées."""
     by_platform_id = {}
     by_societe_id = {}
     for r in rows:
@@ -481,19 +497,34 @@ def build_grid(header: list[str], items: list[dict], rows: list[dict],
         if r.get("societe_pret_id"):
             by_societe_id.setdefault(r["societe_pret_id"], []).append(r)
     platform_by_norm = {norm(p["nom"]): p for p in plateformes}
+    platform_by_id = {p["id"]: p for p in plateformes}
     societe_by_id = {s["id"]: s for s in societes}
     sheet_platforms = {norm(i["b"]) for i in items if i["kind"] == "platform"}
     width = 1 + len(COLUMNS)
-    comment_idx = width - 1
+    comment_idx = 1 + COLUMNS.index("Commentaire plateforme / société")
 
     country_idx = 1 + COLUMNS.index("Pays du siège")
+    site_idx = 1 + COLUMNS.index("ID site")
 
-    def line(name="", data=None, comment="", country=""):
+    def line(name="", data=None, comment="", country="", site=("", "")):
         out = [name] + (data if data is not None else [""] * len(COLUMNS))
         out[comment_idx] = comment
+        out[site_idx:site_idx + 2] = site
         if country:
             out[country_idx] = country
         return out
+
+    def by_site_id(site, prefix, index):
+        site_id = site[0]
+        return index.get(int(site_id[1:])) if site_id[:1] == prefix and site_id[1:].isdigit() else None
+
+    def site_of(label, previous, prefix, entity):
+        """(ID, nom du site) à écrire ; les valeurs mémorisées sont gardées si l'entité a disparu."""
+        if not entity:
+            return previous
+        if renames is not None and previous[1] and norm(previous[1]) != norm(entity["nom"]):
+            renames.append((label, previous[1], entity["nom"]))
+        return f"{prefix}{entity['id']}", entity["nom"]
 
     grid, kinds, issues = [header], ["header"], []
 
@@ -510,7 +541,8 @@ def build_grid(header: list[str], items: list[dict], rows: list[dict],
             kinds.append("section")
             continue
 
-        platform = platform_by_norm.get(norm(item["b"]))
+        previous = item.get("site", ("", ""))
+        platform = by_site_id(previous, "P", platform_by_id) or platform_by_norm.get(norm(item["b"]))
         own_rows = list(by_platform_id.get(platform["id"], [])) if platform else []
         same_name = find_societe(item["b"], societes) if not platform else None
         if same_name and norm(same_name["nom"]) == norm(item["b"]):
@@ -521,13 +553,16 @@ def build_grid(header: list[str], items: list[dict], rows: list[dict],
             issues.append(f"Plateforme '{item['b']}' introuvable sur le site")
         grid.append(line(item["b"],
                          comment=(platform or {}).get("note_externe") or (same_name or {}).get("note_externe") or "",
-                         country=country_label(same_name)))
+                         country=country_label(same_name),
+                         site=site_of(item["b"], previous, "P", platform)))
         kinds.append("platform")
         add_bilans(own_rows)
 
         companies: dict[str, dict | None] = {}
         for name in item["companies"]:
-            companies[norm(name)] = {"label": name, "societe": find_societe(name, societes)}
+            previous = item.get("company_sites", {}).get(name, ("", ""))
+            societe = by_site_id(previous, "S", societe_by_id) or find_societe(name, societes)
+            companies[norm(name)] = {"label": name, "societe": societe, "site": previous}
         linked_ids = {l["societe_pret_id"] for l in links if platform and l["plateforme_id"] == platform["id"]}
         used_ids = {c["societe"]["id"] for c in companies.values() if c["societe"]}
         new = [societe_by_id[i] for i in linked_ids
@@ -543,7 +578,8 @@ def build_grid(header: list[str], items: list[dict], rows: list[dict],
             if s is None:
                 issues.append(f"Société '{entry['label']}' (sous {item['b']}) introuvable sur le site")
             grid.append(line(entry["label"], comment=(s or {}).get("note_externe") or "",
-                             country=country_label(s)))
+                             country=country_label(s),
+                             site=site_of(entry["label"], entry.get("site", ("", "")), "S", s)))
             kinds.append("company")
             if s:
                 add_bilans(by_societe_id.get(s["id"], []))
@@ -684,8 +720,15 @@ def _run() -> None:
     if not fetch_analyses(wanted):
         restore_analyses(wanted, existing)
 
-    grid, kinds, issues = build_grid(header, items, rows, plateformes, societes, links, weights)
+    renames: list = []
+    grid, kinds, issues = build_grid(header, items, rows, plateformes, societes, links, weights, renames=renames)
+    for label, old, new in renames:
+        log.info("Renommé sur le site : '%s' -> '%s' (libellé conservé : '%s').", old, new, label)
     novelties = site_changes(rows, plateformes, societes, links)
+    if methodo:
+        novelties += methodo_changes(methodo)
+    else:
+        issues.append("Méthode de notation illisible sur le site : changements de barème non vérifiés")
     for issue in issues + novelties:
         log.warning(issue)
     if not DRY_RUN:
@@ -711,6 +754,12 @@ def _run() -> None:
     _call_with_retry(ws.update, values=padded, range_name=f"A1:{rowcol_to_a1(total_rows, width)}", raw=True)
     _call_with_retry(apply_format, ws, kinds, total_rows)
     log.info("Onglet '%s' mis à jour (%s).", SHEET_NAME, datetime.now().strftime("%Y-%m-%d %H:%M"))
+
+    try:
+        check_names(ws.spreadsheet, renames)
+    except Exception as exc:
+        log.exception("Vérification des noms impossible.")
+        send_bilans_sync_issues_email([f"Vérification des noms entre onglets impossible : {exc}"])
 
     # Premier remplissage (aucun bilan existant) : pas d'email, tout serait "nouveau".
     if bilan_entries(existing):

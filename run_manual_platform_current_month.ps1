@@ -1,8 +1,8 @@
 <#
 Runs the manual-login helpers for Mintos, Lande and Twino, one after
-the other, for the CURRENT month, with no prompt. Mintos also runs in the
-"Diversification Reports" workflow, Lande and Twino in "Diversification Reports
-(anti-bot)"; use this script for a local run or if a platform fails there.
+the other, for the CURRENT month, with no prompt. All three also run in the
+"Diversification Reports (anti-bot)" workflow; use this script for a local run
+or if a platform fails there.
 Each platform still runs even if another one fails.
 
 Usage: .\run_manual_platform_current_month.ps1

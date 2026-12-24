@@ -59,7 +59,7 @@ jobs:
           restore-keys: |
             mintos-state-
 
-      # The same session as the diversification report's (diversification.yml).
+      # The same session as the diversification report's (diversification-protected.yml).
       - name: Restore encrypted session
         uses: actions/cache/restore@v6
         with:

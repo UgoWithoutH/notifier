@@ -34,7 +34,7 @@ real test logins - it's adaptive/risk-based, not deterministic, and more
 likely to trigger from a datacenter/CI IP than a residential one). Since
 CAPTCHAs are never programmatically solved/bypassed (repo security policy),
 login is handled OUT OF BAND by mintos_get_session.py - a separate helper that
-runs by hand locally or in the "mintos" jobs of diversification.yml, where the
+runs by hand locally or in the "mintos" jobs of diversification-protected.yml, where the
 runner goes through Cloudflare WARP (plain datacenter IPs got the puzzle 7 times
 out of 7, WARP none out of 2 - WARP only changes the IP, it solves nothing) and
 a chain of retries on new runners covers the rest; see that file's docstring. This script
@@ -376,7 +376,7 @@ SESSION_STATE_FILE = Path(__file__).resolve().parent.parent / "monitors" / "mint
 SESSION_EXPIRED_MESSAGE = (
     "Mintos session looks expired or invalid (got redirected to /login or an "
     "auth error). Run `python -m diversification.mintos_get_session` to log "
-    "in again (it is also what the \"mintos\" jobs of diversification.yml run, "
+    "in again (it is also what the \"mintos\" jobs of diversification-protected.yml run, "
     "behind Cloudflare WARP); locally, solve the CAPTCHA by hand if one "
     "appears."
 )

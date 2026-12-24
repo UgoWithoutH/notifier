@@ -1,8 +1,7 @@
 <#
 Runs the manual-login helpers for Mintos, Lande and Twino, one
-after the other. Mintos also runs in the "Diversification Reports" workflow,
-Lande and Twino in "Diversification Reports (anti-bot)"; use this script for a
-local run or if a platform fails there.
+after the other. All three also run in the "Diversification Reports (anti-bot)"
+workflow; use this script for a local run or if a platform fails there.
 They open a real browser window and may need you to solve a
 CAPTCHA/Turnstile challenge by hand - just follow the on-screen prompts.
 Each platform still runs even if another one fails.

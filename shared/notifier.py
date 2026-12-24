@@ -903,6 +903,17 @@ def _send_plain_email(subject: str, body: str, label: str) -> bool:
         return False
 
 
+def send_name_mismatch_email(lines: list) -> bool:
+    """Sent by scripts/name_matching.py once per company name that can't be matched between the sheet
+    tabs, and per company renamed on the site. True if the email was sent."""
+    subject = f"[Noms][ALERTE] {len(lines)} nom(s) de société à vérifier"
+    body = "\n".join(["Noms à vérifier (chaque cas est signalé une seule fois) :", "",
+                      *[f"- {line}" for line in lines], "",
+                      "Pour associer deux noms : ajoute une ligne dans l'onglet « correspondances » du Google "
+                      "Sheet. La web app la prend en compte au rechargement, sans redéploiement."])
+    return _send_plain_email(subject, body, "Name mismatch")
+
+
 def send_unknown_flow_types_email(platform: str, unknown: dict) -> bool:
     """Sent by shared/flow_types.py when a platform statement contains transaction types the
     diversification script doesn't classify (XIRR / gross return may be skewed). True if sent."""

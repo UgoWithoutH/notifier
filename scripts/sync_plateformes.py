@@ -24,6 +24,7 @@ Lancement : python -m scripts.sync_plateformes   (DRY_RUN=1 pour ne rien écrire
 import html
 import json
 import logging
+import math
 import os
 import re
 import traceback
@@ -204,6 +205,19 @@ def fr_number(value) -> str:
     return f"{round(value, 2):g}".replace(".", ",")
 
 
+def site_note(cell: dict) -> str:
+    """Note /5 telle que l'affiche le comparateur P2P du site : arrondie à 0,05, deux décimales
+    (le texte de la cellule, lui, n'a qu'une décimale)."""
+    text = (cell.get("text") or "").strip()
+    if text == "—":
+        return ""
+    note = cell.get("note")
+    if not text or not isinstance(note, (int, float)):
+        return text
+    # Arrondi comme le Math.round du site (la demie vers le haut)
+    return f"{math.floor(note / 0.05 + 0.5) * 0.05:.2f}".replace(".", ",")
+
+
 def lines_detail(cell: dict) -> list[str]:
     """Sous-lignes de calcul d'une note ("Stikcredit 38,9 % 3,95 / 5"), indentées sous leur critère."""
     out = []
@@ -302,8 +316,7 @@ def parse_comparator(page: str) -> tuple[dict[int, dict[str, str]], list[str]]:
         for label, column in COMPARATOR_CRITERIA.items():
             fields[column] = (value(label, bid).get("text") or "").strip()
         for label, column in NOTE_COLUMNS.items():
-            text = (value(label, bid, notes).get("text") or "").strip()
-            fields[column] = "" if text == "—" else text
+            fields[column] = site_note(value(label, bid, notes))
         fields["Base de la note globale"], fields["Détail des points"] = score_breakdown(tabs, criteria, bid)
         fields["Avantages"] = " ; ".join(t for t in ((value(l, bid).get("text") or "").strip()
                                                      for l in PROS_LABELS) if t)
@@ -375,7 +388,8 @@ def comparator_tables(page: str, names: dict[int, str]) -> tuple[list[list[str]]
         for t in tabs:
             note = special(t["id"], "notation")
             rollup = special(t["id"], "rollup")
-            note_text = (cell(note, bid).get("text") or "").strip() if note else ""
+            note_cell = cell(note, bid) if note else {}
+            note_text = site_note(note_cell)
             section = []
             for c in by_tab[t["id"]]:
                 v = cell(c, bid)
@@ -388,11 +402,14 @@ def comparator_tables(page: str, names: dict[int, str]) -> tuple[list[list[str]]
                     continue
                 section.append([name, t["label"], c["label"], text, "" if points is None else fr_number(points),
                                 "" if c.get("pointsMax") is None else fr_number(c["pointsMax"]), comment, detail])
-            if note_text in ("", "—") and not section:
+            if not note_text and not section:
                 continue
             if t.get("notation"):
-                rows.append([name, t["label"], "", "" if note_text == "—" else note_text, "", "", "",
-                             (cell(rollup, bid).get("text") or "").strip() if rollup else ""])
+                # Colonne « Points » de la ligne de rubrique : note exacte, pour les notes Sécurité et Usage
+                exact = note_cell.get("note")
+                rows.append([name, t["label"], "", note_text,
+                             f"{exact:.4f}".replace(".", ",") if note_text and isinstance(exact, (int, float)) else "",
+                             "", "", (cell(rollup, bid).get("text") or "").strip() if rollup else ""])
             rows += section
     return rows, criteria_rows, problems
 
