@@ -1,0 +1,172 @@
+"""Volume proposé sur le marché, par jour, loan, tranche de durée et de taux,
+dans l'onglet Google Sheets "marché robots" (affiché par la web app).
+
+La sonde (monitors/market_probe.py) enregistre (`record`) les prêts qu'elle
+voit, sans les critères de la config robot, puis écrit (`record_market`) le
+total du jour. Un prêt est compté une seule fois par jour, à son montant
+disponible le plus élevé vu ; un prêt encore proposé le lendemain compte aussi
+ce jour-là.
+
+Onglet : B1 = nombre de jours d'historique (réglé depuis la web app). Chaque
+plateforme a son bloc de colonnes, pour que les sondes, qui tournent en
+parallèle, n'écrasent jamais les lignes des autres."""
+
+import logging
+from datetime import date, datetime, timedelta
+from math import floor, inf
+from zoneinfo import ZoneInfo
+
+import gspread
+
+from shared.google_sheet import _call_with_retry, get_worksheet_by_name
+from shared.robot_config import CONFIG_SHEET_NAME
+
+log = logging.getLogger(__name__)
+
+MARKET_SHEET_NAME = "marché robots"
+PLATFORMS = ["Afranga", "Income Marketplace", "Lendermarket", "Mintos", "Swaper"]
+HEADERS = ["Date", "Société", "Marché", "Durée", "Taux %", "Volume €"]
+BLOCK_STRIDE = len(HEADERS) + 1  # une colonne vide entre deux blocs
+FIRST_DATA_ROW = 4
+DEFAULT_HISTORY_DAYS = 90
+# (durée restante maximale en jours, libellé) - la web app reprend ces libellés
+DURATION_TRANCHES = [
+    (30, "0-30 j"), (60, "31-60 j"), (90, "61-90 j"), (183, "3-6 mois"), (366, "6-12 mois"), (inf, "+12 mois"),
+]
+UNKNOWN_DURATION = "inconnue"
+
+
+def duration_tranche(days: float | None) -> str:
+    if days is None:
+        return UNKNOWN_DURATION
+    return next(label for limit, label in DURATION_TRANCHES if round(days) <= limit)
+
+
+def _today() -> date:
+    return datetime.now(ZoneInfo("Europe/Paris")).date()
+
+
+class MarketLog:
+    def __init__(self):
+        self._seen: dict = {}
+
+    def record(self, market: str, loan: str, offer_id, rate, days, amount) -> None:
+        """Un prêt proposé sur le marché `market` ("primaire" / "secondaire")."""
+        if offer_id is None or not amount or amount <= 0:
+            return
+        offers = self._seen.setdefault(f"{market}|{loan}", {})
+        known = offers.get(str(offer_id))
+        if known is None or amount > known[0]:
+            offers[str(offer_id)] = [amount, duration_tranche(days), "" if rate is None else floor(rate + 1e-9)]
+
+    def day_rows(self, state: dict) -> list:
+        """Fusionne les prêts enregistrés dans `state` (conservé d'un run à
+        l'autre, remis à zéro chaque jour) et retourne les lignes du jour."""
+        today = _today().isoformat()
+        if state.get("date") != today:
+            state.clear()
+            state.update(date=today, offers={}, written=None)
+        for key, offers in self._seen.items():
+            day = state["offers"].setdefault(key, {})
+            for offer_id, offer in offers.items():
+                if offer_id not in day or offer[0] > day[offer_id][0]:
+                    day[offer_id] = offer
+        self._seen = {}
+
+        totals: dict = {}
+        for key, offers in state["offers"].items():
+            market, loan = key.split("|", 1)
+            for amount, tranche, rate in offers.values():
+                row_key = (loan, market, tranche, rate)
+                totals[row_key] = totals.get(row_key, 0.0) + amount
+        return [
+            [today, loan, market, tranche, rate, round(volume, 2)]
+            for (loan, market, tranche, rate), volume in sorted(totals.items(), key=lambda item: str(item[0]))
+        ]
+
+
+market_log = MarketLog()
+
+
+def _worksheet():
+    try:
+        return get_worksheet_by_name(MARKET_SHEET_NAME)
+    except gspread.exceptions.WorksheetNotFound:
+        pass
+    spreadsheet = get_worksheet_by_name(CONFIG_SHEET_NAME).spreadsheet
+    columns = len(PLATFORMS) * BLOCK_STRIDE
+    try:
+        worksheet = _call_with_retry(spreadsheet.add_worksheet, title=MARKET_SHEET_NAME, rows=1000, cols=columns)
+    except gspread.exceptions.APIError:
+        return get_worksheet_by_name(MARKET_SHEET_NAME)  # créé entre-temps par une autre sonde
+    platform_row, header_row = [""] * columns, [""] * columns
+    for index, platform in enumerate(PLATFORMS):
+        start = index * BLOCK_STRIDE
+        platform_row[start] = platform
+        header_row[start:start + len(HEADERS)] = HEADERS
+    values = [["Historique (jours)", DEFAULT_HISTORY_DAYS], platform_row, header_row]
+    _call_with_retry(worksheet.update, range_name="A1", values=values, value_input_option="RAW")
+    _call_with_retry(worksheet.freeze, rows=FIRST_DATA_ROW - 1)
+    _call_with_retry(worksheet.format, "1:3", {"textFormat": {"bold": True}})
+    volume_columns = [
+        gspread.utils.rowcol_to_a1(1, index * BLOCK_STRIDE + len(HEADERS)).rstrip("1") for index in range(len(PLATFORMS))
+    ]
+    _call_with_retry(worksheet.batch_format, [
+        {"range": f"{column}{FIRST_DATA_ROW}:{column}", "format": {"numberFormat": {"type": "NUMBER", "pattern": "#,##0.00 €"}}}
+        for column in volume_columns
+    ])
+    return worksheet
+
+
+def merge_history(existing: list, rows: list, history_days: int, today: date) -> list:
+    """Lignes du bloc après ajout de celles du jour : garde le plus grand volume
+    d'une même ligne (l'état du run peut avoir été perdu), retire les jours plus
+    anciens que l'historique ; jour le plus récent d'abord."""
+    merged = {}
+    for row in [*existing, *rows]:
+        row = [*row, *[""] * (len(HEADERS) - len(row))]
+        if not row[0]:
+            continue
+        key = tuple(row[:5])
+        merged[key] = max(merged.get(key, 0.0), float(row[5] or 0))
+    cutoff = (today - timedelta(days=history_days - 1)).isoformat()
+    kept = [[*key, volume] for key, volume in merged.items() if key[0] >= cutoff]
+    kept.sort(key=lambda row: str(row[1:5]))
+    kept.sort(key=lambda row: row[0], reverse=True)
+    return kept
+
+
+def _write(platform: str, rows: list) -> None:
+    worksheet = _worksheet()
+    start = PLATFORMS.index(platform) * BLOCK_STRIDE + 1
+    first = gspread.utils.rowcol_to_a1(FIRST_DATA_ROW, start)
+    last_column = gspread.utils.rowcol_to_a1(1, start + len(HEADERS) - 1).rstrip("1")
+    history, existing = _call_with_retry(
+        worksheet.batch_get, ["B1", f"{first}:{last_column}"], value_render_option="UNFORMATTED_VALUE",
+    )
+    try:
+        history_days = max(1, int(history[0][0]))
+    except (IndexError, TypeError, ValueError):
+        history_days = DEFAULT_HISTORY_DAYS
+    block = merge_history(list(existing), rows, history_days, _today())
+    block += [[""] * len(HEADERS)] * (len(existing) - len(block))
+    if not block:
+        return
+    last_row = FIRST_DATA_ROW + len(block) - 1
+    if last_row > worksheet.row_count:
+        _call_with_retry(worksheet.add_rows, last_row - worksheet.row_count + 500)
+    _call_with_retry(
+        worksheet.update, range_name=f"{first}:{last_column}{last_row}", values=block, value_input_option="RAW",
+    )
+
+
+def record_market(platform: str, state: dict, probe) -> None:
+    """Sonde le marché (`probe()`) puis écrit les volumes du jour si quelque
+    chose a changé, même après une lecture interrompue par une erreur."""
+    try:
+        probe()
+    finally:
+        rows = market_log.day_rows(state)
+        if rows and rows != state.get("written"):
+            _write(platform, rows)
+            state["written"] = rows

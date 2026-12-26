@@ -261,7 +261,7 @@ from shared.cron_schedule import ensure_schedule_interval, apply_startup_jitter
 from shared.google_sheet import get_geo_platform_snapshot
 from shared.missing_loans import TRANSIENT_GRACE_SECONDS, report_missing_loans
 from shared.robot_config import (
-    Candidate, begin_run, build_tracker, get_platform_config, match_name, plan_allocations,
+    Candidate, begin_run, build_tracker, get_platform_config, match_name, months_from_days, plan_allocations,
     resolve_schedule_minutes,
 )
 from shared.browser_stealth import human_pause, human_mouse_wander, human_type
@@ -687,9 +687,10 @@ def _record_http_call(captured: list, method: str, url: str, request_headers: di
 
 
 @contextlib.contextmanager
-def _originator_filter(page, groups: list = None):
+def _originator_filter(page, groups: list = None, page_size: int = None):
     """Rewrite every outgoing `POST /rest/public/loans` of the SPA so it
-    carries `"groups": [...]` (no-op when `groups` is empty). Kept active
+    carries `"groups": [...]` and, with `page_size`, a bigger page (no-op when
+    neither is given). Kept active
     while investing too: after each buy the SPA silently re-fetches the list
     with `groups: []`, which replaced the filtered rows by other originators'
     loans and made every remaining loan of the plan "not found" (live-verified
@@ -699,10 +700,13 @@ def _originator_filter(page, groups: list = None):
             body = json.loads(route.request.post_data or "{}")
         except Exception:
             body = {}
-        body["groups"] = groups
+        if groups:
+            body["groups"] = groups
+        if page_size and "pageSize" in body:
+            body["pageSize"] = page_size
         route.continue_(post_data=json.dumps(body))
 
-    if not groups:
+    if not groups and not page_size:
         yield
         return
     page.route("**/rest/public/loans", _patch_body)
@@ -712,7 +716,7 @@ def _originator_filter(page, groups: list = None):
         page.unroute("**/rest/public/loans", _patch_body)
 
 
-def fetch_loans(page, captured_api_calls: list, groups: list = None) -> dict:
+def fetch_loans(page, captured_api_calls: list, groups: list = None, page_size: int = None) -> dict:
     """Fetch the loans list by letting Swaper's own Angular SPA fire its
     REAL request (`page.goto()` to the loans page) - NOT a manually
     reconstructed fetch call (confirmed 2026-08-01, later same day: a
@@ -734,7 +738,7 @@ def fetch_loans(page, captured_api_calls: list, groups: list = None) -> dict:
     `captured_api_calls`, feeding the investment summary/diagnostics
     emails.
     """
-    with _originator_filter(page, groups):
+    with _originator_filter(page, groups, page_size):
         with page.expect_response(
             lambda r: r.url == LOANS_URL and r.request.method == "POST"
         ) as response_info:
@@ -973,6 +977,20 @@ def _extract_balance_from_attempts(attempts: list):
             if isinstance(balance, (int, float)):
                 return float(balance)
     return None
+
+
+def _loan_offer(loan: dict) -> tuple:
+    """(amount still buyable, interest rate) of a marketplace loan."""
+    shares_for_sale = loan.get("totalSellSharesAmount")
+    try:
+        available = float(shares_for_sale if shares_for_sale is not None else loan.get("amount") or 0)
+    except (TypeError, ValueError):
+        available = 0.0
+    try:
+        rate = float(loan.get("interestRatePerYear"))
+    except (TypeError, ValueError):
+        rate = None
+    return available, rate
 
 
 def _invest_available_loans(page, loans: list, shares: dict, captured_api_calls: list, groups: list = None) -> list:
@@ -1467,18 +1485,11 @@ def run() -> None:
                                     # "amount" is the whole loan (e.g. 1000 EUR); the part
                                     # actually still buyable is "totalSellSharesAmount" -
                                     # Swaper silently truncates a bigger buy to it.
-                                    shares_for_sale = loan.get("totalSellSharesAmount")
-                                    try:
-                                        available = float(
-                                            shares_for_sale if shares_for_sale is not None else loan.get("amount") or 0
-                                        )
-                                    except (TypeError, ValueError):
-                                        available = 0.0
-                                    try:
-                                        rate = float(loan.get("interestRatePerYear"))
-                                    except (TypeError, ValueError):
-                                        rate = None
-                                    candidates.append(Candidate(loan_id, name, available, rate))
+                                    available, rate = _loan_offer(loan)
+                                    days = _loan_term_days(loan)
+                                    if config.loans[name].term_rejection_reason(months_from_days(days)) is not None:
+                                        continue
+                                    candidates.append(Candidate(loan_id, name, available, rate, days))
 
                             # One allocation across ALL candidate loans: per-originator
                             # rate bounds, min/max amount, caps and the "Répartition

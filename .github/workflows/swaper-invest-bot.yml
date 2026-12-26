@@ -96,6 +96,21 @@ jobs:
           restore-keys: |
             swaper-state-
 
+      # Session shared with the market probe, cached on its own, encrypted (public repository). It stays listed
+      # above so that the caches saved before keep matching, and is deleted before that state is saved.
+      - name: Restore shared session
+        uses: actions/cache/restore@v6
+        with:
+          path: monitors/swaper_storage_state.json.gpg
+          key: swaper-shared-session-${{ github.run_id }}-bot-${{ github.job }}
+          restore-keys: |
+            swaper-shared-session-
+
+      - name: Decrypt session
+        env:
+          CHROME_PROFILE_KEY: ${{ secrets.CHROME_PROFILE_KEY }}
+        run: bash scripts/session_file_cache.sh restore monitors/swaper_storage_state.json
+
       # Same Chrome profile as the diversification report's login (encrypted, see scripts/chrome_profile_cache.sh).
       - name: Restore encrypted Chrome profile
         uses: actions/cache/restore@v6
@@ -145,6 +160,20 @@ jobs:
         with:
           path: chrome-profile-swaper.tar.gz.gpg
           key: chrome-profile-swaper-${{ github.run_id }}-${{ github.job }}-${{ github.run_attempt }}
+
+      - name: Encrypt session
+        id: session
+        if: always()
+        env:
+          CHROME_PROFILE_KEY: ${{ secrets.CHROME_PROFILE_KEY }}
+        run: bash scripts/session_file_cache.sh save monitors/swaper_storage_state.json
+
+      - name: Save shared session
+        if: always() && steps.session.outputs.changed == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: monitors/swaper_storage_state.json.gpg
+          key: swaper-shared-session-${{ github.run_id }}-bot-${{ github.job }}-${{ github.run_attempt }}
 
       - name: Save persisted state (session cookies + seen loan IDs + cron schedule) for the next run
         if: always()

@@ -64,6 +64,21 @@ jobs:
           restore-keys: |
             income-marketplace-invest-state-
 
+      # Session shared with the market probe, cached on its own, encrypted (public repository). It stays listed
+      # above so that the caches saved before keep matching, and is deleted before that state is saved.
+      - name: Restore shared session
+        uses: actions/cache/restore@v6
+        with:
+          path: monitors/income_marketplace_invest_storage_state.json.gpg
+          key: income-marketplace-shared-session-${{ github.run_id }}-bot
+          restore-keys: |
+            income-marketplace-shared-session-
+
+      - name: Decrypt session
+        env:
+          CHROME_PROFILE_KEY: ${{ secrets.CHROME_PROFILE_KEY }}
+        run: bash scripts/session_file_cache.sh restore monitors/income_marketplace_invest_storage_state.json
+
       - name: Run Income Marketplace invest bot
         env:
           INCOME_MARKETPLACE_EMAIL: ${{ secrets.INCOME_MARKETPLACE_EMAIL }}
@@ -81,6 +96,20 @@ jobs:
           EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
         run: python -m monitors.income_marketplace_invest_bot
+
+      - name: Encrypt session
+        id: session
+        if: always()
+        env:
+          CHROME_PROFILE_KEY: ${{ secrets.CHROME_PROFILE_KEY }}
+        run: bash scripts/session_file_cache.sh save monitors/income_marketplace_invest_storage_state.json
+
+      - name: Save shared session
+        if: always() && steps.session.outputs.changed == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: monitors/income_marketplace_invest_storage_state.json.gpg
+          key: income-marketplace-shared-session-${{ github.run_id }}-bot-${{ github.run_attempt }}
 
       - name: Save persisted state (session + cron schedule + missing-loans state) for the next run
         if: always()

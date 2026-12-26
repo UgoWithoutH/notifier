@@ -191,6 +191,8 @@ log = logging.getLogger("afranga_diversification")
 
 LOGIN_URL = "https://afranga.com/login"
 TWO_FA_URL = "https://afranga.com/2fa/verify"
+# Page shown when logins from new devices are suspended after several wrong passwords / codes.
+SUSPENDED_URL = "https://afranga.com/login/open"
 PROFILE_OVERVIEW_URL = "https://afranga.com/profile/overview"
 MY_INVESTMENTS_URL = "https://afranga.com/profile/my-investments"
 ROWS_API_URL = "https://afranga.com/profile/my-investments/api/rows"
@@ -235,6 +237,14 @@ def _extract_csrf_token(html: str) -> str:
     return token
 
 
+def _check_not_suspended(response: requests.Response) -> None:
+    if response.url.rstrip("/") == SUSPENDED_URL:
+        raise RuntimeError(
+            "Afranga has suspended logins from new devices after several wrong passwords or codes: check "
+            f"AFRANGA_PASSWORD / AFRANGA_TOTP_SECRET, then ask for the e-mail link on {SUSPENDED_URL}."
+        )
+
+
 def login(session: requests.Session) -> None:
     """Log in to Afranga using AFRANGA_EMAIL/PASSWORD (and
     AFRANGA_TOTP_SECRET if 2FA is enabled). See the module docstring for
@@ -253,6 +263,7 @@ def login(session: requests.Session) -> None:
         timeout=20,
     )
     r.raise_for_status()
+    _check_not_suspended(r)
 
     if r.url.rstrip("/") != LOGIN_URL.rstrip("/"):
         log.info("Logged in successfully (no 2FA prompt), current URL: %s", r.url)
@@ -301,7 +312,9 @@ def login(session: requests.Session) -> None:
             timeout=20,
         )
         r.raise_for_status()
-        if r.url.rstrip("/") != LOGIN_URL.rstrip("/"):
+        _check_not_suspended(r)
+        # A rejected code stays on the 2FA page; success redirects to the profile.
+        if r.url.rstrip("/") not in (LOGIN_URL.rstrip("/"), TWO_FA_URL.rstrip("/")):
             break
         log.info("TOTP code rejected (attempt %d/%d)...", attempt, len(candidates))
         # Laravel re-renders the 2FA form on every rejected submission with
@@ -316,7 +329,7 @@ def login(session: requests.Session) -> None:
             except RuntimeError:
                 log.warning("Could not refresh the CSRF _token after a rejected TOTP attempt; reusing the previous one.")
     else:
-        raise RuntimeError("Afranga rejected the TOTP code (still on the login page).")
+        raise RuntimeError("Afranga rejected the TOTP code (still on the login / 2FA page).")
 
     log.info("Logged in successfully, current URL: %s", r.url)
 

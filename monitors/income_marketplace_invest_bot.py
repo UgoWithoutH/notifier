@@ -53,16 +53,12 @@ Optional: CRON_JOB_API_KEY, INCOME_MARKETPLACE_CRON_JOB_ID -> cron-job.org sched
 (defaults: every 2 min when the balance >= minimum, once a day below).
 """
 
-import heapq
-import itertools
 import json
 import logging
-import math
 import os
 import sys
 import time
 import traceback
-from calendar import monthrange
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -80,7 +76,7 @@ from shared.cron_schedule import apply_startup_jitter, ensure_schedule_interval
 from shared.google_sheet import get_geo_platform_snapshot
 from shared.missing_loans import TRANSIENT_GRACE_SECONDS, report_missing_loans
 from shared.notifier import send_income_marketplace_invest_summary_email
-from shared.robot_config import Candidate, begin_run, build_tracker, get_platform_config, plan_allocations
+from shared.robot_config import Candidate, add_months, begin_run, build_tracker, get_platform_config, plan_allocations
 from shared.state import load_state, save_state
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -103,8 +99,6 @@ INCOME_MARKETPLACE_CRON_JOB_ID = os.environ.get("INCOME_MARKETPLACE_CRON_JOB_ID"
 MODE = os.environ.get("INCOME_MARKETPLACE_BOT_MODE", "live").strip().lower()
 MIN_INVESTMENT_AMOUNT = float(os.environ.get("INCOME_MARKETPLACE_MIN_INVESTMENT_AMOUNT", "10"))
 MAX_PAGES = 300
-PAGES_PER_BATCH_MAX = 60
-LOANS_PER_PAGE = 20
 MAX_PASSES = 3
 LIST_MAX_ATTEMPTS = 4
 LIST_RETRY_BASE_DELAY_SECONDS = 3
@@ -218,119 +212,27 @@ def iter_marketplace_pages(page, token: str, min_rate: float | None, search: str
         log.warning("Hit MAX_PAGES (%d) of %d - listing truncated.", MAX_PAGES, page_count)
 
 
-def iter_open_loan_pages(page, token: str, config, names: list):
-    """Returns `(pages, readable, drained)`: the listing pages restricted to the originators in
-    `names` (one server-side search per originator, with its own minimum rate), merged back in
-    descending rate order so the plan still favours the highest rates first; the set of
-    originators still being read; and the set whose listing was read to the end (or is empty).
-    The caller can remove an originator from `readable` to stop fetching its pages. An
-    originator whose search finds nothing has no loan on the marketplace."""
-    readable, drained = set(), set()
-
-    def tracked(name, first, pages):
-        batch = first
-        while True:
-            yield batch
-            if name not in readable:
-                return
-            batch = next(pages, None)
-            if batch is None:
-                readable.discard(name)
-                drained.add(name)
-                return
-
-    streams = []
-    for name in names:
-        pages = iter_marketplace_pages(page, token, config.loans[name].min_rate, search=name)
-        first = next(pages, [])
-        if first:
-            readable.add(name)
-            streams.append(itertools.chain.from_iterable(tracked(name, first, pages)))
-        else:
-            drained.add(name)
-    rate_desc = lambda loan: -(_number(loan.get("loan_investor_interest_rate")) or 0.0)
-    merged = heapq.merge(*streams, key=rate_desc)
-    return iter(lambda: list(itertools.islice(merged, LOANS_PER_PAGE)) or None, None), readable, drained
-
-
-def retire_capped_originators(plan: list, tracker, readable: set) -> None:
-    """Removes from `readable` the originators that cannot take another purchase on top of
-    `plan` (no room left under their loan or country cap for at least their minimum amount):
-    their remaining pages cannot change the plan."""
-    spent_loan, spent_country = {}, {}
-    for _loan, name, amount in plan:
-        spent_loan[name] = spent_loan.get(name, 0.0) + amount
-        country = tracker.country_of(name)
-        if country:
-            spent_country[country] = spent_country.get(country, 0.0) + amount
-    for name in list(readable):
-        loan = tracker.config.loans[name]
-        country = tracker.country_of(name)
-        room = min(
-            tracker.loan_room(name, spent_loan.get(name, 0.0)),
-            tracker.country_room(country, spent_country.get(country, 0.0)),
-        )
-        if room + 1e-9 < (loan.min_amount if loan.min_amount is not None else MIN_INVESTMENT_AMOUNT):
-            log.info("Originator %r is at its cap with this plan - its remaining pages are not read.", name)
-            readable.discard(name)
-
-
-def _pages_needed(unallocated: float, config, names) -> int:
-    """Listing pages worth reading to place `unallocated` EUR: at most one loan per minimum
-    amount of the sheet (the smallest among `names`), LOANS_PER_PAGE loans per page."""
-    smallest = min(
-        (config.loans[name].min_amount if config.loans[name].min_amount is not None else MIN_INVESTMENT_AMOUNT)
-        for name in names
-    ) or MIN_INVESTMENT_AMOUNT
-    loans_needed = math.ceil(unallocated / smallest - 1e-9)
-    return max(1, min(PAGES_PER_BATCH_MAX, math.ceil(loans_needed / LOANS_PER_PAGE)))
-
-
 def build_plan(page, token: str, config, tracker, open_names: list, budget: float, excluded=()) -> tuple:
-    """`(plan, loans, drained)`: reads only as many listing pages as the budget and the
-    sheet's minimum amounts call for, then keeps reading (lower rates) while part of the budget
-    stays unallocated and an originator still has room under its caps. The plan is recomputed
-    from every loan read so far. `drained`: the originators whose whole listing was read."""
-    pages, readable, drained = iter_open_loan_pages(page, token, config, open_names)
+    """`(plan, loans)`: reads the whole listing of each originator of `open_names` (one server-side
+    search each, with its own minimum rate), since a shorter loan or a priority originator can be on
+    any page, then plans highest rate first (shortest term first within an originator, see
+    plan_allocations())."""
     loans: dict = {}
-    unallocated = budget
-    while True:
-        exhausted = read_more_loans(pages, loans, _pages_needed(unallocated, config, open_names))
-        plan = plan_loans(list(loans.values()), tracker, budget, excluded)
-        unallocated = budget - sum(amount for *_rest, amount in plan)
-        log.info(
-            "%d loan(s) listed, %d purchase(s) planned, %.2f EUR unallocated.",
-            len(loans), len(plan), unallocated,
-        )
-        if exhausted or unallocated < MIN_INVESTMENT_AMOUNT:
-            break
-        retire_capped_originators(plan, tracker, readable)
-        if not readable:
-            break
-    return plan, loans, drained
-
-
-def read_more_loans(pages, loans: dict, page_budget: int) -> bool:
-    """Reads up to `page_budget` more listing pages into `loans` (deduplicated on `loan_id`).
-    Returns True once the listing is exhausted."""
-    for _ in range(page_budget):
-        batch = next(pages, None)
-        if batch is None:
-            return True
-        for loan in batch:
-            loans.setdefault(loan["loan_id"], loan)
-    return False
+    for name in open_names:
+        for batch in iter_marketplace_pages(page, token, config.loans[name].min_rate, search=name):
+            for loan in batch:
+                loans.setdefault(loan["loan_id"], loan)
+    ordered = sorted(loans.values(), key=lambda loan: -(_number(loan.get("loan_investor_interest_rate")) or 0.0))
+    plan = plan_loans(ordered, tracker, budget, excluded)
+    log.info(
+        "%d loan(s) listed, %d purchase(s) planned, %.2f EUR unallocated.",
+        len(loans), len(plan), budget - sum(amount for *_rest, amount in plan),
+    )
+    return plan, loans
 
 
 def _is_investable(loan: dict) -> bool:
     return str(loan.get("loan_status") or "").strip().lower() in INVESTABLE_STATUSES
-
-
-def _add_months(day: date, months: float) -> date:
-    total = day.year * 12 + day.month - 1 + int(months)
-    year, month = divmod(total, 12)
-    month += 1
-    return date(year, month, min(day.day, monthrange(year, month)[1]))
 
 
 def _term_end(loan: dict, early_buyback: bool = False) -> date | None:
@@ -355,7 +257,7 @@ def _term_matches(loan: dict, config_loan, today: date) -> bool:
     end = _term_end(loan, config_loan.early_buyback)
     if end is None:
         return False
-    return (low is None or end >= _add_months(today, low)) and (high is None or end <= _add_months(today, high))
+    return (low is None or end >= add_months(today, low)) and (high is None or end <= add_months(today, high))
 
 
 def _accepted(loan: dict, config_loan, today: date) -> bool:
@@ -363,6 +265,11 @@ def _accepted(loan: dict, config_loan, today: date) -> bool:
     if not config_loan.include_extendable and loan.get("loan_extendable_schedule"):
         return False
     return _term_matches(loan, config_loan, today)
+
+
+def _term_days(loan: dict, config_loan, today: date) -> int | None:
+    end = _term_end(loan, config_loan.early_buyback)
+    return (end - today).days if end else None
 
 
 def plan_loans(loans: list, tracker, budget: float, excluded=()) -> list:
@@ -379,7 +286,10 @@ def plan_loans(loans: list, tracker, budget: float, excluded=()) -> list:
             continue
         if not _accepted(loan, config_loan, today):
             continue
-        candidates.append(Candidate(loan["loan_ref"], config_loan.name, available, _number(loan.get("loan_investor_interest_rate"))))
+        candidates.append(Candidate(
+            loan["loan_ref"], config_loan.name, available, _number(loan.get("loan_investor_interest_rate")),
+            _term_days(loan, config_loan, today),
+        ))
         by_ref[loan["loan_ref"]] = (loan, config_loan.name)
     allocations = plan_allocations(candidates, tracker, budget, MIN_INVESTMENT_AMOUNT)
     return [(*by_ref[ref], amount) for ref, amount in allocations.items()]
@@ -531,13 +441,11 @@ def run() -> None:
             excluded: set = set()
             state = load_state(STATE_FILE, {"missing_loans": {}})
             for pass_number in range(1, MAX_PASSES + 1):
-                plan, loans, drained = build_plan(page, token, config, tracker, open_names, investable, excluded)
+                plan, loans = build_plan(page, token, config, tracker, open_names, investable, excluded)
                 log.info("%d loan(s) with status Current.", sum(_is_investable(loan) for loan in loans.values()))
 
                 if pass_number == 1:
                     # Mail (once) when no listed loan belongs to an originator flagged in the sheet.
-                    # Only originators whose result is settled are reported: seen, or listing read to
-                    # the end / empty (an originator whose pages were not all read may still be listed).
                     seen_names = set()
                     today = datetime.now(timezone.utc).date()
                     for loan in loans.values():
@@ -545,14 +453,12 @@ def run() -> None:
                         if config_loan is not None and _is_investable(loan) and _accepted(loan, config_loan, today):
                             seen_names.add(config_loan.name)
                     all_names = sorted(open_names)
-                    found = {name: True for name in all_names if name in seen_names}
-                    found.update({name: False for name in all_names if name in drained and name not in seen_names})
-                    if found:
-                        report_missing_loans(
-                            PLATFORM, found, state.setdefault("missing_loans", {}),
-                            all_names=all_names, grace_seconds=TRANSIENT_GRACE_SECONDS,
-                        )
-                        save_state(STATE_FILE, state)
+                    report_missing_loans(
+                        PLATFORM, {name: name in seen_names for name in all_names},
+                        state.setdefault("missing_loans", {}),
+                        all_names=all_names, grace_seconds=TRANSIENT_GRACE_SECONDS,
+                    )
+                    save_state(STATE_FILE, state)
 
                 stats["plan"] += [_line_summary(*line) for line in plan]
                 log.info("%d purchase(s) planned (%.2f EUR).", len(plan), sum(amount for *_rest, amount in plan))

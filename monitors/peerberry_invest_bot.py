@@ -236,7 +236,9 @@ from monitors.peerberry_monitor import login, _login_for_cache, PEERBERRY_EMAIL,
 from shared.session_cache import get_or_refresh_session, save_session_state
 from shared.notifier import send_peerberry_invest_bot_summary_email
 from shared.google_sheet import get_geo_platform_snapshot
-from shared.robot_config import Candidate, build_tracker, get_platform_config, is_platform_disabled, plan_allocations
+from shared.robot_config import (
+    Candidate, build_tracker, get_platform_config, is_platform_disabled, months_from_days, plan_allocations,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("peerberry_invest_bot")
@@ -660,7 +662,10 @@ def _plan_poll(config, tracker, loans: list, budget: float, recently_failed: dic
             rate = float(loan.get("interestRate"))
         except (TypeError, ValueError):
             rate = None
-        candidates.append(Candidate(loan_id, name, available, rate))
+        days = _to_days(loan.get("remainingTerm"))
+        if config.loans[name].term_rejection_reason(months_from_days(days)) is not None:
+            continue
+        candidates.append(Candidate(loan_id, name, available, rate, days))
     return plan_allocations(candidates, tracker, budget, MIN_INVESTMENT_AMOUNT)
 
 

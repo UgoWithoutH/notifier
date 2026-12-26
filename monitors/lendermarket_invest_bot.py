@@ -74,6 +74,7 @@ from shared.robot_config import (
     get_platform_config,
     begin_run,
     match_name,
+    months_from_days,
     plan_allocations,
     resolve_schedule_minutes,
 )
@@ -157,22 +158,23 @@ KNOWN_LENDERS = {
 
 def fetch_marketplace_loans(
     regulation_status: str, lender_ids: list | None = None, min_interest_rate: float | None = None,
+    any_term: bool = False,
 ) -> list | None:
     """Active loans of one regulation status (all pages, same public API and
-    term window as the user's own listing pages), optionally restricted to
-    `lender_ids` and to a minimum interest rate (pre-filter only, the exact
-    rate bounds are checked per lender by plan_allocations()). Returns None
-    if the API could not be read completely."""
+    term window as the user's own listing pages, unless `any_term`), optionally
+    restricted to `lender_ids` and to a minimum interest rate (pre-filter only,
+    the exact rate bounds are checked per lender by plan_allocations()). Returns
+    None if the API could not be read completely."""
     loans, seen = [], set()
     page = 0
     while True:
         page += 1
-        params = [
-            ("minRemainingTermInDays", str(INVEST_MIN_REMAINING_TERM_IN_DAYS)),
-            ("maxRemainingTermInDays", str(INVEST_MAX_REMAINING_TERM_IN_DAYS)),
-            ("regulationStatus", regulation_status),
-            ("page", str(page)),
-        ]
+        params = [("regulationStatus", regulation_status), ("page", str(page))]
+        if not any_term:
+            params += [
+                ("minRemainingTermInDays", str(INVEST_MIN_REMAINING_TERM_IN_DAYS)),
+                ("maxRemainingTermInDays", str(INVEST_MAX_REMAINING_TERM_IN_DAYS)),
+            ]
         if min_interest_rate:
             params.append(("minInterestRate", f"{min_interest_rate:g}"))
         params += [("lenders[]", lender_id) for lender_id in lender_ids or []]
@@ -204,13 +206,13 @@ def _sheet_name_for_lender(lender: dict, sheet_names: list) -> str | None:
     return match_name(lender.get("displayName"), sheet_names, partial=False)
 
 
-def _scan_lenders() -> tuple | None:
+def _scan_lenders(any_term: bool = False) -> tuple | None:
     """Lists the whole marketplace (both regulation statuses) and returns
     (catalog, loans), `catalog` being {lender uuid: lender fields + the
     regulation statuses it was seen with}. None if a listing failed."""
     catalog, all_loans = {}, []
     for regulation_status in INVEST_REGULATION_STATUSES:
-        loans = fetch_marketplace_loans(regulation_status)
+        loans = fetch_marketplace_loans(regulation_status, any_term=any_term)
         if loans is None:
             return None
         all_loans.extend(loans)
@@ -226,7 +228,9 @@ def _scan_lenders() -> tuple | None:
     return catalog, all_loans
 
 
-def search_lender_loans(sheet_names: list, search_state: dict, min_rates: dict | None = None) -> tuple:
+def search_lender_loans(
+    sheet_names: list, search_state: dict, min_rates: dict | None = None, any_term: bool = False,
+) -> tuple:
     """Finds the loans of the lenders named in the "config robots" sheet,
     whatever their regulation status. Returns (loans_by_name, found, complete):
     `loans_by_name` {sheet name: [loans]} (`min_rates` {sheet name: "Taux min"}
@@ -259,7 +263,7 @@ def search_lender_loans(sheet_names: list, search_state: dict, min_rates: dict |
     scan_failed = False
     if unknown and scan_due:
         log.info("Lender(s) %s unknown yet - scanning the whole Lendermarket marketplace.", unknown)
-        scan = _scan_lenders()
+        scan = _scan_lenders(any_term)
         if scan is None:
             scan_failed = True
         else:
@@ -281,7 +285,7 @@ def search_lender_loans(sheet_names: list, search_state: dict, min_rates: dict |
             for regulation_status in INVEST_REGULATION_STATUSES:
                 groups.setdefault((regulation_status, rate), []).append(lender_id)
         for (regulation_status, rate), ids in groups.items():
-            fetched = fetch_marketplace_loans(regulation_status, ids, rate)
+            fetched = fetch_marketplace_loans(regulation_status, ids, rate, any_term)
             if fetched is None:
                 complete = False
             else:
@@ -592,6 +596,19 @@ def _term_days(loan: dict | None) -> float | None:
     return days if days > 0 else None
 
 
+def _loan_offer(loan: dict) -> tuple:
+    """(amount still investable, interest rate) of a marketplace loan."""
+    try:
+        available = float(loan.get("investableAmount") or loan.get("loanAmount") or 0)
+    except (TypeError, ValueError):
+        available = 0.0
+    try:
+        rate = float(loan.get("interestRate"))
+    except (TypeError, ValueError):
+        rate = None
+    return available, rate
+
+
 def attempt_investment(session: requests.Session, loan_uuid: str, amount: float) -> tuple[bool, str | None, float]:
     """Real invest submission call - `POST claims/v1/investor/createInvestment`,
     see module docstring/repo memory ("2026-07-24 ... createInvestment") for
@@ -781,15 +798,11 @@ def invest_selected_lenders(
                 loan_uuid = loan.get("uuid")
                 if not loan_uuid:
                     continue
-                try:
-                    available = float(loan.get("investableAmount") or loan.get("loanAmount") or 0)
-                except (TypeError, ValueError):
-                    available = 0.0
-                try:
-                    rate = float(loan.get("interestRate"))
-                except (TypeError, ValueError):
-                    rate = None
-                candidates.append(Candidate(loan_uuid, sheet_name, available, rate))
+                available, rate = _loan_offer(loan)
+                days = _term_days(loan)
+                if config.loans[sheet_name].term_rejection_reason(months_from_days(days)) is not None:
+                    continue
+                candidates.append(Candidate(loan_uuid, sheet_name, available, rate, days))
                 loan_lookup[loan_uuid] = (sheet_name, rate)
                 loan_raw[loan_uuid] = loan
 

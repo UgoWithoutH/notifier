@@ -328,11 +328,12 @@ def fetch_lenders(session: requests.Session) -> list:
     return (r.json() or {}).get("items") or []
 
 
-def fetch_primary_notes(session: requests.Session, headers: dict, company_ids: list) -> list | None:
+def fetch_primary_notes(session: requests.Session, headers: dict, company_ids: list,
+                        max_pages: int = MAX_LISTING_PAGES) -> list | None:
     """Primary-market loan Notes of the given lending companies (all pages,
     best rate first). None if the listing could not be read completely."""
     notes = []
-    for page in range(1, MAX_LISTING_PAGES + 1):
+    for page in range(1, max_pages + 1):
         body = {
             "pledgeTypeGroups": None, "countries": None, "lenderCompanies": company_ids, "lenderGroups": None,
             "minLendingCompanyRiskScore": None, "maxLendingCompanyRiskScore": None, "lateLoanExposure": None,
@@ -351,7 +352,7 @@ def fetch_primary_notes(session: requests.Session, headers: dict, company_ids: l
         notes += [n for n in data.get("items") or [] if n.get("assetType", "loans") == "loans"]
         if not (data.get("pagination") or {}).get("hasNextPage"):
             return notes
-    log.warning("Mintos primary listing truncated after %d pages.", MAX_LISTING_PAGES)
+    log.warning("Mintos primary listing truncated after %d pages.", max_pages)
     return notes
 
 
@@ -518,7 +519,7 @@ def invest_primary_notes(session: requests.Session, balance: float, config: Plat
                 if available <= 0:
                     continue
                 rate = _to_float(note.get("interestRate"))
-                candidates.append(Candidate(isin, name, available, rate))
+                candidates.append(Candidate(isin, name, available, rate, note_remaining_days(note, today)))
                 lookup[isin] = (name, rate)
                 raw[isin] = note
             log.info("%s: %d primary note(s), %d rejected by the sheet rules.", name, len(notes), rejected)

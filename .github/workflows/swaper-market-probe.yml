@@ -1,0 +1,115 @@
+name: Swaper Market Probe
+
+# Records the loans offered on the market for the "config robots" page (monitors/market_probe.py).
+# Triggered by its own cron-job.org job; separate from the bot so it never slows it down.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: swaper-market-probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Install Xvfb (virtual display for a non-headless Chrome)
+        run: |
+          sudo apt-get install -y xvfb || (sudo apt-get update || true; sudo apt-get install -y xvfb)
+          google-chrome --version
+
+      - name: Restore probe state
+        uses: actions/cache/restore@v6
+        with:
+          path: monitors/swaper_probe_state.json
+          key: swaper-market-probe-${{ github.run_id }}
+          restore-keys: |
+            swaper-market-probe-
+
+      # Session and Chrome profile shared with the bot: reused while valid, saved again after a login.
+      - name: Restore shared session
+        uses: actions/cache/restore@v6
+        with:
+          path: monitors/swaper_storage_state.json.gpg
+          key: swaper-shared-session-${{ github.run_id }}-probe
+          restore-keys: |
+            swaper-shared-session-
+
+      - name: Restore encrypted Chrome profile
+        uses: actions/cache/restore@v6
+        with:
+          path: chrome-profile-swaper.tar.gz.gpg
+          key: chrome-profile-swaper-${{ github.run_id }}-probe
+          restore-keys: |
+            chrome-profile-swaper-
+
+      - name: Decrypt session and Chrome profile
+        env:
+          CHROME_PROFILE_KEY: ${{ secrets.CHROME_PROFILE_KEY }}
+        run: |
+          bash scripts/session_file_cache.sh restore monitors/swaper_storage_state.json
+          bash scripts/chrome_profile_cache.sh restore swaper
+
+      - name: Probe the market
+        id: probe
+        env:
+          SWAPER_EMAIL: ${{ secrets.SWAPER_EMAIL }}
+          SWAPER_PASSWORD: ${{ secrets.SWAPER_PASSWORD }}
+          SWAPER_TOTP_SECRET: ${{ secrets.SWAPER_TOTP_SECRET }}
+          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+          GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
+        run: xvfb-run -a --server-args="-screen 0 1920x1080x24" python -m monitors.market_probe swaper
+
+      - name: Encrypt session
+        id: session
+        if: always()
+        env:
+          CHROME_PROFILE_KEY: ${{ secrets.CHROME_PROFILE_KEY }}
+        run: bash scripts/session_file_cache.sh save monitors/swaper_storage_state.json
+
+      - name: Save shared session
+        if: always() && steps.session.outputs.changed == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: monitors/swaper_storage_state.json.gpg
+          key: swaper-shared-session-${{ github.run_id }}-probe-${{ github.run_attempt }}
+
+      # Only when the probe logged in. Emptied after a failed login.
+      - name: Encrypt Chrome profile
+        if: ${{ !cancelled() && steps.probe.outputs.login }}
+        env:
+          CHROME_PROFILE_KEY: ${{ secrets.CHROME_PROFILE_KEY }}
+          LOGIN_OUTCOME: ${{ steps.probe.outputs.login }}
+        run: bash scripts/chrome_profile_cache.sh save swaper
+
+      - name: Save encrypted Chrome profile
+        if: ${{ !cancelled() && steps.probe.outputs.login }}
+        uses: actions/cache/save@v6
+        with:
+          path: chrome-profile-swaper.tar.gz.gpg
+          key: chrome-profile-swaper-${{ github.run_id }}-probe-${{ github.run_attempt }}
+
+      - name: Save probe state
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: monitors/swaper_probe_state.json
+          key: swaper-market-probe-${{ github.run_id }}

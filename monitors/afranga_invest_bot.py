@@ -6,8 +6,8 @@ secondaire" (+ rate / remaining months / discount-premium bounds) the
 secondary market. "Répartition équivalente" only applies to the primary
 market. Caps (per country / per loan, in % of balance + invested) apply to both.
 
-Order of a run: secondary market first (most discounted listing first, then
-shortest remaining term), then whatever budget is left on the primary market.
+Order of a run: secondary market first (priority loan first, then most discounted
+listing, then shortest remaining term), then whatever budget is left on the primary market.
 
 Endpoints (found 2026-10-07 by reading the pages' own JS, all JSON):
     GET  /profile/invest-sm/api/rows   secondary listings, Laravel-style filters
@@ -63,7 +63,9 @@ from shared.cron_schedule import apply_startup_jitter, ensure_schedule_interval
 from shared.google_sheet import get_geo_platform_snapshot
 from shared.missing_loans import TRANSIENT_GRACE_SECONDS, report_missing_loans
 from shared.notifier import send_afranga_invest_summary_email
-from shared.robot_config import Candidate, begin_run, build_tracker, get_platform_config, plan_allocations
+from shared.robot_config import (
+    DAYS_PER_MONTH, Candidate, begin_run, build_tracker, get_platform_config, plan_allocations,
+)
 from shared.session_cache import get_or_refresh_session
 from shared.state import load_state, save_state
 
@@ -215,10 +217,11 @@ class Line:
 
 
 def plan_secondary(rows: list, tracker, budget: float) -> list:
-    """Most discounted first (most negative premium), then shortest remaining
-    term. A listing under SECONDARY_MIN_LEFT (or `full_exit_only`) is bought in
-    full only; otherwise the purchase must be >= SECONDARY_MIN_LEFT and may not
-    leave less than SECONDARY_MIN_LEFT behind."""
+    """Highest priority loan first, then most discounted (most negative
+    premium), then shortest remaining term. A listing under SECONDARY_MIN_LEFT
+    (or `full_exit_only`) is bought in full only; otherwise the purchase must
+    be >= SECONDARY_MIN_LEFT and may not leave less than SECONDARY_MIN_LEFT
+    behind."""
     config = tracker.config
     candidates = []
     for row in rows:
@@ -230,7 +233,7 @@ def plan_secondary(rows: list, tracker, budget: float) -> list:
         if loan.secondary_rejection_reason(rate, row.get("premium"), months) is not None:
             continue
         candidates.append((row, loan, row.get("premium") or 0.0, months if months is not None else inf))
-    candidates.sort(key=lambda item: (item[2], item[3]))
+    candidates.sort(key=lambda item: (item[1].priority_rank, item[2], item[3]))
 
     plan, remaining = [], budget
     spent_loan: dict = {}
@@ -279,7 +282,13 @@ def plan_primary(rows: list, tracker, budget: float) -> list:
         loan = tracker.config.find_loan((row.get("originator") or {}).get("name"))
         if loan is None:
             continue
-        candidates.append(Candidate(row["loan_id"], loan.name, float(row["max_principal"]), _number(row.get("interest_rate"))))
+        months = _number(row.get("remaining_term") or row.get("term"))
+        if loan.term_rejection_reason(months) is not None:
+            continue
+        candidates.append(Candidate(
+            row["loan_id"], loan.name, float(row["max_principal"]), _number(row.get("interest_rate")),
+            months * DAYS_PER_MONTH if months is not None else None,
+        ))
         by_id[row["loan_id"]] = row
     allocations = plan_allocations(candidates, tracker, budget, MIN_INVESTMENT_AMOUNT)
     plan = []
@@ -295,6 +304,9 @@ def _secondary_enough(tracker, budget: float, excluded: set):
     """Stop condition of the secondary listing: the budget is fully placed and
     every listing tied with the worst premium of the plan has been read."""
     def enough(rows: list) -> bool:
+        # With several priority levels, a priority loan may sit at any premium: read everything.
+        if len({loan.priority_rank for loan in tracker.config.loans.values() if loan.secondary_active}) > 1:
+            return False
         premiums = [row.get("premium") or 0.0 for row in rows]
         if premiums != sorted(premiums):
             return False  # server order not honoured: read everything

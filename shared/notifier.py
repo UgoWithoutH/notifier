@@ -48,8 +48,11 @@ def _robot_config_lines(config) -> list:
         ]
         if loan.equal_split:
             parts.append("répartition équivalente")
-        if loan.secondary_active:
+        if getattr(loan, "priority", None) is not None:
+            parts.append(f"priorité {loan.priority:g}")
+        if loan.secondary_active or loan.min_months is not None or loan.max_months is not None:
             parts.append(f"durée restante {_fmt_bounds(loan.min_months, loan.max_months, ' mois')}")
+        if loan.secondary_active:
             parts.append(f"décote/prime {_fmt_bounds(loan.min_premium, loan.max_premium, '%')}")
         country = f" ({loan.country})" if loan.country else ""
         lines.append(f"- {loan.name}{country} [{markets}] : " + " | ".join(parts))

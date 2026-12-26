@@ -20,7 +20,13 @@ suivante) :
 - Montant min / max par investissement : bornes d'un investissement dans
   un prêt.
 - Répartition équivalente entre les prêts si possible : "x" = le budget
-  est réparti à parts égales entre les prêts disponibles du run.
+  est réparti à parts égales entre les prêts disponibles du run (de même
+  durée restante en jours : les plus courts sont toujours servis d'abord).
+- Priorité (colonne facultative, ligne de chaque loan) : 1 = servi en
+  premier, puis 2, etc. Un loan prioritaire est rempli (jusqu'à ses
+  plafonds) avant le suivant, même si ce dernier est plus loin de sa cible.
+  Même numéro = départage par l'écart à la cible (% max du solde par loan).
+  Vide = après tous les loans numérotés (tous vides = seul l'écart compte).
 - Actif marché secondaire : "x" = le robot peut acheter ce loan sur le marché
   secondaire (colonnes optionnelles ci-dessous, ignorées sur le marché primaire).
   Si aucun loan de la plateforme n'est actif (primaire ou secondaire), le
@@ -38,6 +44,10 @@ suivante) :
   avec une erreur.
   cron-job.org ne sait exprimer exactement que : diviseurs de 60 min, heures
   entières divisant 24, jours entiers ; le reste est arrondi au plus proche.
+- Temps planification sonde marché (colonne facultative, ligne de la
+  PLATEFORME, même format) : intervalle entre deux sondes du marché
+  (monitors/market_probe.py, workflow séparé du robot). Vide = pas de sonde.
+  C'est la web app (Apps Script) qui l'applique au job cron-job.org de la sonde.
 - Temps attente avant démarrage borne inférieure / supérieure (colonnes
   facultatives, ligne de la PLATEFORME, même format) : le robot attend une
   durée aléatoire (jitter) entre ces deux bornes avant de démarrer (0min =
@@ -67,7 +77,10 @@ suivante) :
 import logging
 import re
 import unicodedata
+from calendar import monthrange
 from dataclasses import dataclass, field
+from datetime import date, timedelta
+from itertools import groupby
 from math import floor, inf
 from pathlib import Path
 
@@ -85,6 +98,8 @@ from shared.state import load_state
 log = logging.getLogger(__name__)
 
 CONFIG_SHEET_NAME = "config robots"
+
+DAYS_PER_MONTH = 30.4375
 
 # Lignes qui ouvrent un nouveau bloc (autres plateformes/sections) et donc
 # terminent le bloc de la plateforme courante - un loan ne porte jamais l'un
@@ -119,6 +134,7 @@ _OPTIONAL_COLUMN_PREFIXES = {
     "keep_uninvested": "garder non investi",
     "include_extendable": "inclure prets extensibles",
     "early_buyback": "early buyback",
+    "priority": "priorite",
     "run_start": "plage horaire debut",
     "run_end": "plage horaire fin",
 }
@@ -136,6 +152,8 @@ def _schedule_column_key(normalized_header: str) -> str | None:
         return None
     if not normalized_header.startswith("temps plan"):
         return None
+    if "sonde" in normalized_header:
+        return "schedule_probe"
     if "insuf" in normalized_header:
         return "schedule_insufficient"
     if "suf" in normalized_header:
@@ -207,6 +225,29 @@ def format_cap(pct, amount) -> str | None:
     return None
 
 
+def add_months(day: date, months: float) -> date:
+    total = day.year * 12 + day.month - 1 + int(months)
+    year, month = divmod(total, 12)
+    month += 1
+    return date(year, month, min(day.day, monthrange(year, month)[1]))
+
+
+def months_from_days(days: float | None, today: date | None = None) -> float | None:
+    """Durée en mois calendaires d'un prêt à `days` jours de son échéance
+    (un prêt qui finit dans exactement 6 mois vaut 6, pas 6,05)."""
+    if days is None:
+        return None
+    today = today or date.today()
+    end = today + timedelta(days=round(days))
+    if end <= today:
+        return 0.0
+    whole = max(0, int(days / DAYS_PER_MONTH) - 1)
+    while add_months(today, whole + 1) <= end:
+        whole += 1
+    start = add_months(today, whole)
+    return whole + (end - start).days / (add_months(today, whole + 1) - start).days
+
+
 @dataclass
 class LoanConfig:
     name: str
@@ -226,6 +267,11 @@ class LoanConfig:
     include_extendable: bool = True
     early_buyback: bool = False
     max_loan_amount: float | None = None
+    priority: float | None = None
+
+    @property
+    def priority_rank(self) -> float:
+        return inf if self.priority is None else self.priority
 
     @property
     def has_cap(self) -> bool:
@@ -267,6 +313,18 @@ class LoanConfig:
                 return f"taux {rate}% > taux max {self.max_rate}%"
         return None
 
+    def term_rejection_reason(self, months) -> str | None:
+        """None si la durée restante `months` respecte "Durée restante min / max"."""
+        if self.min_months is None and self.max_months is None:
+            return None
+        if months is None:
+            return "durée restante inconnue"
+        if self.min_months is not None and months < self.min_months:
+            return f"durée restante {months:.2f} mois < min {self.min_months:g}"
+        if self.max_months is not None and months > self.max_months:
+            return f"durée restante {months:.2f} mois > max {self.max_months:g}"
+        return None
+
 
 @dataclass
 class PlatformConfig:
@@ -280,6 +338,7 @@ class PlatformConfig:
     keep_uninvested: float = 0.0
     country_max_amount: float | None = None
     run_window: tuple | None = None
+    probe_minutes: int | None = None
 
     def country_cap_label(self) -> str | None:
         return format_cap(self.country_max_pct, self.country_max_amount)
@@ -406,6 +465,7 @@ def get_platform_config(platform: str) -> PlatformConfig:
         ("schedule_sufficient", "schedule_sufficient_minutes"),
         ("startup_wait_min", "startup_wait_min_minutes"),
         ("startup_wait_max", "startup_wait_max_minutes"),
+        ("schedule_probe", "probe_minutes"),
     ):
         raw = cell(grid[platform_idx], key)
         minutes = parse_duration_minutes(raw, allow_zero=key.startswith("startup_wait"))
@@ -433,7 +493,13 @@ def get_platform_config(platform: str) -> PlatformConfig:
         if _norm(name) in _BLOCK_BOUNDARY_NAMES:
             break
         loan_cap, loan_cap_is_amount = _parse_cap(cell(row, "loan_pct"))
+        priority_raw = cell(row, "priority")
+        priority = _parse_number(priority_raw)
+        if priority_raw and (priority is None or priority < 1):
+            log.warning("Config robot %s : priorité '%s' de %s invalide (1, 2, 3...), ignorée.", platform, priority_raw, name)
+            priority = None
         config.loans[name] = LoanConfig(
+            priority=priority,
             name=name,
             country=cell(row, "country") or None,
             active=cell(row, "active").lower() == "x",
@@ -671,6 +737,11 @@ class Candidate:
     loan_name: str
     available: float
     rate: float | None
+    days: float | None = None  # durée restante, pour servir les plus courts d'abord
+
+
+def _term_key(days: float | None) -> float:
+    return inf if days is None else round(days)
 
 
 def _floor2(value: float) -> float:
@@ -805,24 +876,31 @@ def _level_budget(loans: list, budget: float, country_room) -> dict:
 def plan_allocations(candidates: list, tracker: CapTracker, budget: float, default_min_amount: float,
                      min_remaining: float = 0.0) -> dict:
     """Répartit `budget` entre les prêts candidats (dans l'ordre du listing)
-    et retourne {id: montant}.
+    et retourne {id: montant}, dans l'ordre d'achat.
 
     Un prêt est écarté si son loan est inactif, hors bornes de taux, ou si les
-    plafonds par pays / par loan sont atteints. Le montant d'un prêt est borné
-    par sa disponibilité, le montant max configuré et la place restante sous
-    les plafonds, et doit être >= au montant min configuré (à défaut
+    plafonds par pays / par loan sont atteints (les bornes de durée sont
+    filtrées par l'appelant). Le montant d'un prêt est borné par sa
+    disponibilité, le montant max configuré et la place restante sous les
+    plafonds, et doit être >= au montant min configuré (à défaut
     `default_min_amount`).
 
-    Les loans ayant un plafond (% max du solde par loan) sont servis en
-    premier, par priorité à l'écart le plus grand entre leur plafond et leur
-    taux réel (voir `_level_budget`) : le budget est réparti entre loans pour
+    Les loans sont servis par "Priorité" croissante (sans priorité en
+    dernier) : un niveau reçoit tout ce qu'il peut prendre avant le suivant.
+    À priorité égale, les loans ayant un plafond (% max du solde par loan)
+    sont servis en premier, selon l'écart entre leur plafond et leur taux
+    réel (voir `_level_budget`) : le budget est réparti entre loans pour
     égaliser ces écarts, sans tout investir dans le plus éloigné. Un loan sans
     prêt disponible dans le run n'y participe pas : le budget va aux autres.
-    Le montant attribué à un loan est ensuite réparti sur ses prêts (à parts
-    égales si "répartition équivalente", sinon séquentiellement). Les loans
-    sans plafond sont servis après avec le solde restant : "répartition
-    équivalente" d'abord à parts égales, puis les autres séquentiellement
-    (le premier prêt prend le maximum possible, puis le suivant, etc.).
+    Les loans sans plafond sont servis après avec le solde restant :
+    "répartition équivalente" d'abord, puis les autres séquentiellement.
+
+    Au sein d'un loan (et entre loans sans plafond), les prêts à la durée la
+    plus courte (au jour près) passent d'abord ; "répartition
+    équivalente" partage à parts égales entre prêts de même durée, sinon le
+    premier prend le maximum possible, puis le suivant, etc. Si le reste
+    passait sous le minimum du prêt suivant, l'achat plus court est réduit
+    d'autant pour que tout soit placé.
 
     `min_remaining` > 0 (ex. Swaper) : la plateforme refuse un achat qui laisse
     sur le prêt un reliquat non nul inférieur à ce montant. Un achat qui le
@@ -843,7 +921,7 @@ def plan_allocations(candidates: list, tracker: CapTracker, budget: float, defau
             candidate.available, max_amount,
             tracker.loan_room(candidate.loan_name), tracker.country_room(country),
         )
-        item = (candidate.id, cap, min_amount, candidate.loan_name, country)
+        item = (candidate.id, cap, min_amount, candidate.loan_name, country, _term_key(candidate.days))
         if tracker.loan_cap_amount(candidate.loan_name) is not None:
             capped_items.setdefault(candidate.loan_name, []).append(item)
         else:
@@ -856,7 +934,7 @@ def plan_allocations(candidates: list, tracker: CapTracker, budget: float, defau
 
     def commit(item, amount):
         nonlocal remaining
-        loan_id, _cap, min_amount, loan_name, country = item
+        loan_id, _cap, min_amount, loan_name, country, _term = item
         amount = min(
             amount, remaining,
             tracker.loan_room(loan_name, spent_loan.get(loan_name, 0.0)),
@@ -880,39 +958,82 @@ def plan_allocations(candidates: list, tracker: CapTracker, budget: float, defau
         if country:
             spent_country[country] = spent_country.get(country, 0.0) + amount
 
-    levelled = []
+    levelled_by_rank: dict = {}
     for name, items in capped_items.items():
         capacity = min(
-            sum(item[1] for item in items),
+            # Un reste de prêt sous le minimum ne peut pas être acheté : ne rien lui réserver.
+            sum(item[1] for item in items if item[1] >= item[2]),
             tracker.loan_cap_amount(name) - tracker.loan_invested.get(name, 0.0),
         )
         if capacity > 0:
-            levelled.append((
+            levelled_by_rank.setdefault(config.loans[name].priority_rank, []).append((
                 name, tracker.loan_cap_amount(name) - tracker.loan_invested.get(name, 0.0),
                 capacity, items[0][2], items[0][4],
             ))
-    for name, amount in _level_budget(levelled, remaining, tracker.country_room).items():
-        items = [item for item in capped_items[name] if item[1] > 0]
-        if config.loans[name].equal_split:
-            shares = _split_equally(amount, [(i[0], i[1], i[2]) for i in items])
-            for item in items:
+
+    def fill(items, amount, equal_split):
+        """Place jusqu'à `amount` sur `items`, les durées les plus courtes d'abord."""
+        items = sorted((item for item in items if item[1] > 0), key=lambda item: item[5])
+        groups = (
+            [list(group) for _term, group in groupby(items, key=lambda item: item[5])]
+            if equal_split else [[item] for item in items]
+        )
+        placed_before = sum(plan.values())
+        for index, group in enumerate(groups):
+            left = amount - (sum(plan.values()) - placed_before)
+            # Ce que les prêts plus longs devront prendre ne doit pas passer sous leur minimum.
+            later = [item[2] for longer in groups[index + 1:] for item in longer if item[1] >= item[2]]
+            if later:
+                reserve = min(later)
+                if 0.005 < left - sum(item[1] for item in group) < reserve and left - reserve >= min(i[2] for i in group):
+                    left -= reserve
+            if not equal_split:
+                commit(group[0], min(group[0][1], left))
+                continue
+            shares = _split_equally(left, [(i[0], i[1], i[2]) for i in group])
+            for item in group:
                 if item[0] in shares:
                     commit(item, shares[item[0]])
+
+    def of_rank(items, rank):
+        return [item for item in items if config.loans[item[3]].priority_rank == rank]
+
+    ranks = sorted({
+        config.loans[item[3]].priority_rank
+        for items in (*capped_items.values(), equal_items, greedy_items) for item in items
+    })
+    for rank in ranks:
+        shares = _level_budget(
+            levelled_by_rank.get(rank, []), remaining,
+            lambda country: tracker.country_room(country, spent_country.get(country, 0.0)),
+        )
+        for name, amount in shares.items():
+            fill(capped_items[name], amount, config.loans[name].equal_split)
+        fill(of_rank(equal_items, rank), remaining, True)
+        fill(of_rank(greedy_items, rank), remaining, False)
+
+    # Reliquat (montants min, plafonds partagés) : complète les achats prévus plutôt que de le laisser dormir.
+    items_by_id = {
+        item[0]: item for items in (*capped_items.values(), equal_items, greedy_items) for item in items
+    }
+    for loan_id in plan:
+        _id, cap, _min, loan_name, country, _term = items_by_id[loan_id]
+        amount = plan[loan_id] + _floor2(min(
+            remaining, cap - plan[loan_id],
+            tracker.loan_room(loan_name, spent_loan.get(loan_name, 0.0)),
+            tracker.country_room(country, spent_country.get(country, 0.0)),
+        ))
+        available = available_by_id[loan_id]
+        if min_remaining > 0 and 0 < available - amount < min_remaining - 1e-9:
+            amount = _floor2(available - min_remaining)
+        extra = round(amount - plan[loan_id], 2)
+        if extra <= 0:
             continue
-        left = amount
-        for item in items:
-            commit(item, min(item[1], left))
-            left = amount - sum(plan.get(i[0], 0.0) for i in items)
-
-    if equal_items:
-        shares = _split_equally(remaining, [(i[0], i[1], i[2]) for i in equal_items])
-        for item in equal_items:
-            if item[0] in shares:
-                commit(item, shares[item[0]])
-
-    for item in greedy_items:
-        if item[1] > 0:
-            commit(item, item[1])
+        plan[loan_id] = round(amount, 2)
+        remaining -= extra
+        spent_loan[loan_name] = spent_loan.get(loan_name, 0.0) + extra
+        if country:
+            spent_country[country] = spent_country.get(country, 0.0) + extra
 
     return plan
 

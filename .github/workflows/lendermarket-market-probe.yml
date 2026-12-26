@@ -1,0 +1,54 @@
+name: Lendermarket Market Probe
+
+# Records the loans offered on the market for the "config robots" page (monitors/market_probe.py).
+# Triggered by its own cron-job.org job; separate from the bot so it never slows it down.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lendermarket-market-probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Restore probe state
+        uses: actions/cache/restore@v6
+        with:
+          path: monitors/lendermarket_probe_state.json
+          key: lendermarket-market-probe-${{ github.run_id }}
+          restore-keys: |
+            lendermarket-market-probe-
+
+      # Public listing API: no session needed.
+      - name: Probe the market
+        env:
+          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+          GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
+        run: python -m monitors.market_probe lendermarket
+
+      - name: Save probe state
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: monitors/lendermarket_probe_state.json
+          key: lendermarket-market-probe-${{ github.run_id }}
