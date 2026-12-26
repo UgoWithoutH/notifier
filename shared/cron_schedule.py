@@ -216,7 +216,9 @@ def _build_schedule(interval: int, window: tuple | None = None) -> dict:
     always sent so leaving a pattern restores the others to 'every' (-1).
     With a daily run `window`, only its hours are scheduled (the run itself
     skips the minutes outside it); a daily-or-slower schedule fires at the
-    window start instead of DAILY_HOUR."""
+    window start instead of DAILY_HOUR.
+    The web app redoes this computation when the window is changed there
+    (ConfigRobotsCron.js): keep both identical."""
     hours_in_window = window_hours(window) if window else []
     if len(hours_in_window) == 24:
         window, hours_in_window = None, []
