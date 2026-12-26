@@ -65,6 +65,9 @@ class SwaperLoginOutputTest(unittest.TestCase):
     def test_maintenance_leaves_the_profile_as_it_is(self):
         self.assertEqual(self._written(swaper.SwaperMaintenanceMode("maintenance")), "")
 
+    def test_network_error_leaves_the_profile_as_it_is(self):
+        self.assertEqual(self._written(RuntimeError("Page.goto: net::ERR_CERT_VERIFIER_CHANGED at x")), "")
+
 
 class SwaperCookieRestoreTest(unittest.TestCase):
     def test_the_saved_file_does_not_overwrite_the_profile_cookies(self):
@@ -94,6 +97,19 @@ class SwaperLoginRetryTest(unittest.TestCase):
         self.assertTrue(domain.search("swaper.com"))
         self.assertTrue(domain.search(".swaper.com"))
         self.assertFalse(domain.search(".google.com"))
+
+
+class SwaperGotoTest(unittest.TestCase):
+    def test_only_network_errors_are_retried(self):
+        page = mock.MagicMock()
+        with mock.patch.object(swaper, "human_pause"):
+            page.goto.side_effect = [swaper.PlaywrightError("net::ERR_CERT_VERIFIER_CHANGED"), None]
+            swaper.goto(page, "x")
+            self.assertEqual(page.goto.call_count, 2)
+            page.goto.side_effect = swaper.PlaywrightError("Target closed")
+            with self.assertRaises(swaper.PlaywrightError):
+                swaper.goto(page, "x")
+        self.assertEqual(page.goto.call_count, 3)
 
 
 class SwaperEmailTest(unittest.TestCase):

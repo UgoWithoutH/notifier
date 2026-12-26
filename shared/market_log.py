@@ -46,6 +46,15 @@ def _today() -> date:
     return datetime.now(ZoneInfo("Europe/Paris")).date()
 
 
+def _keep_largest(offers: dict, offer_id: str, offer: list) -> None:
+    """Garde le plus grand montant vu, mais la première tranche et le premier
+    taux du jour : la ligne déjà écrite dans l'onglet n'est jamais réduite, un
+    prêt qui change de ligne y serait compté deux fois."""
+    known = offers.setdefault(offer_id, offer)
+    if offer[0] > known[0]:
+        offers[offer_id] = [offer[0], *known[1:]]
+
+
 class MarketLog:
     def __init__(self):
         self._seen: dict = {}
@@ -55,9 +64,7 @@ class MarketLog:
         if offer_id is None or not amount or amount <= 0:
             return
         offers = self._seen.setdefault(f"{market}|{loan}", {})
-        known = offers.get(str(offer_id))
-        if known is None or amount > known[0]:
-            offers[str(offer_id)] = [amount, duration_tranche(days), "" if rate is None else floor(rate + 1e-9)]
+        _keep_largest(offers, str(offer_id), [amount, duration_tranche(days), "" if rate is None else floor(rate + 1e-9)])
 
     def day_rows(self, state: dict) -> list:
         """Fusionne les prêts enregistrés dans `state` (conservé d'un run à
@@ -69,8 +76,7 @@ class MarketLog:
         for key, offers in self._seen.items():
             day = state["offers"].setdefault(key, {})
             for offer_id, offer in offers.items():
-                if offer_id not in day or offer[0] > day[offer_id][0]:
-                    day[offer_id] = offer
+                _keep_largest(day, offer_id, offer)
         self._seen = {}
 
         totals: dict = {}

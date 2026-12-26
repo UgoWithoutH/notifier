@@ -253,7 +253,7 @@ from pathlib import Path
 
 import pyotp
 from dotenv import load_dotenv
-from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
+from playwright.sync_api import sync_playwright, Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
 
 from shared.notifier import send_swaper_investment_summary_email
 from shared.state import load_state, save_state
@@ -313,6 +313,7 @@ LOGIN_ATTEMPTS = 3
 # incorrect": kept at 2 so a genuinely wrong password only costs one extra
 # attempt per run (account lock-out risk).
 LOGIN_CREDENTIALS_ATTEMPTS = 2
+GOTO_ATTEMPTS = 3
 
 
 class SwaperSessionExpired(RuntimeError):
@@ -523,6 +524,25 @@ def login(page) -> None:
         human_pause(*pause)
 
 
+def is_network_error(exc: Exception) -> bool:
+    """Chrome could not load the page at all: says nothing about the credentials or the profile."""
+    return "net::ERR_" in str(exc)
+
+
+def goto(page, url: str) -> None:
+    """page.goto(), retried on Chrome's transient network errors (real GitHub Actions failure, 2026-12-26:
+    net::ERR_CERT_VERIFIER_CHANGED, right after Chrome started)."""
+    for attempt in range(1, GOTO_ATTEMPTS + 1):
+        try:
+            page.goto(url, wait_until="domcontentloaded")
+            return
+        except PlaywrightError as exc:
+            if not is_network_error(exc) or attempt == GOTO_ATTEMPTS:
+                raise
+            log.warning("Could not load %s (attempt %d/%d), retrying: %s", url, attempt, GOTO_ATTEMPTS, exc)
+            human_pause(2.0, 4.0)
+
+
 def _login_attempt(page) -> None:
     """Single login attempt using the credentials (and TOTP secret, if 2FA is
     enabled) from env vars.
@@ -533,7 +553,7 @@ def _login_attempt(page) -> None:
     `<button>`), which loses its `disabled` class once both fields are filled.
     """
     log.info("Navigating to login page...")
-    page.goto(LOGIN_URL, wait_until="domcontentloaded")
+    goto(page, LOGIN_URL)
 
     # Dismiss the Cookiebot consent banner if it shows up.
     try:
@@ -659,8 +679,9 @@ def login_and_report(page) -> None:
         login(page)
     except SwaperMaintenanceMode:
         raise  # says nothing about the profile: leave the saved one as it is
-    except Exception:
-        set_login_output("failure")
+    except Exception as exc:
+        if not is_network_error(exc):
+            set_login_output("failure")
         raise
     set_login_output("success")
 
@@ -687,10 +708,10 @@ def _record_http_call(captured: list, method: str, url: str, request_headers: di
 
 
 @contextlib.contextmanager
-def _originator_filter(page, groups: list = None, page_size: int = None):
+def _originator_filter(page, groups: list = None, page_size: int = None, page_number: int = 1):
     """Rewrite every outgoing `POST /rest/public/loans` of the SPA so it
-    carries `"groups": [...]` and, with `page_size`, a bigger page (no-op when
-    neither is given). Kept active
+    carries `"groups": [...]` and, with `page_size`, asks for the page
+    `page_number` of that size (no-op when neither is given). Kept active
     while investing too: after each buy the SPA silently re-fetches the list
     with `groups: []`, which replaced the filtered rows by other originators'
     loans and made every remaining loan of the plan "not found" (live-verified
@@ -703,7 +724,7 @@ def _originator_filter(page, groups: list = None, page_size: int = None):
         if groups:
             body["groups"] = groups
         if page_size and "pageSize" in body:
-            body["pageSize"] = page_size
+            body.update(pageSize=page_size, page=page_number)
         route.continue_(post_data=json.dumps(body))
 
     if not groups and not page_size:
@@ -716,7 +737,9 @@ def _originator_filter(page, groups: list = None, page_size: int = None):
         page.unroute("**/rest/public/loans", _patch_body)
 
 
-def fetch_loans(page, captured_api_calls: list, groups: list = None, page_size: int = None) -> dict:
+def fetch_loans(
+    page, captured_api_calls: list, groups: list = None, page_size: int = None, page_number: int = 1,
+) -> dict:
     """Fetch the loans list by letting Swaper's own Angular SPA fire its
     REAL request (`page.goto()` to the loans page) - NOT a manually
     reconstructed fetch call (confirmed 2026-08-01, later same day: a
@@ -738,7 +761,7 @@ def fetch_loans(page, captured_api_calls: list, groups: list = None, page_size: 
     `captured_api_calls`, feeding the investment summary/diagnostics
     emails.
     """
-    with _originator_filter(page, groups, page_size):
+    with _originator_filter(page, groups, page_size, page_number):
         with page.expect_response(
             lambda r: r.url == LOANS_URL and r.request.method == "POST"
         ) as response_info:
