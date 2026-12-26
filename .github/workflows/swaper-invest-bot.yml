@@ -25,7 +25,7 @@ jobs:
   swaper:
     runs-on: ubuntu-22.04
     outputs:
-      login_failed: ${{ steps.report.outputs.login == 'failure' }}
+      login_failed: ${{ contains(fromJSON('["failure", "unreachable"]'), steps.report.outputs.login) }}
 
     steps: &swaper_steps
       - name: Checkout repository
@@ -187,7 +187,7 @@ jobs:
 
       # A failed login of the first attempt leaves the job green: swaper_retry takes over.
       - name: Fail the job unless swaper_retry takes over
-        if: steps.report.outcome == 'failure' && (github.job == 'swaper_retry' || steps.report.outputs.login != 'failure')
+        if: steps.report.outcome == 'failure' && (github.job == 'swaper_retry' || !contains(fromJSON('["failure", "unreachable"]'), steps.report.outputs.login))
         run: exit 1
 
   # Only after a failed login, hence before anything could be bought: Swaper refuses valid credentials from some

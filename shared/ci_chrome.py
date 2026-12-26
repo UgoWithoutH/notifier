@@ -20,7 +20,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import Error as PlaywrightError, sync_playwright
 
 from shared.browser_stealth import close_real_chrome, human_pause
 
@@ -34,6 +34,7 @@ CHROME_CANDIDATES = [
     "/usr/bin/google-chrome",
     "/usr/bin/google-chrome-stable",
 ]
+GOTO_ATTEMPTS = 3
 CHALLENGE_TITLES = ("un instant", "just a moment", "attention required", "performing")
 # Centre of the "Verify you are human" checkbox in the page's viewport (1280 px wide window).
 CHECKBOX_VIEWPORT_POS = (213, 337)
@@ -42,11 +43,31 @@ EVIDENCE_DIR = Path(__file__).resolve().parent.parent / "diversification"
 
 
 def set_login_output(outcome: str) -> None:
-    """Tells the workflow that Chrome was used and how the login ended: it then saves or empties the Chrome profile."""
+    """Tells the workflow that Chrome was used and how the login ended: it then saves the Chrome profile ("success"),
+    empties it ("failure") or keeps the saved one ("unreachable": the site was never loaded)."""
     path = os.environ.get("GITHUB_OUTPUT")
     if path:
         with open(path, "a", encoding="utf-8") as output:
             output.write(f"login={outcome}\n")
+
+
+def is_network_error(exc: Exception) -> bool:
+    """Chrome could not load the page at all: says nothing about the credentials or the profile."""
+    return "net::ERR_" in str(exc)
+
+
+def goto(page, url: str) -> None:
+    """page.goto(), retried on Chrome's transient network errors (real GitHub Actions failure, 2026-12-26:
+    net::ERR_CERT_VERIFIER_CHANGED, right after Chrome started)."""
+    for attempt in range(1, GOTO_ATTEMPTS + 1):
+        try:
+            page.goto(url, wait_until="domcontentloaded")
+            return
+        except PlaywrightError as exc:
+            if not is_network_error(exc) or attempt == GOTO_ATTEMPTS:
+                raise
+            log.warning("Could not load %s (attempt %d/%d), retrying: %s", url, attempt, GOTO_ATTEMPTS, exc)
+            human_pause(2.0, 4.0)
 
 
 def find_chrome() -> str:

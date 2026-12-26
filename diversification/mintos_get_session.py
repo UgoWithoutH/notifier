@@ -89,7 +89,7 @@ from pathlib import Path
 import pyotp
 import requests
 from dotenv import load_dotenv
-from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
+from playwright.sync_api import Error as PlaywrightError, sync_playwright, TimeoutError as PlaywrightTimeoutError
 
 load_dotenv()
 # Loaded before the project imports below: shared.google_sheet reads its settings at import time.
@@ -98,7 +98,9 @@ load_dotenv(Path(__file__).resolve().parent.parent / "to_ignore")
 from diversification.mintos_diversification import SESSION_STATE_FILE, fetch_account_summary
 from diversification.mintos_diversification import run as run_diversification
 from shared.browser_stealth import close_real_chrome, human_mouse_wander, human_pause, human_type
-from shared.ci_chrome import IN_CI, capture_evidence, chrome_ci_flags, find_chrome, set_login_output
+from shared.ci_chrome import (
+    IN_CI, capture_evidence, chrome_ci_flags, find_chrome, goto, is_network_error, set_login_output,
+)
 from shared.report_date import REPORT_DATE_ENV_VAR, get_report_date_list
 from shared.session_cache import get_or_refresh_session
 
@@ -263,7 +265,12 @@ def login_and_get_cookies() -> dict:
         page = context.new_page()
 
         log.info("Navigating to the Mintos login page...")
-        page.goto(LOGIN_URL, wait_until="domcontentloaded")
+        try:
+            goto(page, LOGIN_URL)
+        except PlaywrightError as exc:
+            if is_network_error(exc):
+                set_login_output("unreachable")
+            raise
         if "/login" in page.url:
             _dismiss_cookie_banner(page)
             human_mouse_wander(page)

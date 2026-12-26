@@ -344,11 +344,12 @@ def probe_swaper(config, state: dict) -> None:
     from playwright.sync_api import sync_playwright
 
     from monitors import swaper_invest_bot as bot
+    from shared.ci_chrome import goto
 
     problems = []
     with sync_playwright() as p, bot.open_swaper_page(p, bot.STORAGE_STATE_FILE) as page:
         try:
-            bot.goto(page, bot.LOANS_PAGE_URL)
+            goto(page, bot.LOANS_PAGE_URL)
             page.wait_for_timeout(5000)
             if "/login" in page.url:
                 with _logging_in(state):

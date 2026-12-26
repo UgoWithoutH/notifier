@@ -6,7 +6,9 @@ from pathlib import Path
 from unittest import mock
 
 from diversification import lande_get_session as lande
+from diversification import mintos_get_session as mintos
 from monitors import swaper_invest_bot as swaper
+from shared import ci_chrome
 
 
 class LoginOutputTest(unittest.TestCase):
@@ -65,8 +67,8 @@ class SwaperLoginOutputTest(unittest.TestCase):
     def test_maintenance_leaves_the_profile_as_it_is(self):
         self.assertEqual(self._written(swaper.SwaperMaintenanceMode("maintenance")), "")
 
-    def test_network_error_leaves_the_profile_as_it_is(self):
-        self.assertEqual(self._written(RuntimeError("Page.goto: net::ERR_CERT_VERIFIER_CHANGED at x")), "")
+    def test_network_error_is_not_a_refused_login(self):
+        self.assertEqual(self._written(RuntimeError("Page.goto: net::ERR_CERT_VERIFIER_CHANGED at x")), "login=unreachable")
 
 
 class SwaperCookieRestoreTest(unittest.TestCase):
@@ -99,16 +101,33 @@ class SwaperLoginRetryTest(unittest.TestCase):
         self.assertFalse(domain.search(".google.com"))
 
 
-class SwaperGotoTest(unittest.TestCase):
+class MintosLoginOutputTest(unittest.TestCase):
+    def _last_output(self, goto_error) -> str:
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "github_output"
+            output.touch()
+            with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}), mock.patch.multiple(
+                mintos, _ensure_real_chrome_running=mock.DEFAULT, sync_playwright=mock.DEFAULT,
+                goto=mock.Mock(side_effect=ci_chrome.PlaywrightError(goto_error)),
+            ), self.assertRaises(ci_chrome.PlaywrightError):
+                mintos.login_and_get_cookies()
+            return output.read_text(encoding="utf-8").splitlines()[-1]
+
+    def test_only_a_network_error_keeps_the_profile(self):
+        self.assertEqual(self._last_output("net::ERR_CONNECTION_RESET"), "login=unreachable")
+        self.assertEqual(self._last_output("Target closed"), "login=failure")
+
+
+class GotoTest(unittest.TestCase):
     def test_only_network_errors_are_retried(self):
         page = mock.MagicMock()
-        with mock.patch.object(swaper, "human_pause"):
-            page.goto.side_effect = [swaper.PlaywrightError("net::ERR_CERT_VERIFIER_CHANGED"), None]
-            swaper.goto(page, "x")
+        with mock.patch.object(ci_chrome, "human_pause"):
+            page.goto.side_effect = [ci_chrome.PlaywrightError("net::ERR_CERT_VERIFIER_CHANGED"), None]
+            ci_chrome.goto(page, "x")
             self.assertEqual(page.goto.call_count, 2)
-            page.goto.side_effect = swaper.PlaywrightError("Target closed")
-            with self.assertRaises(swaper.PlaywrightError):
-                swaper.goto(page, "x")
+            page.goto.side_effect = ci_chrome.PlaywrightError("Target closed")
+            with self.assertRaises(ci_chrome.PlaywrightError):
+                ci_chrome.goto(page, "x")
         self.assertEqual(page.goto.call_count, 3)
 
 
