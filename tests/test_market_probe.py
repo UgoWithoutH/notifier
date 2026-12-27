@@ -6,6 +6,7 @@ from unittest import mock
 os.environ.setdefault("GOOGLE_SHEET_ID", "x")
 os.environ.setdefault("GOOGLE_CREDENTIALS", "{}")
 
+from monitors import afranga_invest_bot as afranga
 from monitors import income_marketplace_invest_bot as income
 from monitors import market_probe as probe
 from monitors import swaper_invest_bot as swaper
@@ -49,6 +50,26 @@ class IncomePagesTest(unittest.TestCase):
     def test_a_page_that_always_fails_is_an_error(self):
         with self.assertRaises(RuntimeError):
             self._read(lambda number, logins: 500 if number == 5 else 200)
+
+
+class AfrangaPremiumTest(unittest.TestCase):
+    def test_a_secondary_loan_at_par_is_recorded_as_zero(self):
+        rows = [{"market_secondary_id": number, "originator": {"name": "a"}, "premium": premium, "max_principal": 10}
+                for number, premium in enumerate((0, -3))]
+        config = mock.Mock()
+        config.find_loan.return_value = mock.Mock()
+        config.find_loan.return_value.name = "a"
+
+        def fetch_market(_session, page_url, _filters):
+            return mock.Mock(rows=rows if page_url == afranga.SECONDARY_PAGE_URL else [])
+
+        with mock.patch.object(probe, "load_session_state", return_value={}), \
+                mock.patch.object(probe, "save_session_state"), \
+                mock.patch.object(probe.requests, "Session"), \
+                mock.patch.object(afranga, "fetch_market", fetch_market), \
+                mock.patch.object(probe.market_log, "record") as record:
+            probe.probe_afranga(config, {})
+        self.assertEqual([call.kwargs["premium"] for call in record.call_args_list], [0.0, -3.0])
 
 
 class SwaperPagesTest(unittest.TestCase):

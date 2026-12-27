@@ -139,7 +139,8 @@ def probe_afranga(config, state: dict) -> None:
             market_log.record(
                 market, loan.name, row.get("market_secondary_id" if secondary else "loan_id"),
                 bot._number(row.get("interest_rate")), months, bot._number(row.get("max_principal")),
-                premium=bot._number(row.get("premium")) if secondary else None,
+                # At par like the bot: _number(0) is None, which would leave the sheet cell empty.
+                premium=(bot._number(row.get("premium")) or 0.0) if secondary else None,
             )
 
 
