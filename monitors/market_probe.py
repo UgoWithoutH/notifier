@@ -38,7 +38,7 @@ load_dotenv()
 import requests
 
 from shared.market_log import market_log, record_market
-from shared.robot_config import get_platform_config
+from shared.robot_config import get_platform_config, months_from_days
 from shared.session_cache import load_session_state, save_session_state
 from shared.state import load_state, save_state
 
@@ -55,8 +55,6 @@ INCOME_PARALLEL_PAGES = 8
 INCOME_REQUEST_TIMEOUT_MS = 60_000
 # Loans are bought while the listing is read, so a few may be missed.
 COMPLETE_RATIO = 0.98
-# A term given in whole months must stay in its tranche: 2 months = "31-60 j", 3 months = "61-90 j".
-TRANCHE_DAYS_PER_MONTH = 30
 LOGIN_PAUSE_SECONDS = 6 * 3600
 
 _POST_PAGES_JS = """
@@ -140,13 +138,14 @@ def probe_lendermarket(config, state: dict) -> None:
     loans_by_name, _found, complete = bot.search_lender_loans(
         list(config.loans), state.setdefault("lender_search", {}), any_term=True,
     )
+    today = _today()
     for name, loans in loans_by_name.items():
         for loan in loans:
             available, rate = bot._loan_offer(loan)
             if loan.get("investableAmount") == 0:
                 available = 0  # fully funded: _loan_offer() falls back to the whole loan amount
             days = 0 if loan.get("remainingTermInDays") == 0 else bot._term_days(loan)
-            market_log.record("primaire", name, loan.get("uuid"), rate, days, available)
+            market_log.record("primaire", name, loan.get("uuid"), rate, months_from_days(days, today), available)
     _raise_if_incomplete([] if complete else ["a listing failed"])
 
 
@@ -175,8 +174,7 @@ def probe_afranga(config, state: dict) -> None:
             months = 0 if term == 0 else bot._number(term)  # _number(0) is None
             market_log.record(
                 market, loan.name, row.get("market_secondary_id" if secondary else "loan_id"),
-                bot._number(row.get("interest_rate")), months * TRANCHE_DAYS_PER_MONTH if months is not None else None,
-                bot._number(row.get("max_principal")),
+                bot._number(row.get("interest_rate")), months, bot._number(row.get("max_principal")),
             )
 
 
@@ -269,7 +267,8 @@ def probe_income(config, state: dict) -> None:
                         market_log.record(
                             "primaire", config_loan.name, loan.get("loan_id"),
                             bot._number(loan.get("loan_investor_interest_rate")),
-                            bot._term_days(loan, config_loan, today), bot._number(loan.get("investable_amount")),
+                            months_from_days(bot._term_days(loan, config_loan, today), today),
+                            bot._number(loan.get("investable_amount")),
                         )
             log.info("%s: %d of %d loans read.", name, len(read), total)
             _check_complete(problems, name, len(read), total)
@@ -302,23 +301,23 @@ def probe_mintos(config, state: dict) -> None:
             if note.get("manualInvestmentAllowed"):
                 market_log.record(
                     "primaire", name, note.get("isin"), bot._to_float(note.get("interestRate")),
-                    bot.note_remaining_days(note, today), bot.note_available_eur(note),
+                    months_from_days(bot.note_remaining_days(note, today), today), bot.note_available_eur(note),
                 )
     # The cookie slides forward at every call: saved again for the bot.
     save_session_state(session, bot.SESSION_STATE_FILE)
     _raise_if_incomplete(problems)
 
 
-def _swaper_term_days(loan: dict) -> float | None:
+def _swaper_term_months(loan: dict) -> float | None:
     from monitors import swaper_invest_bot as bot
 
     term = loan.get("term")
     if not loan.get("dueDate") and isinstance(term, dict) and str(term.get("unit")).upper() == "MONTHS":
         try:
-            return float(term.get("value")) * TRANCHE_DAYS_PER_MONTH
+            return float(term.get("value"))
         except (TypeError, ValueError):
             return None
-    return bot._loan_term_days(loan)
+    return months_from_days(bot._loan_term_days(loan))
 
 
 def iter_swaper_loans(page, group: str):
@@ -362,7 +361,7 @@ def probe_swaper(config, state: dict) -> None:
                     for loan in loans:
                         available, rate = bot._loan_offer(loan)
                         market_log.record(
-                            "primaire", name, loan.get("id", loan.get("loanId")), rate, _swaper_term_days(loan), available,
+                            "primaire", name, loan.get("id", loan.get("loanId")), rate, _swaper_term_months(loan), available,
                         )
                 log.info("%s: %d of %d loans read.", name, read, total)
                 _check_complete(problems, name, read, total)

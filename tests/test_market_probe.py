@@ -114,11 +114,11 @@ class LoginPauseTest(unittest.TestCase):
 class TermInMonthsTest(unittest.TestCase):
     def test_whole_months_stay_in_their_tranche(self):
         def tranche(months):
-            return duration_tranche(probe._swaper_term_days({"term": {"unit": "MONTHS", "value": months}}))
+            return duration_tranche(probe._swaper_term_months({"term": {"unit": "MONTHS", "value": months}}))
 
         self.assertEqual(
-            [tranche(months) for months in (1, 2, 3, 6, 12, 13)],
-            ["0-30 j", "31-60 j", "61-90 j", "3-6 mois", "6-12 mois", "+12 mois"],
+            [tranche(months) for months in (0, 1, 2, 2.1, 13, 48)],
+            ["0-1 mois", "0-1 mois", "1-2 mois", "2-3 mois", "12-13 mois", "47-48 mois"],
         )
 
 

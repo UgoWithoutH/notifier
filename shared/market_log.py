@@ -13,7 +13,7 @@ parallèle, n'écrasent jamais les lignes des autres."""
 
 import logging
 from datetime import date, datetime, timedelta
-from math import floor, inf
+from math import ceil, floor
 from zoneinfo import ZoneInfo
 
 import gspread
@@ -29,17 +29,18 @@ HEADERS = ["Date", "Société", "Marché", "Durée", "Taux %", "Volume €"]
 BLOCK_STRIDE = len(HEADERS) + 1  # une colonne vide entre deux blocs
 FIRST_DATA_ROW = 4
 DEFAULT_HISTORY_DAYS = 90
-# (durée restante maximale en jours, libellé) - la web app reprend ces libellés
-DURATION_TRANCHES = [
-    (30, "0-30 j"), (60, "31-60 j"), (90, "61-90 j"), (183, "3-6 mois"), (366, "6-12 mois"), (inf, "+12 mois"),
-]
 UNKNOWN_DURATION = "inconnue"
+# Tranches d'avant celles d'un mois : leurs lignes sont retirées à la prochaine écriture.
+OBSOLETE_TRANCHES = {"0-30 j", "31-60 j", "61-90 j", "3-6 mois", "6-12 mois", "+12 mois"}
 
 
-def duration_tranche(days: float | None) -> str:
-    if days is None:
+def duration_tranche(months: float | None) -> str:
+    """Tranche d'un mois : "1-2 mois" = plus d'1 mois, 2 mois au plus (comme les
+    durées min / max de la config robot). La web app trie sur le premier nombre."""
+    if months is None:
         return UNKNOWN_DURATION
-    return next(label for limit, label in DURATION_TRANCHES if round(days) <= limit)
+    upper = max(1, ceil(months))
+    return f"{upper - 1}-{upper} mois"
 
 
 def _today() -> date:
@@ -59,20 +60,21 @@ class MarketLog:
     def __init__(self):
         self._seen: dict = {}
 
-    def record(self, market: str, loan: str, offer_id, rate, days, amount) -> None:
-        """Un prêt proposé sur le marché `market` ("primaire" / "secondaire")."""
+    def record(self, market: str, loan: str, offer_id, rate, months, amount) -> None:
+        """Un prêt proposé sur le marché `market` ("primaire" / "secondaire"),
+        à `months` mois de son échéance."""
         if offer_id is None or not amount or amount <= 0:
             return
         offers = self._seen.setdefault(f"{market}|{loan}", {})
-        _keep_largest(offers, str(offer_id), [amount, duration_tranche(days), "" if rate is None else floor(rate + 1e-9)])
+        _keep_largest(offers, str(offer_id), [amount, duration_tranche(months), "" if rate is None else floor(rate + 1e-9)])
 
     def day_rows(self, state: dict) -> list:
         """Fusionne les prêts enregistrés dans `state` (conservé d'un run à
         l'autre, remis à zéro chaque jour) et retourne les lignes du jour."""
         today = _today().isoformat()
-        if state.get("date") != today:
+        if state.get("date") != today or state.get("tranches") != "mois":
             state.clear()
-            state.update(date=today, offers={}, written=None)
+            state.update(date=today, tranches="mois", offers={}, written=None)
         for key, offers in self._seen.items():
             day = state["offers"].setdefault(key, {})
             for offer_id, offer in offers.items():
@@ -131,7 +133,7 @@ def merge_history(existing: list, rows: list, history_days: int, today: date) ->
     merged = {}
     for row in [*existing, *rows]:
         row = [*row, *[""] * (len(HEADERS) - len(row))]
-        if not row[0]:
+        if not row[0] or row[3] in OBSOLETE_TRANCHES:
             continue
         key = tuple(row[:5])
         merged[key] = max(merged.get(key, 0.0), float(row[5] or 0))

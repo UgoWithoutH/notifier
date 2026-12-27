@@ -93,27 +93,30 @@ class MarketLogTest(unittest.TestCase):
         log, state = MarketLog(), {}
 
         def run(day, *offers):
-            for offer_id, days, amount in offers:
-                log.record("primaire", "a", offer_id, 15.5, days, amount)
+            for offer_id, months, amount in offers:
+                log.record("primaire", "a", offer_id, 15.5, months, amount)
             with mock.patch.object(market_log, "_today", return_value=day):
                 return [row[2:] for row in log.day_rows(state)]
 
-        first = run(date(2026, 1, 1), (1, 30, 100), (2, 45, 50))
-        self.assertEqual(first, [["primaire", "0-30 j", 15, 100], ["primaire", "31-60 j", 15, 50]])
-        self.assertEqual(run(date(2026, 1, 1), (1, 30, 40), (3, 20, 10))[0], ["primaire", "0-30 j", 15, 110])
-        self.assertEqual(run(date(2026, 1, 2), (1, 29, 40)), [["primaire", "0-30 j", 15, 40]])
+        first = run(date(2026, 1, 1), (1, 1, 100), (2, 1.5, 50))
+        self.assertEqual(first, [["primaire", "0-1 mois", 15, 100], ["primaire", "1-2 mois", 15, 50]])
+        self.assertEqual(run(date(2026, 1, 1), (1, 1, 40), (3, 0.5, 10))[0], ["primaire", "0-1 mois", 15, 110])
+        self.assertEqual(run(date(2026, 1, 2), (1, 0.9, 40)), [["primaire", "0-1 mois", 15, 40]])
 
     def test_an_offer_changing_tranche_or_rate_keeps_its_first_line_of_the_day(self):
         log, state = MarketLog(), {}
         with mock.patch.object(market_log, "_today", return_value=date(2026, 1, 1)):
-            log.record("primaire", "a", 1, 15, 61, 100)
+            log.record("primaire", "a", 1, 15, 2.1, 100)
             log.day_rows(state)
-            log.record("primaire", "a", 1, 16, 60, 110)
-            self.assertEqual([row[2:] for row in log.day_rows(state)], [["primaire", "61-90 j", 15, 110]])
+            log.record("primaire", "a", 1, 16, 2, 110)
+            self.assertEqual([row[2:] for row in log.day_rows(state)], [["primaire", "2-3 mois", 15, 110]])
 
-    def test_history_keeps_the_largest_volume_and_drops_old_days(self):
-        row = ["a", "primaire", "0-30 j", 15]
-        existing = [["2026-01-10", *row, 200], ["2026-01-09", *row, 70], ["2026-01-08", *row, 5]]
+    def test_history_keeps_the_largest_volume_and_drops_old_days_and_tranches(self):
+        row = ["a", "primaire", "0-1 mois", 15]
+        existing = [
+            ["2026-01-10", *row, 200], ["2026-01-09", *row, 70], ["2026-01-08", *row, 5],
+            ["2026-01-10", "a", "primaire", "3-6 mois", 15, 9],
+        ]
         result = merge_history(existing, [["2026-01-10", *row, 120]], 2, date(2026, 1, 10))
         self.assertEqual(result, [["2026-01-10", *row, 200], ["2026-01-09", *row, 70]])
 
