@@ -6,12 +6,14 @@ La sonde (monitors/market_probe.py) enregistre (`record`) les prêts qu'elle
 voit, sans les critères de la config robot, puis écrit (`record_market`) le
 total du jour. Un prêt est compté une seule fois par jour, à son montant
 disponible le plus élevé vu ; un prêt encore proposé le lendemain compte aussi
-ce jour-là.
+ce jour-là. "Heures vues" : heure (Paris) de chaque passage de la sonde qui a vu
+au moins un prêt de la ligne ce jour-là.
 
 Onglet : B1 = nombre de jours d'historique (réglé depuis la web app). Chaque
 plateforme a son bloc de colonnes, pour que les sondes, qui tournent en
 parallèle, n'écrasent jamais les lignes des autres."""
 
+import json
 import logging
 from datetime import date, datetime, timedelta
 from math import ceil, floor
@@ -26,8 +28,7 @@ log = logging.getLogger(__name__)
 
 MARKET_SHEET_NAME = "marché robots"
 PLATFORMS = ["Afranga", "Income Marketplace", "Lendermarket", "Mintos", "Swaper"]
-HEADERS = ["Date", "Société", "Marché", "Durée", "Taux %", "Volume €", "Décote / prime %"]
-# La décote / prime occupe l'ancienne colonne vide entre deux blocs : les blocs n'ont pas bougé.
+HEADERS = ["Date", "Société", "Marché", "Durée", "Taux %", "Volume €", "Décote / prime %", "Heures vues"]
 BLOCK_STRIDE = len(HEADERS)
 FIRST_DATA_ROW = 4
 DEFAULT_HISTORY_DAYS = 90
@@ -45,8 +46,12 @@ def duration_tranche(months: float | None) -> str:
     return f"{upper - 1}-{upper} mois"
 
 
+def _now() -> datetime:
+    return datetime.now(ZoneInfo("Europe/Paris"))
+
+
 def _today() -> date:
-    return datetime.now(ZoneInfo("Europe/Paris")).date()
+    return _now().date()
 
 
 def _keep_largest(offers: dict, offer_id: str, offer: list) -> None:
@@ -74,10 +79,11 @@ class MarketLog:
             "" if premium is None else round(premium, 1) + 0.0,  # + 0.0 : pas de "-0.0"
         ])
 
-    def day_rows(self, state: dict) -> list:
-        """Fusionne les prêts enregistrés dans `state` (conservé d'un run à
-        l'autre, remis à zéro chaque jour) et retourne les lignes du jour."""
-        today = _today().isoformat()
+    def day_rows(self, state: dict, now: datetime) -> list:
+        """Fusionne les prêts enregistrés, vus à `now`, dans `state` (conservé
+        d'un run à l'autre, remis à zéro chaque jour) et retourne les lignes du
+        jour."""
+        today, time = now.date().isoformat(), now.strftime("%H:%M")
         if state.get("date") != today or state.get("tranches") != "mois":
             state.clear()
             state.update(date=today, tranches="mois", offers={}, written=None)
@@ -85,19 +91,28 @@ class MarketLog:
             day = state["offers"].setdefault(key, {})
             for offer_id, offer in offers.items():
                 _keep_largest(day, offer_id, offer)
-        self._seen = {}
 
         totals: dict = {}
+        seen_now = set()
         for key, offers in state["offers"].items():
             market, loan = key.split("|", 1)
             # Les prêts relevés avant l'ajout de la décote / prime n'en ont pas.
-            for amount, tranche, rate, *premium in offers.values():
+            for offer_id, (amount, tranche, rate, *premium) in offers.items():
                 row_key = (loan, market, tranche, rate, premium[0] if premium else "")
                 totals[row_key] = totals.get(row_key, 0.0) + amount
-        return [
-            [today, loan, market, tranche, rate, round(volume, 2), premium]
-            for (loan, market, tranche, rate, premium), volume in sorted(totals.items(), key=lambda item: str(item[0]))
-        ]
+                if offer_id in self._seen.get(key, {}):
+                    seen_now.add(row_key)
+        self._seen = {}
+
+        hours = state.setdefault("hours", {})
+        rows = []
+        for row_key, volume in sorted(totals.items(), key=lambda item: str(item[0])):
+            times = hours.setdefault(json.dumps(row_key), [])
+            if row_key in seen_now and time not in times:
+                times.append(time)
+            loan, market, tranche, rate, premium = row_key
+            rows.append([today, loan, market, tranche, rate, round(volume, 2), premium, ", ".join(times)])
+        return rows
 
 
 market_log = MarketLog()
@@ -124,30 +139,36 @@ def _worksheet():
     _call_with_retry(worksheet.freeze, rows=FIRST_DATA_ROW - 1)
     _call_with_retry(worksheet.format, "1:3", {"textFormat": {"bold": True}})
     formats = []
-    for header, pattern in (("Volume €", "#,##0.00 €"), ("Décote / prime %", "+0.0;-0.0;0.0")):
+    for header, cell_format in (
+        ("Volume €", {"numberFormat": {"type": "NUMBER", "pattern": "#,##0.00 €"}}),
+        ("Décote / prime %", {"numberFormat": {"type": "NUMBER", "pattern": "+0.0;-0.0;0.0"}}),
+        ("Heures vues", {"wrapStrategy": "CLIP"}),
+    ):
         for index in range(len(PLATFORMS)):
             column = gspread.utils.rowcol_to_a1(1, index * BLOCK_STRIDE + HEADERS.index(header) + 1).rstrip("1")
-            formats.append({
-                "range": f"{column}{FIRST_DATA_ROW}:{column}",
-                "format": {"numberFormat": {"type": "NUMBER", "pattern": pattern}},
-            })
+            formats.append({"range": f"{column}{FIRST_DATA_ROW}:{column}", "format": cell_format})
     _call_with_retry(worksheet.batch_format, formats)
     return worksheet
 
 
 def merge_history(existing: list, rows: list, history_days: int, today: date) -> list:
     """Lignes du bloc après ajout de celles du jour : garde le plus grand volume
-    d'une même ligne (l'état du run peut avoir été perdu), retire les jours plus
-    anciens que l'historique ; jour le plus récent d'abord."""
+    et toutes les heures d'une même ligne (l'état du run peut avoir été perdu),
+    retire les jours plus anciens que l'historique ; jour le plus récent
+    d'abord."""
     merged = {}
     for row in [*existing, *rows]:
         row = [*row, *[""] * (len(HEADERS) - len(row))]
         if not row[0] or row[3] in OBSOLETE_TRANCHES:
             continue
         key = (*row[:5], row[6])
-        merged[key] = max(merged.get(key, 0.0), float(row[5] or 0))
+        volume, times = merged.get(key, (0.0, set()))
+        merged[key] = (max(volume, float(row[5] or 0)), times | set(filter(None, str(row[7]).split(", "))))
     cutoff = (today - timedelta(days=history_days - 1)).isoformat()
-    kept = [[*key[:5], volume, key[5]] for key, volume in merged.items() if key[0] >= cutoff]
+    kept = [
+        [*key[:5], volume, key[5], ", ".join(sorted(times))]
+        for key, (volume, times) in merged.items() if key[0] >= cutoff
+    ]
     kept.sort(key=lambda row: str([*row[1:5], row[6]]))
     kept.sort(key=lambda row: row[0], reverse=True)
     return kept
@@ -180,10 +201,11 @@ def _write(platform: str, rows: list) -> None:
 def record_market(platform: str, state: dict, probe) -> None:
     """Sonde le marché (`probe()`) puis écrit les volumes du jour si quelque
     chose a changé, même après une lecture interrompue par une erreur."""
+    seen_at = _now()
     try:
         probe()
     finally:
-        rows = market_log.day_rows(state)
+        rows = market_log.day_rows(state, seen_at)
         if rows and rows != state.get("written"):
             _write(platform, rows)
             state["written"] = rows

@@ -1,8 +1,6 @@
 import unittest
-from datetime import date
-from unittest import mock
+from datetime import date, datetime
 
-from shared import market_log
 from shared.market_log import MarketLog, merge_history
 from shared.robot_config import (
     Candidate,
@@ -95,21 +93,34 @@ class MarketLogTest(unittest.TestCase):
         def run(day, *offers):
             for offer_id, months, amount in offers:
                 log.record("primaire", "a", offer_id, 15.5, months, amount)
-            with mock.patch.object(market_log, "_today", return_value=day):
-                return [row[2:6] for row in log.day_rows(state)]
+            return [row[2:6] for row in log.day_rows(state, day)]
 
-        first = run(date(2026, 1, 1), (1, 1, 100), (2, 1.5, 50))
+        first = run(datetime(2026, 1, 1, 8), (1, 1, 100), (2, 1.5, 50))
         self.assertEqual(first, [["primaire", "0-1 mois", 15, 100], ["primaire", "1-2 mois", 15, 50]])
-        self.assertEqual(run(date(2026, 1, 1), (1, 1, 40), (3, 0.5, 10))[0], ["primaire", "0-1 mois", 15, 110])
-        self.assertEqual(run(date(2026, 1, 2), (1, 0.9, 40)), [["primaire", "0-1 mois", 15, 40]])
+        self.assertEqual(run(datetime(2026, 1, 1, 9), (1, 1, 40), (3, 0.5, 10))[0], ["primaire", "0-1 mois", 15, 110])
+        self.assertEqual(run(datetime(2026, 1, 2, 8), (1, 0.9, 40)), [["primaire", "0-1 mois", 15, 40]])
+
+    def test_each_line_keeps_the_times_it_was_seen_that_day(self):
+        log, state = MarketLog(), {}
+
+        def run(now, *months):
+            for value in months:
+                log.record("primaire", "a", value, 15, value, 10)
+            return [(row[0], row[3], row[7]) for row in log.day_rows(state, now)]
+
+        run(datetime(2026, 1, 1, 14), 1, 2)
+        self.assertEqual(run(datetime(2026, 1, 1, 14, 30), 2), [
+            ("2026-01-01", "0-1 mois", "14:00"), ("2026-01-01", "1-2 mois", "14:00, 14:30"),
+        ])
+        self.assertEqual(run(datetime(2026, 1, 2, 14), 1), [("2026-01-02", "0-1 mois", "14:00")])
 
     def test_an_offer_changing_tranche_or_rate_keeps_its_first_line_of_the_day(self):
         log, state = MarketLog(), {}
-        with mock.patch.object(market_log, "_today", return_value=date(2026, 1, 1)):
-            log.record("primaire", "a", 1, 15, 2.1, 100)
-            log.day_rows(state)
-            log.record("primaire", "a", 1, 16, 2, 110)
-            self.assertEqual([row[2:6] for row in log.day_rows(state)], [["primaire", "2-3 mois", 15, 110]])
+        log.record("primaire", "a", 1, 15, 2.1, 100)
+        log.day_rows(state, datetime(2026, 1, 1, 8))
+        log.record("primaire", "a", 1, 16, 2, 110)
+        rows = log.day_rows(state, datetime(2026, 1, 1, 9))
+        self.assertEqual([row[2:6] for row in rows], [["primaire", "2-3 mois", 15, 110]])
 
     def test_secondary_offers_are_split_by_premium(self):
         # "old" : relevé plus tôt dans la journée, avant l'ajout de la décote / prime.
@@ -117,8 +128,7 @@ class MarketLogTest(unittest.TestCase):
         log = MarketLog()
         for offer_id, premium in (("old", -2), (1, -0.54), (2, -0.46), (3, -0.04), (4, 1.25)):
             log.record("secondaire", "a", offer_id, 15, 1, 10, premium=premium)
-        with mock.patch.object(market_log, "_today", return_value=date(2026, 1, 1)):
-            rows = log.day_rows(state)
+        rows = log.day_rows(state, datetime(2026, 1, 1, 8))
         self.assertEqual(
             sorted((str(row[6]), row[5]) for row in rows),
             [("", 10), ("-0.5", 20), ("0.0", 10), ("1.2", 10)],
@@ -131,7 +141,12 @@ class MarketLogTest(unittest.TestCase):
             ["2026-01-10", "a", "primaire", "3-6 mois", 15, 9],
         ]
         result = merge_history(existing, [["2026-01-10", *row, 120]], 2, date(2026, 1, 10))
-        self.assertEqual(result, [["2026-01-10", *row, 200, ""], ["2026-01-09", *row, 70, ""]])
+        self.assertEqual(result, [["2026-01-10", *row, 200, "", ""], ["2026-01-09", *row, 70, "", ""]])
+
+    def test_history_merges_the_times_of_a_line(self):
+        row = ["2026-01-10", "a", "primaire", "0-1 mois", 15]
+        result = merge_history([[*row, 50, "", "09:00, 14:00"]], [[*row, 60, "", "14:00, 14:30"]], 2, date(2026, 1, 10))
+        self.assertEqual(result, [[*row, 60, "", "09:00, 14:00, 14:30"]])
 
     def test_history_keeps_one_line_per_premium(self):
         row = ["2026-01-10", "a", "secondaire", "0-1 mois", 15]
