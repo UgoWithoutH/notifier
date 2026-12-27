@@ -65,6 +65,12 @@ jobs:
           CRON_JOB_API_KEY: ${{ secrets.CRON_JOB_API_KEY }}
           MINTOS_PROBE_CRON_JOB_ID: ${{ secrets.MINTOS_PROBE_CRON_JOB_ID }}
           GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
         run: |
           set +e
           python -m monitors.market_probe mintos
@@ -118,6 +124,12 @@ jobs:
         env:
           GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
           GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
           MINTOS_LOGIN_PASS: "1"
           MINTOS_EMAIL: ${{ secrets.MINTOS_EMAIL }}
           MINTOS_PASSWORD: ${{ secrets.MINTOS_PASSWORD }}

@@ -6,12 +6,13 @@ from unittest import mock
 os.environ.setdefault("GOOGLE_SHEET_ID", "x")
 os.environ.setdefault("GOOGLE_CREDENTIALS", "{}")
 
+from diversification import afranga_diversification
 from monitors import afranga_invest_bot as afranga
 from monitors import income_marketplace_invest_bot as income
 from monitors import market_probe as probe
 from monitors import mintos_invest_bot as mintos
 from monitors import swaper_invest_bot as swaper
-from shared import robot_config
+from shared import missing_loans, robot_config
 from shared.market_log import duration_tranche
 
 
@@ -58,9 +59,7 @@ class AfrangaPremiumTest(unittest.TestCase):
     def test_a_secondary_loan_at_par_is_recorded_as_zero(self):
         rows = [{"market_secondary_id": number, "originator": {"name": "a"}, "premium": premium, "max_principal": 10}
                 for number, premium in enumerate((0, -3))]
-        config = mock.Mock()
-        config.find_loan.return_value = mock.Mock()
-        config.find_loan.return_value.name = "a"
+        config = mock.Mock(probe_companies=["a"])
 
         def fetch_market(_session, page_url, _filters):
             return mock.Mock(rows=rows if page_url == afranga.SECONDARY_PAGE_URL else [])
@@ -69,8 +68,9 @@ class AfrangaPremiumTest(unittest.TestCase):
                 mock.patch.object(probe, "save_session_state"), \
                 mock.patch.object(probe.requests, "Session"), \
                 mock.patch.object(afranga, "fetch_market", fetch_market), \
+                mock.patch.object(afranga_diversification, "fetch_originator_names", return_value=["a"]), \
                 mock.patch.object(probe.market_log, "record") as record:
-            probe.probe_afranga(config, {})
+            probe.probe_afranga(config, {}, {}, set())
         self.assertEqual([call.kwargs["premium"] for call in record.call_args_list], [0.0, -3.0])
 
 
@@ -122,7 +122,7 @@ class MintosMarketsTest(unittest.TestCase):
             return mock.Mock(ok=True, json=lambda: {"items": [note], "pagination": pagination})
 
         session = mock.Mock(post=post)
-        config = mock.Mock(loans={"a": None}, **markets)
+        config = mock.Mock(probe_companies=["a"], **markets)
         with mock.patch.object(mintos, "open_session", return_value=(session, {})), \
                 mock.patch.object(mintos, "get_csrf_token"), \
                 mock.patch.object(mintos, "_check_authenticated"), \
@@ -130,7 +130,7 @@ class MintosMarketsTest(unittest.TestCase):
                 mock.patch.object(mintos, "resolve_lender_ids", return_value=[1]), \
                 mock.patch.object(probe, "save_session_state"), \
                 mock.patch.object(probe.market_log, "record") as record:
-            probe.probe_mintos(config, {})
+            probe.probe_mintos(config, {}, {}, set())
         return urls, record.call_args_list
 
     def test_each_share_on_sale_is_recorded_with_its_premium(self):
@@ -148,13 +148,64 @@ class MintosMarketsTest(unittest.TestCase):
 
 
 class NoMarketSelectedTest(unittest.TestCase):
-    def test_a_platform_without_secondary_market_is_not_read_when_primary_is_off(self):
-        config = mock.Mock(probe_minutes=60, probe_primary=False, probe_secondary=True)
+    def _assert_nothing_read(self, **settings):
+        config = mock.Mock(probe_minutes=60, **settings)
         with mock.patch.object(probe, "get_platform_config", return_value=config), \
                 mock.patch.object(probe, "ensure_schedule_interval"), \
                 mock.patch.object(probe, "record_market") as record_market:
             probe.run("swaper")
         record_market.assert_not_called()
+
+    def test_a_platform_without_secondary_market_is_not_read_when_primary_is_off(self):
+        self._assert_nothing_read(probe_primary=False, probe_secondary=True, probe_companies=["a"])
+
+    def test_nothing_is_read_without_a_selected_company(self):
+        self._assert_nothing_read(probe_primary=True, probe_companies=[])
+
+
+class UnknownCompanyTest(unittest.TestCase):
+    def _report(self, platform, found, known=(), invested=(), sent=True, gates=None, now=0):
+        gates = {} if gates is None else gates
+        with mock.patch.object(probe, "send_unknown_probe_companies_email", return_value=sent) as send, \
+                mock.patch.object(probe, "_invested_companies", return_value=list(invested)), \
+                mock.patch.object(missing_loans.time, "time", return_value=now):
+            probe._report_unknown(platform, list(found), found, set(known), gates)
+        return [call.args for call in send.call_args_list]
+
+    def test_an_unknown_company_is_mailed_once_with_the_closest_name(self):
+        gates = {}
+        found = {"Evergren": False, "ID Finance": True}
+        calls = self._report("Mintos", found, known=["Evergreen Finance", "ID Finance"], sent=False, gates=gates)
+        self.assertEqual(calls, [("Mintos", ["Evergren"], {"Evergren": "Evergreen Finance"})])
+        # the email did not leave: sent again, then only once
+        self.assertEqual(len(self._report("Mintos", found, gates=gates)), 1)
+        self.assertEqual(self._report("Mintos", found, gates=gates), [])
+
+    def test_a_company_without_loans_waits_and_an_invested_one_is_never_reported(self):
+        gates = {}
+        found = {"DanaKredi": False, "Nope": False}
+        self.assertEqual(self._report("Income Marketplace", found, invested=["DanaKredi"], gates=gates), [])
+        later = probe.TRANSIENT_GRACE_SECONDS
+        calls = self._report("Income Marketplace", found, invested=["DanaKredi"], gates=gates, now=later)
+        self.assertEqual([call[1] for call in calls], [["Nope"]])
+
+    def test_the_probed_companies_are_read_even_if_the_probe_then_fails(self):
+        def failing_probe(_config, _state, found, _known):
+            found["Typo"] = False
+            raise probe.IncompleteListing("partial")
+
+        config = mock.Mock(probe_minutes=60, probe_primary=True, probe_window=None, probe_companies=["Typo"],
+                           probe_wait_min_minutes=None, probe_wait_max_minutes=None)
+        with mock.patch.dict(probe.PROBES, {"mintos": ("Mintos", failing_probe)}), \
+                mock.patch.object(probe, "get_platform_config", return_value=config), \
+                mock.patch.object(probe, "ensure_schedule_interval"), \
+                mock.patch.object(probe, "load_state", return_value={}), \
+                mock.patch.object(probe, "save_state"), \
+                mock.patch.object(probe, "record_market", lambda _platform, _state, run: run()), \
+                mock.patch.object(probe, "send_unknown_probe_companies_email") as send, \
+                self.assertRaises(probe.IncompleteListing):
+            probe.run("mintos")
+        send.assert_called_once()
 
 
 class WindowAndWaitTest(unittest.TestCase):
@@ -197,11 +248,15 @@ class ProbeColumnsTest(unittest.TestCase):
             "Sonde attente borne inférieure", "Sonde attente borne supérieure", "Sonde plage horaire début",
             "Sonde plage horaire fin", "Temps attente avant démarrage borne inférieure",
             "Temps attente avant démarrage borne supérieure", "Plage horaire début", "Plage horaire fin",
+            "Sonde sociétés de prêt",
         ]
-        row = ["Swaper"] + [""] * 9 + ["0min", "1h", "08:00", "09:30", "2min", "3min", "21:00", "22:00"]
-        worksheet = mock.Mock(get_all_values=mock.Mock(return_value=[headers, row]))
+        row = ["Swaper"] + [""] * 9 + ["0min", "1h", "08:00", "09:30", "2min", "3min", "21:00", "22:00",
+                                       "SW Finance; Wandoo Finance Group;sw finance\n"]
+        worksheet = mock.Mock(get_all_values=mock.Mock(return_value=[headers, row, ["Some loan"] + [""] * 18]))
         with mock.patch.object(robot_config, "get_worksheet_by_name", return_value=worksheet):
             config = robot_config.get_platform_config("Swaper")
+        # the probed companies do not come from the robot's loan rows
+        self.assertEqual(config.probe_companies, ["SW Finance", "Wandoo Finance Group"])
         self.assertEqual(
             (config.probe_wait_min_minutes, config.probe_wait_max_minutes, config.probe_window), (0, 60, (480, 570)),
         )

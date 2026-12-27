@@ -496,21 +496,31 @@ ORIGINATOR_COUNTRY_RE = re.compile(
 )
 
 
-def fetch_originator_countries() -> dict:
-    """{country_name_key(originator): country (French name)} from Afranga's public "Loan originators" page (no login;
-    verified live 2026-12-01: the logo's alt text is "<originator> logo", followed by a "Country" cell, e.g.
-    Credirect -> Bulgaria). Best effort: {} on any error."""
+def _fetch_originator_rows() -> list:
+    """(originator, country) of Afranga's public "Loan originators" page (no login; verified live 2026-12-01: the
+    logo's alt text is "<originator> logo", followed by a "Country" cell). Best effort: [] on any error."""
     try:
         r = requests.get(ORIGINATORS_PAGE_URL, headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
         r.raise_for_status()
     except Exception:
         log.exception("Could not fetch Afranga's public originators page.")
-        return {}
+        return []
+    return [(html.unescape(name), html.unescape(country).strip())
+            for name, country in ORIGINATOR_COUNTRY_RE.findall(r.text)]
+
+
+def fetch_originator_names() -> list:
+    """All originators of the platform, whether they currently have loans or not ([] on any error)."""
+    return [name for name, _country in _fetch_originator_rows()]
+
+
+def fetch_originator_countries() -> dict:
+    """{country_name_key(originator): country (French name)}, e.g. Credirect -> Bulgarie. {} on any error."""
     countries = {}
-    for name, raw_country in ORIGINATOR_COUNTRY_RE.findall(r.text):
-        country = french_country_name(html.unescape(raw_country).strip())
+    for name, raw_country in _fetch_originator_rows():
+        country = french_country_name(raw_country)
         if country:
-            countries[country_name_key(html.unescape(name))] = country
+            countries[country_name_key(name)] = country
         else:
             log.warning("Unknown Afranga country %r for %s.", raw_country, name)
     return countries

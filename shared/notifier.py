@@ -917,6 +917,22 @@ def send_name_mismatch_email(lines: list) -> bool:
     return _send_plain_email(subject, body, "Name mismatch")
 
 
+def send_unknown_probe_companies_email(platform: str, names: list, suggestions: dict) -> bool:
+    """Sent by monitors/market_probe.py once per company of the "Sonde sociétés de prêt" cell that can't be found
+    on the platform. `suggestions` : {name: closest known name}. True if the email was sent."""
+    subject = f"[{platform} Sonde][ALERTE] société non reconnue : {', '.join(names)}"
+    body = "\n".join([
+        f"La sonde {platform} ne trouve aucune société de ce nom sur la plateforme :",
+        *[f"- « {name} »" + (f" (nom le plus proche : « {suggestions[name]} »)" if suggestions.get(name) else "")
+          for name in names],
+        "",
+        "Corrige le nom dans la web app (écran « Sondes du marché ») ou dans la colonne « Sonde sociétés de prêt » "
+        "de « config robots ». Chaque société n'est signalée qu'une fois. Sur Income Marketplace, Lendermarket et "
+        "Swaper, il peut aussi s'agir d'une société existante sans aucun prêt en vente.",
+    ])
+    return _send_plain_email(subject, body, f"{platform} unknown probe companies")
+
+
 def send_unknown_flow_types_email(platform: str, unknown: dict) -> bool:
     """Sent by shared/flow_types.py when a platform statement contains transaction types the
     diversification script doesn't classify (XIRR / gross return may be skewed). True if sent."""

@@ -44,6 +44,11 @@ suivante) :
   avec une erreur.
   cron-job.org ne sait exprimer exactement que : diviseurs de 60 min, heures
   entières divisant 24, jours entiers ; le reste est arrondi au plus proche.
+- Sonde sociétés de prêt (colonne facultative, ligne de la PLATEFORME) :
+  noms des sociétés lues par la sonde, séparés par ";" (ex. "Lendivo;
+  Stikcredit"), indépendants des lignes de sociétés du robot. Vide ou colonne
+  absente = la sonde ne lit rien. La web app la remplit ; un nom introuvable
+  sur la plateforme est signalé par mail.
 - Temps planification sonde marché (colonne facultative, ligne de la
   PLATEFORME, même format) : intervalle entre deux sondes du marché
   (monitors/market_probe.py, workflow séparé du robot). Vide = pas de sonde.
@@ -149,6 +154,7 @@ _OPTIONAL_COLUMN_PREFIXES = {
     "priority": "priorite",
     "run_start": "plage horaire debut",
     "run_end": "plage horaire fin",
+    "probe_companies": "sonde societes de pret",
     "probe_primary": "sonde marche primaire",
     "probe_secondary": "sonde marche secondaire",
     "probe_wait_min": "sonde attente borne inf",
@@ -202,6 +208,15 @@ def match_name(raw_name, names, partial: bool = True) -> str | None:
             if normalized and (normalized in value or value in normalized):
                 return name
     return None
+
+
+def _split_names(raw) -> list:
+    """'A; B' (ou un nom par ligne) -> ['A', 'B'], sans doublon."""
+    names: dict = {}
+    for part in re.split(r"[;\n]", str(raw or "")):
+        if part.strip():
+            names.setdefault(_norm(part), part.strip())
+    return list(names.values())
 
 
 def _parse_number(raw):
@@ -357,6 +372,7 @@ class PlatformConfig:
     country_max_amount: float | None = None
     run_window: tuple | None = None
     probe_minutes: int | None = None
+    probe_companies: list = field(default_factory=list)
     probe_primary: bool = True
     probe_secondary: bool = True
     probe_wait_min_minutes: int | None = None
@@ -503,6 +519,7 @@ def get_platform_config(platform: str) -> PlatformConfig:
 
     for key in ("probe_primary", "probe_secondary"):
         setattr(config, key, key not in columns or cell(grid[platform_idx], key).lower() == "x")
+    config.probe_companies = _split_names(cell(grid[platform_idx], "probe_companies"))
 
     keep_raw = cell(grid[platform_idx], "keep_uninvested")
     keep = _parse_number(keep_raw)

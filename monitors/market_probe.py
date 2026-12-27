@@ -1,7 +1,15 @@
-"""Sonde du marché : relève les prêts proposés pour chaque société de la config
-robot (active ou non), sans ses critères, et écrit les volumes du jour dans
-l'onglet "marché robots". Un workflow par plateforme
-(.github/workflows/*-market-probe.yml), séparé des bots pour ne pas les ralentir.
+"""Sonde du marché : relève les prêts proposés pour chaque société de la colonne
+"Sonde sociétés de prêt" de "config robots" (ligne de la plateforme), sans les
+critères du robot, et écrit les volumes du jour dans l'onglet "marché robots".
+Un workflow par plateforme (.github/workflows/*-market-probe.yml), séparé des
+bots pour ne pas les ralentir.
+
+Un nom introuvable sur la plateforme est signalé par mail, une seule fois :
+Mintos et Afranga dès le premier run (liste complète des sociétés),
+Lendermarket après un scan du marché, Income Marketplace et Swaper après 6 h
+sans aucun prêt (un nom inconnu ne s'y distingue pas d'une société sans prêt).
+Une société où l'on est investi ("répartition géographique") est toujours
+considérée comme connue sur ces trois plateformes.
 
 Usage : python -m monitors.market_probe <afranga|income|lendermarket|mintos|swaper>
 
@@ -30,6 +38,7 @@ Mintos : sans session valide, sort avec le code 75 et le workflow relance la son
 avec un vrai Chrome (MINTOS_LOGIN_PASS=1), comme le bot.
 """
 
+import difflib
 import json
 import logging
 import os
@@ -45,9 +54,13 @@ load_dotenv()
 
 import requests
 
+from scripts.name_matching import GEO_SHEET_NAME, geo_platform_names, invested_lines, key as name_key
 from shared.cron_schedule import apply_startup_jitter, ensure_schedule_interval, format_run_window, in_run_window
+from shared.google_sheet import _call_with_retry, get_worksheet_by_name
 from shared.market_log import market_log, record_market
-from shared.robot_config import get_platform_config, months_from_days
+from shared.missing_loans import TRANSIENT_GRACE_SECONDS, report_missing_loans
+from shared.notifier import send_unknown_probe_companies_email
+from shared.robot_config import CONFIG_SHEET_NAME, get_platform_config, match_name, months_from_days
 from shared.session_cache import load_session_state, save_session_state
 from shared.state import load_state, save_state
 
@@ -110,12 +123,18 @@ def _today() -> date:
     return datetime.now(ZoneInfo("Europe/Paris")).date()
 
 
-def probe_lendermarket(config, state: dict) -> None:
+# Each probe fills `found` ({probed name: exists on the platform}, only for the names it could settle) and `known`
+# (company names seen on the platform, to suggest the closest one for an unknown name).
+
+
+def probe_lendermarket(config, state: dict, found: dict, known: set) -> None:
     from monitors import lendermarket_invest_bot as bot
 
-    loans_by_name, _found, complete = bot.search_lender_loans(
-        list(config.loans), state.setdefault("lender_search", {}), any_term=True,
-    )
+    search_state = state.setdefault("lender_search", {})
+    loans_by_name, settled, complete = bot.search_lender_loans(config.probe_companies, search_state, any_term=True)
+    if complete:
+        found.update(settled)
+    known.update(lender["displayName"] for lender in search_state.get("catalog", {}).values() if lender.get("displayName"))
     today = _today()
     for name, loans in loans_by_name.items():
         for loan in loans:
@@ -127,8 +146,8 @@ def probe_lendermarket(config, state: dict) -> None:
     _raise_if_incomplete([] if complete else ["a listing failed"])
 
 
-def probe_afranga(config, state: dict) -> None:
-    from diversification.afranga_diversification import login
+def probe_afranga(config, state: dict, found: dict, known: set) -> None:
+    from diversification.afranga_diversification import fetch_originator_names, login
     from monitors import afranga_invest_bot as bot
 
     session = requests.Session()
@@ -146,8 +165,11 @@ def probe_afranga(config, state: dict) -> None:
         if not enabled:
             continue
         for row in bot.fetch_market(session, page_url, {}).rows:
-            loan = config.find_loan((row.get("originator") or {}).get("name"))
-            if loan is None:
+            originator = (row.get("originator") or {}).get("name")
+            if originator:
+                known.add(originator)
+            name = match_name(originator, config.probe_companies)
+            if name is None:
                 continue
             secondary = market == "secondaire"
             term = row.get("remaining_term")
@@ -155,11 +177,18 @@ def probe_afranga(config, state: dict) -> None:
                 term = row.get("term")
             months = 0 if term == 0 else bot._number(term)  # _number(0) is None
             market_log.record(
-                market, loan.name, row.get("market_secondary_id" if secondary else "loan_id"),
+                market, name, row.get("market_secondary_id" if secondary else "loan_id"),
                 bot._number(row.get("interest_rate")), months, bot._number(row.get("max_principal")),
                 # At par like the bot: _number(0) is None, which would leave the sheet cell empty.
                 premium=(bot._number(row.get("premium")) or 0.0) if secondary else None,
             )
+    listed = fetch_originator_names()
+    known.update(listed)
+    for name in config.probe_companies:
+        if match_name(name, known) is not None:
+            found[name] = True
+        elif listed:
+            found[name] = False
 
 
 def iter_income_pages(post_pages, relogin, name: str):
@@ -206,7 +235,7 @@ def iter_income_pages(post_pages, relogin, name: str):
             pending = list(failed)
 
 
-def probe_income(config, state: dict) -> None:
+def probe_income(config, state: dict, found: dict, known: set) -> None:
     from playwright.sync_api import sync_playwright
 
     from diversification.income_marketplace_diversification import _goto_login_page, _reuse_persisted_session, login
@@ -240,18 +269,29 @@ def probe_income(config, state: dict) -> None:
             context.storage_state(path=str(bot.STORAGE_STATE_FILE))
 
         problems = []
-        for name, config_loan in config.loans.items():
+        for name in config.probe_companies:
+            # "Early buyback" of the robot config, if the company is in it, so the durations match the bot's.
+            robot_loan = config.find_loan(name)
+            early_buyback = bool(robot_loan and robot_loan.early_buyback)
             read, total = set(), 0
             for batch, total in iter_income_pages(post_pages, relogin, name):
                 for loan in batch:
                     read.add(loan.get("loan_id"))
-                    if config.find_loan(loan.get("loan_originator_name")) is config_loan and bot._is_investable(loan):
+                    originator = loan.get("loan_originator_name")
+                    if originator:
+                        known.add(originator)
+                    if match_name(originator, config.probe_companies) != name:
+                        continue
+                    found[name] = True
+                    if bot._is_investable(loan):
+                        end = bot._term_end(loan, early_buyback)
                         market_log.record(
-                            "primaire", config_loan.name, loan.get("loan_id"),
+                            "primaire", name, loan.get("loan_id"),
                             bot._number(loan.get("loan_investor_interest_rate")),
-                            months_from_days(bot._term_days(loan, config_loan, today), today),
+                            months_from_days((end - today).days if end else None, today),
                             bot._number(loan.get("investable_amount")),
                         )
+            found.setdefault(name, False)
             log.info("%s: %d of %d loans read.", name, len(read), total)
             _check_complete(problems, name, len(read), total)
         _raise_if_incomplete(problems)
@@ -284,7 +324,7 @@ def iter_mintos_notes(session, headers: dict, market: str, company_ids: list):
             return
 
 
-def probe_mintos(config, state: dict) -> None:
+def probe_mintos(config, state: dict, found: dict, known: set) -> None:
     from monitors import mintos_invest_bot as bot
 
     try:
@@ -300,8 +340,11 @@ def probe_mintos(config, state: dict) -> None:
         market for market, enabled in (("primary", config.probe_primary), ("secondary", config.probe_secondary))
         if enabled
     ]
-    for name in config.loans:
+    known.update(lender["name"] for lender in lenders if lender.get("name"))
+    for name in config.probe_companies:
         ids = bot.resolve_lender_ids(name, lenders)
+        if lenders:
+            found[name] = bool(ids)
         for market in markets if ids else []:
             read, total = 0, 0
             try:
@@ -361,7 +404,7 @@ def iter_swaper_loans(page, group: str):
             return
 
 
-def probe_swaper(config, state: dict) -> None:
+def probe_swaper(config, state: dict, found: dict, known: set) -> None:
     from playwright.sync_api import sync_playwright
 
     from monitors import swaper_invest_bot as bot
@@ -374,8 +417,11 @@ def probe_swaper(config, state: dict) -> None:
             page.wait_for_timeout(5000)
             if "/login" in page.url:
                 bot.login_and_report(page)
-            listed = bot.extract_loans(bot.fetch_loans(page, []))
-            for name, group in bot._resolve_group_names(list(config.loans), listed).items():
+            listed = bot.extract_loans(bot.fetch_loans(page, [], page_size=SWAPER_PAGE_SIZE))
+            known.update(
+                str(loan[field]).strip() for loan in listed for field in bot._ORIGINATOR_FIELD_CANDIDATES if loan.get(field)
+            )
+            for name, group in bot._resolve_group_names(config.probe_companies, listed).items():
                 read, total = 0, 0
                 for loans, total in iter_swaper_loans(page, group):
                     read += len(loans)
@@ -384,6 +430,7 @@ def probe_swaper(config, state: dict) -> None:
                         market_log.record(
                             "primaire", name, loan.get("id", loan.get("loanId")), rate, _swaper_term_months(loan), available,
                         )
+                found[name] = total > 0
                 log.info("%s: %d of %d loans read.", name, read, total)
                 _check_complete(problems, name, read, total)
         except bot.SwaperMaintenanceMode:
@@ -401,6 +448,43 @@ PROBES = {
     "mintos": ("Mintos", probe_mintos),
     "swaper": ("Swaper", probe_swaper),
 }
+# Platforms where a company without loans can look unknown: one invested in is known, and the value is the wait
+# before reporting the others.
+AMBIGUOUS_PLATFORMS = {"Income Marketplace": TRANSIENT_GRACE_SECONDS, "Lendermarket": 0, "Swaper": TRANSIENT_GRACE_SECONDS}
+
+
+def _invested_companies(platform: str) -> list:
+    """Companies of `platform` with money invested in "répartition géographique": they exist on the site."""
+    spreadsheet = get_worksheet_by_name(CONFIG_SHEET_NAME).spreadsheet
+    grid = _call_with_retry(_call_with_retry(spreadsheet.worksheet, GEO_SHEET_NAME).get_all_values)
+    platforms = {name_key(name): name for name in geo_platform_names(spreadsheet)}
+    return [name for platform_key, name in invested_lines(grid, platforms, {}) if platform_key == name_key(platform)]
+
+
+def _report_unknown(platform: str, names: list, found: dict, known: set, gates: dict) -> None:
+    """Mails once the probed companies that don't exist on the platform. Never raises: the probe's own error, if any,
+    must stay the one of the run."""
+    if not found:
+        return
+    try:
+        if platform in AMBIGUOUS_PLATFORMS and not all(found.values()):
+            invested = _invested_companies(platform)
+            known = known | set(invested)
+            found = {name: ok or match_name(name, invested, partial=False) is not None for name, ok in found.items()}
+
+        def send(platform_name, unknown, _detail):
+            by_key = {name_key(company): company for company in sorted(known)}
+            suggestions = {}
+            for name in unknown:
+                close = difflib.get_close_matches(name_key(name), by_key, n=1, cutoff=0.6)
+                suggestions[name] = by_key[close[0]] if close else None
+            return send_unknown_probe_companies_email(platform_name, unknown, suggestions)
+
+        report_missing_loans(
+            platform, found, gates, all_names=names, grace_seconds=AMBIGUOUS_PLATFORMS.get(platform, 0), send=send,
+        )
+    except Exception:
+        log.exception("%s: could not check the unknown company names.", platform)
 
 
 def run(key: str) -> None:
@@ -420,6 +504,9 @@ def run(key: str) -> None:
     if not (config.probe_primary or (config.probe_secondary and platform in SECONDARY_PLATFORMS)):
         log.info("%s: no market selected for the probe in 'config robots', nothing read.", platform)
         return
+    if not config.probe_companies:
+        log.info("%s: no company selected for the probe in 'config robots', nothing read.", platform)
+        return
     # Like the bot: the Mintos login pass skips what the first pass already did.
     if first_pass:
         if not in_run_window(config.probe_window):
@@ -432,9 +519,11 @@ def run(key: str) -> None:
             log.warning("%s: the probe wait needs both bounds, starting without waiting.", platform)
     state = load_state(state_file, {})
     state.pop("login_paused_until", None)  # left in the cached states by the removed login pause
+    found, known = {}, set()
     try:
-        record_market(platform, state.setdefault("market_log", {}), lambda: probe(config, state))
+        record_market(platform, state.setdefault("market_log", {}), lambda: probe(config, state, found, known))
     finally:
+        _report_unknown(platform, config.probe_companies, found, known, state.setdefault("unknown_companies", {}))
         save_state(state_file, state)
 
 
