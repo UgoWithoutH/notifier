@@ -1,10 +1,12 @@
 import tempfile
 import unittest
 from datetime import date
+from email import message_from_string
 from pathlib import Path
 from unittest import mock
 
 from monitors import mintos_invest_bot as bot
+from shared import notifier
 from monitors.mintos_invest_bot import (
     ULID_ALPHABET,
     cents_plan,
@@ -243,6 +245,27 @@ class BothMarketsTest(unittest.TestCase):
             ):
                 bot.invest_notes(None, 160.0, config, None, state)
             self.assertEqual(list(logged["plan"]["plan"]), expected)
+
+
+class SummaryEmailTest(unittest.TestCase):
+    def test_each_purchase_is_detailed_with_the_discount_on_the_secondary_market_only(self):
+        secondary = {"loan": "E (secondaire)", "market": "secondaire", "rate": 12.0, "term_days": 20}
+        stats = {"invested": [
+            {"loan": "E", "market": "primaire", "amount": 30.0, "rate": 11.0, "term_days": 10, "premium": None},
+            {**secondary, "amount": 50.0, "premium": -1.5},
+            {**secondary, "amount": 20.0, "premium": 0.5},
+        ]}
+        with mock.patch.multiple(
+            notifier, SMTP_HOST="h", SMTP_USER="u", SMTP_PASSWORD="p", EMAIL_FROM="u", EMAIL_TO="t",
+        ), mock.patch.object(notifier.smtplib, "SMTP") as smtp:
+            notifier.send_mintos_invest_summary_email(stats)
+        sent = smtp.return_value.__enter__.return_value.sendmail.call_args.args[2]
+        body = message_from_string(sent).get_payload(0).get_payload(decode=True).decode()
+
+        self.assertIn("- E : 30.00 € | taux : 11.00% | durée : 10 j\n", body)
+        self.assertIn("- E (secondaire) : 70.00 € en 2 prêts", body)
+        self.assertIn("• 50.00 € | taux : 12.00% | durée : 20 j | décote : -1.50%", body)
+        self.assertIn("• 20.00 € | taux : 12.00% | durée : 20 j | prime : +0.50%", body)
 
 
 class CaptureTest(unittest.TestCase):

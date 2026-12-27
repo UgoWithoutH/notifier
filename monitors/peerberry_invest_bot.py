@@ -591,6 +591,13 @@ def _to_days(value) -> float | None:
     return days if days > 0 else None
 
 
+def _to_rate(value) -> float | None:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _match_selected_originator(loan_originator_value, selected_originators: list):
     """Match a loan's raw `loanOriginator` field (exact shape unconfirmed -
     could be a name or an id, see module docstring) against the loan
@@ -658,10 +665,7 @@ def _plan_poll(config, tracker, loans: list, budget: float, recently_failed: dic
             available = float(loan.get("availableToInvest"))
         except (TypeError, ValueError):
             available = 0.0
-        try:
-            rate = float(loan.get("interestRate"))
-        except (TypeError, ValueError):
-            rate = None
+        rate = _to_rate(loan.get("interestRate"))
         days = _to_days(loan.get("remainingTerm"))
         if config.loans[name].term_rejection_reason(months_from_days(days)) is not None:
             continue
@@ -1181,7 +1185,8 @@ def run() -> None:
                     originator_stats[matched_originator]["successes"] += 1
                     originator_stats[matched_originator]["invested_amount"] += amount
                     originator_stats[matched_originator]["invested_loans"].append({
-                        "loanId": loan_id, "amount": amount, "term_days": _to_days(loan.get("remainingTerm")),
+                        "loanId": loan_id, "amount": amount, "rate": _to_rate(loan.get("interestRate")),
+                        "term_days": _to_days(loan.get("remainingTerm")),
                     })
                     available_money -= amount
                     log.info("Solde disponible actualisé après investissement : %.2f EUR (investi %.2f EUR dans le prêt %s).", available_money, amount, loan_id)

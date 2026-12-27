@@ -842,6 +842,7 @@ def invest_notes(session: requests.Session, balance: float, config: PlatformConf
                 "loan": f"{name} (secondaire)" if secondary else name, "amount": float(amount), "rate": rate,
                 "market": "secondaire" if secondary else "primaire",
                 "term_days": note_remaining_days(raw[key], today),
+                "premium": _to_float(raw[key].get("premiumOrDiscount")),
             })
             stats["balance_after"] -= amount
             tracker.add(name, amount * ratio)
