@@ -1,5 +1,6 @@
-"""Volume proposé sur le marché, par jour, loan, tranche de durée et de taux,
-dans l'onglet Google Sheets "marché robots" (affiché par la web app).
+"""Volume proposé sur le marché, par jour, loan, tranche de durée et de taux (et
+décote / prime sur le marché secondaire), dans l'onglet Google Sheets "marché
+robots" (affiché par la web app).
 
 La sonde (monitors/market_probe.py) enregistre (`record`) les prêts qu'elle
 voit, sans les critères de la config robot, puis écrit (`record_market`) le
@@ -25,8 +26,9 @@ log = logging.getLogger(__name__)
 
 MARKET_SHEET_NAME = "marché robots"
 PLATFORMS = ["Afranga", "Income Marketplace", "Lendermarket", "Mintos", "Swaper"]
-HEADERS = ["Date", "Société", "Marché", "Durée", "Taux %", "Volume €"]
-BLOCK_STRIDE = len(HEADERS) + 1  # une colonne vide entre deux blocs
+HEADERS = ["Date", "Société", "Marché", "Durée", "Taux %", "Volume €", "Décote / prime %"]
+# La décote / prime occupe l'ancienne colonne vide entre deux blocs : les blocs n'ont pas bougé.
+BLOCK_STRIDE = len(HEADERS)
 FIRST_DATA_ROW = 4
 DEFAULT_HISTORY_DAYS = 90
 UNKNOWN_DURATION = "inconnue"
@@ -48,9 +50,9 @@ def _today() -> date:
 
 
 def _keep_largest(offers: dict, offer_id: str, offer: list) -> None:
-    """Garde le plus grand montant vu, mais la première tranche et le premier
-    taux du jour : la ligne déjà écrite dans l'onglet n'est jamais réduite, un
-    prêt qui change de ligne y serait compté deux fois."""
+    """Garde le plus grand montant vu, mais la première tranche, le premier taux
+    et la première décote / prime du jour : la ligne déjà écrite dans l'onglet
+    n'est jamais réduite, un prêt qui change de ligne y serait compté deux fois."""
     known = offers.setdefault(offer_id, offer)
     if offer[0] > known[0]:
         offers[offer_id] = [offer[0], *known[1:]]
@@ -60,13 +62,17 @@ class MarketLog:
     def __init__(self):
         self._seen: dict = {}
 
-    def record(self, market: str, loan: str, offer_id, rate, months, amount) -> None:
+    def record(self, market: str, loan: str, offer_id, rate, months, amount, premium=None) -> None:
         """Un prêt proposé sur le marché `market` ("primaire" / "secondaire"),
-        à `months` mois de son échéance."""
+        à `months` mois de son échéance. `premium` : décote (négative) ou prime
+        en %, sur le marché secondaire."""
         if offer_id is None or not amount or amount <= 0:
             return
         offers = self._seen.setdefault(f"{market}|{loan}", {})
-        _keep_largest(offers, str(offer_id), [amount, duration_tranche(months), "" if rate is None else floor(rate + 1e-9)])
+        _keep_largest(offers, str(offer_id), [
+            amount, duration_tranche(months), "" if rate is None else floor(rate + 1e-9),
+            "" if premium is None else round(premium, 1) + 0.0,  # + 0.0 : pas de "-0.0"
+        ])
 
     def day_rows(self, state: dict) -> list:
         """Fusionne les prêts enregistrés dans `state` (conservé d'un run à
@@ -84,12 +90,13 @@ class MarketLog:
         totals: dict = {}
         for key, offers in state["offers"].items():
             market, loan = key.split("|", 1)
-            for amount, tranche, rate in offers.values():
-                row_key = (loan, market, tranche, rate)
+            # Les prêts relevés avant l'ajout de la décote / prime n'en ont pas.
+            for amount, tranche, rate, *premium in offers.values():
+                row_key = (loan, market, tranche, rate, premium[0] if premium else "")
                 totals[row_key] = totals.get(row_key, 0.0) + amount
         return [
-            [today, loan, market, tranche, rate, round(volume, 2)]
-            for (loan, market, tranche, rate), volume in sorted(totals.items(), key=lambda item: str(item[0]))
+            [today, loan, market, tranche, rate, round(volume, 2), premium]
+            for (loan, market, tranche, rate, premium), volume in sorted(totals.items(), key=lambda item: str(item[0]))
         ]
 
 
@@ -116,13 +123,15 @@ def _worksheet():
     _call_with_retry(worksheet.update, range_name="A1", values=values, value_input_option="RAW")
     _call_with_retry(worksheet.freeze, rows=FIRST_DATA_ROW - 1)
     _call_with_retry(worksheet.format, "1:3", {"textFormat": {"bold": True}})
-    volume_columns = [
-        gspread.utils.rowcol_to_a1(1, index * BLOCK_STRIDE + len(HEADERS)).rstrip("1") for index in range(len(PLATFORMS))
-    ]
-    _call_with_retry(worksheet.batch_format, [
-        {"range": f"{column}{FIRST_DATA_ROW}:{column}", "format": {"numberFormat": {"type": "NUMBER", "pattern": "#,##0.00 €"}}}
-        for column in volume_columns
-    ])
+    formats = []
+    for header, pattern in (("Volume €", "#,##0.00 €"), ("Décote / prime %", "+0.0;-0.0;0.0")):
+        for index in range(len(PLATFORMS)):
+            column = gspread.utils.rowcol_to_a1(1, index * BLOCK_STRIDE + HEADERS.index(header) + 1).rstrip("1")
+            formats.append({
+                "range": f"{column}{FIRST_DATA_ROW}:{column}",
+                "format": {"numberFormat": {"type": "NUMBER", "pattern": pattern}},
+            })
+    _call_with_retry(worksheet.batch_format, formats)
     return worksheet
 
 
@@ -135,11 +144,11 @@ def merge_history(existing: list, rows: list, history_days: int, today: date) ->
         row = [*row, *[""] * (len(HEADERS) - len(row))]
         if not row[0] or row[3] in OBSOLETE_TRANCHES:
             continue
-        key = tuple(row[:5])
+        key = (*row[:5], row[6])
         merged[key] = max(merged.get(key, 0.0), float(row[5] or 0))
     cutoff = (today - timedelta(days=history_days - 1)).isoformat()
-    kept = [[*key, volume] for key, volume in merged.items() if key[0] >= cutoff]
-    kept.sort(key=lambda row: str(row[1:5]))
+    kept = [[*key[:5], volume, key[5]] for key, volume in merged.items() if key[0] >= cutoff]
+    kept.sort(key=lambda row: str([*row[1:5], row[6]]))
     kept.sort(key=lambda row: row[0], reverse=True)
     return kept
 

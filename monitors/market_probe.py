@@ -139,6 +139,7 @@ def probe_afranga(config, state: dict) -> None:
             market_log.record(
                 market, loan.name, row.get("market_secondary_id" if secondary else "loan_id"),
                 bot._number(row.get("interest_rate")), months, bot._number(row.get("max_principal")),
+                premium=bot._number(row.get("premium")) if secondary else None,
             )
 
 
