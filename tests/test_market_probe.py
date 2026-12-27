@@ -11,6 +11,7 @@ from monitors import income_marketplace_invest_bot as income
 from monitors import market_probe as probe
 from monitors import mintos_invest_bot as mintos
 from monitors import swaper_invest_bot as swaper
+from shared import robot_config
 from shared.market_log import duration_tranche
 
 
@@ -150,9 +151,63 @@ class NoMarketSelectedTest(unittest.TestCase):
     def test_a_platform_without_secondary_market_is_not_read_when_primary_is_off(self):
         config = mock.Mock(probe_minutes=60, probe_primary=False, probe_secondary=True)
         with mock.patch.object(probe, "get_platform_config", return_value=config), \
+                mock.patch.object(probe, "ensure_schedule_interval"), \
                 mock.patch.object(probe, "record_market") as record_market:
             probe.run("swaper")
         record_market.assert_not_called()
+
+
+class WindowAndWaitTest(unittest.TestCase):
+    def _run(self, in_window=True, env=None, low=5, high=10):
+        config = mock.Mock(
+            probe_minutes=60, probe_primary=True, probe_window=(540, 600),
+            probe_wait_min_minutes=low, probe_wait_max_minutes=high,
+        )
+        with mock.patch.dict(os.environ, {"MINTOS_LOGIN_PASS": "", "MINTOS_PROBE_CRON_JOB_ID": "42", **(env or {})}), \
+                mock.patch.object(probe, "get_platform_config", return_value=config), \
+                mock.patch.object(probe, "ensure_schedule_interval") as self.schedule, \
+                mock.patch.object(probe, "in_run_window", return_value=in_window), \
+                mock.patch.object(probe, "apply_startup_jitter") as wait, \
+                mock.patch.object(probe, "load_state", return_value={}), \
+                mock.patch.object(probe, "save_state"), \
+                mock.patch.object(probe, "record_market") as record_market:
+            probe.run("mintos")
+        return [call.args[1] for call in wait.call_args_list], record_market.call_count
+
+    def test_the_probe_waits_between_its_bounds_inside_its_window(self):
+        self.assertEqual(self._run(low=10, high=5), ([(5, 10)], 1))
+        self.assertEqual(self._run(high=None), ([], 1))
+
+    def test_nothing_is_read_outside_the_window(self):
+        self.assertEqual(self._run(in_window=False), ([], 0))
+        # the cron job is still brought in line with the sheet, like the bot
+        self.assertEqual(self.schedule.call_args.args[:2], (60, "42"))
+        self.assertEqual(self.schedule.call_args.kwargs, {"window": (540, 600)})
+
+    def test_the_mintos_login_pass_does_not_check_the_window_or_wait_again(self):
+        self.assertEqual(self._run(in_window=False, env={"MINTOS_LOGIN_PASS": "1"}), ([], 1))
+        self.schedule.assert_not_called()
+
+
+class ProbeColumnsTest(unittest.TestCase):
+    def test_probe_wait_and_window_are_separate_from_the_bot_ones(self):
+        headers = [
+            "Nom", "Pays", "Actif marché primaire", "Taux min", "Taux max", "Pourcentage max du solde par pays",
+            "Pourcentage max du solde par loan", "Montant min", "Montant max", "Répartition équivalente",
+            "Sonde attente borne inférieure", "Sonde attente borne supérieure", "Sonde plage horaire début",
+            "Sonde plage horaire fin", "Temps attente avant démarrage borne inférieure",
+            "Temps attente avant démarrage borne supérieure", "Plage horaire début", "Plage horaire fin",
+        ]
+        row = ["Swaper"] + [""] * 9 + ["0min", "1h", "08:00", "09:30", "2min", "3min", "21:00", "22:00"]
+        worksheet = mock.Mock(get_all_values=mock.Mock(return_value=[headers, row]))
+        with mock.patch.object(robot_config, "get_worksheet_by_name", return_value=worksheet):
+            config = robot_config.get_platform_config("Swaper")
+        self.assertEqual(
+            (config.probe_wait_min_minutes, config.probe_wait_max_minutes, config.probe_window), (0, 60, (480, 570)),
+        )
+        self.assertEqual(
+            (config.startup_wait_min_minutes, config.startup_wait_max_minutes, config.run_window), (2, 3, (1260, 1320)),
+        )
 
 
 class TermInMonthsTest(unittest.TestCase):

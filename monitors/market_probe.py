@@ -15,16 +15,24 @@ Une lecture incomplète (moins de COMPLETE_RATIO des prêts annoncés par le sit
 est écrite quand même, mais le run finit en erreur.
 
 Fréquence : colonne "Temps planification sonde marché" de "config robots" (vide =
-sonde désactivée). C'est la web app (Apps Script) qui l'applique au job
-cron-job.org de la sonde, pas ce module.
+sonde désactivée). La web app (Apps Script) l'applique au job cron-job.org de la
+sonde dès l'enregistrement ; comme le bot, ce module le remet aussi à jour quand
+la feuille diffère du dernier planning gardé dans son state (CRON_JOB_API_KEY et
+<PLATEFORME>_PROBE_CRON_JOB_ID). Une sonde désactivée ne se lançant plus, seule
+la web app la réactive.
 Marchés lus : colonnes "Sonde marché primaire / secondaire" ("x"). Le secondaire
 n'existe que pour Afranga et Mintos.
+Plage horaire et attente avant démarrage : colonnes "Sonde plage horaire début /
+fin" et "Sonde attente borne inférieure / supérieure", indépendantes de celles
+du robot. Comme pour le bot, la 2e passe de connexion Mintos ne les réapplique
+pas.
 Mintos : sans session valide, sort avec le code 75 et le workflow relance la sonde
 avec un vrai Chrome (MINTOS_LOGIN_PASS=1), comme le bot.
 """
 
 import json
 import logging
+import os
 import sys
 import time
 from datetime import date, datetime
@@ -37,6 +45,7 @@ load_dotenv()
 
 import requests
 
+from shared.cron_schedule import apply_startup_jitter, ensure_schedule_interval, format_run_window, in_run_window
 from shared.market_log import market_log, record_market
 from shared.robot_config import get_platform_config, months_from_days
 from shared.session_cache import load_session_state, save_session_state
@@ -400,10 +409,27 @@ def run(key: str) -> None:
     if config.probe_minutes is None:
         log.info("%s: no probe frequency in 'config robots', market not read.", platform)
         return
+    state_file = FOLDER / f"{key}_probe_state.json"
+    first_pass = os.environ.get("MINTOS_LOGIN_PASS") != "1"
+    if first_pass:
+        # Like the bot: the cron job is updated when the sheet differs from the last schedule kept in the state.
+        ensure_schedule_interval(
+            config.probe_minutes, os.environ.get(f"{platform.upper().replace(' ', '_')}_PROBE_CRON_JOB_ID"),
+            state_file, window=config.probe_window,
+        )
     if not (config.probe_primary or (config.probe_secondary and platform in SECONDARY_PLATFORMS)):
         log.info("%s: no market selected for the probe in 'config robots', nothing read.", platform)
         return
-    state_file = FOLDER / f"{key}_probe_state.json"
+    # Like the bot: the Mintos login pass skips what the first pass already did.
+    if first_pass:
+        if not in_run_window(config.probe_window):
+            log.info("%s: outside the probe time window (%s), market not read.", platform, format_run_window(config.probe_window))
+            return
+        low, high = config.probe_wait_min_minutes, config.probe_wait_max_minutes
+        if low is not None and high is not None:
+            apply_startup_jitter(state_file, (min(low, high), max(low, high)))
+        elif low is not None or high is not None:
+            log.warning("%s: the probe wait needs both bounds, starting without waiting.", platform)
     state = load_state(state_file, {})
     state.pop("login_paused_until", None)  # left in the cached states by the removed login pause
     try:

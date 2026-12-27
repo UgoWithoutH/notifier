@@ -15,7 +15,7 @@ concurrency:
 jobs:
   probe:
     runs-on: ubuntu-22.04
-    timeout-minutes: 30
+    timeout-minutes: 150  # includes the startup wait of "config robots" (up to 2h)
 
     steps:
       - name: Checkout repository
@@ -76,6 +76,8 @@ jobs:
           INCOME_MARKETPLACE_PASSWORD: ${{ secrets.INCOME_MARKETPLACE_PASSWORD }}
           INCOME_MARKETPLACE_TOTP_SECRET: ${{ secrets.INCOME_MARKETPLACE_TOTP_SECRET }}
           GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+          CRON_JOB_API_KEY: ${{ secrets.CRON_JOB_API_KEY }}
+          INCOME_MARKETPLACE_PROBE_CRON_JOB_ID: ${{ secrets.INCOME_MARKETPLACE_PROBE_CRON_JOB_ID }}
           GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
         run: python -m monitors.market_probe income
 

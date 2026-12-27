@@ -47,10 +47,19 @@ suivante) :
 - Temps planification sonde marché (colonne facultative, ligne de la
   PLATEFORME, même format) : intervalle entre deux sondes du marché
   (monitors/market_probe.py, workflow séparé du robot). Vide = pas de sonde.
-  C'est la web app (Apps Script) qui l'applique au job cron-job.org de la sonde.
+  La web app (Apps Script) l'applique au job cron-job.org de la sonde, et la
+  sonde le remet à jour comme un bot si la feuille a changé.
 - Sonde marché primaire / secondaire (colonnes facultatives, ligne de la
   PLATEFORME) : "x" = la sonde lit ce marché. Le secondaire n'est lu que sur
   Afranga et Mintos. Colonne absente = marché lu.
+- Sonde attente borne inférieure / supérieure (colonnes facultatives, ligne de
+  la PLATEFORME, même format) : la sonde attend une durée aléatoire entre ces
+  deux bornes avant de lire le marché. Les deux vides = pas d'attente ; une
+  seule renseignée = avertissement et pas d'attente.
+- Sonde plage horaire début / fin (colonnes facultatives, ligne de la
+  PLATEFORME, même format que la plage horaire du robot) : la sonde ne lit le
+  marché que dans cette plage. La web app restreint aussi son cron aux heures
+  de la plage.
 - Temps attente avant démarrage borne inférieure / supérieure (colonnes
   facultatives, ligne de la PLATEFORME, même format) : le robot attend une
   durée aléatoire (jitter) entre ces deux bornes avant de démarrer (0min =
@@ -142,6 +151,10 @@ _OPTIONAL_COLUMN_PREFIXES = {
     "run_end": "plage horaire fin",
     "probe_primary": "sonde marche primaire",
     "probe_secondary": "sonde marche secondaire",
+    "probe_wait_min": "sonde attente borne inf",
+    "probe_wait_max": "sonde attente borne sup",
+    "probe_start": "sonde plage horaire debut",
+    "probe_end": "sonde plage horaire fin",
 }
 
 
@@ -346,6 +359,9 @@ class PlatformConfig:
     probe_minutes: int | None = None
     probe_primary: bool = True
     probe_secondary: bool = True
+    probe_wait_min_minutes: int | None = None
+    probe_wait_max_minutes: int | None = None
+    probe_window: tuple | None = None
 
     def country_cap_label(self) -> str | None:
         return format_cap(self.country_max_pct, self.country_max_amount)
@@ -473,9 +489,11 @@ def get_platform_config(platform: str) -> PlatformConfig:
         ("startup_wait_min", "startup_wait_min_minutes"),
         ("startup_wait_max", "startup_wait_max_minutes"),
         ("schedule_probe", "probe_minutes"),
+        ("probe_wait_min", "probe_wait_min_minutes"),
+        ("probe_wait_max", "probe_wait_max_minutes"),
     ):
         raw = cell(grid[platform_idx], key)
-        minutes = parse_duration_minutes(raw, allow_zero=key.startswith("startup_wait"))
+        minutes = parse_duration_minutes(raw, allow_zero="_wait_" in key)
         if raw and minutes is None:
             log.warning(
                 "Config robot %s : durée '%s' invalide (ex. '5min', '1h 5min', '2j'), valeur par défaut utilisée.",
@@ -496,6 +514,10 @@ def get_platform_config(platform: str) -> PlatformConfig:
         config.run_window = parse_run_window(cell(grid[platform_idx], "run_start"), cell(grid[platform_idx], "run_end"))
     except ValueError as exc:
         log.warning("Config robot %s : %s, le robot tourne toute la journée.", platform, exc)
+    try:
+        config.probe_window = parse_run_window(cell(grid[platform_idx], "probe_start"), cell(grid[platform_idx], "probe_end"))
+    except ValueError as exc:
+        log.warning("Config robot %s : sonde, %s, elle tourne toute la journée.", platform, exc)
     for row in grid[platform_idx + 1:]:
         name = cell(row, "name")
         if not name:

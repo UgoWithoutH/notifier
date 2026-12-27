@@ -17,7 +17,7 @@ jobs:
   # Only a failure of both fails the workflow.
   probe:
     runs-on: ubuntu-22.04
-    timeout-minutes: 20
+    timeout-minutes: 140  # includes the startup wait of "config robots" (up to 2h)
     continue-on-error: true
     outputs:
       ok: ${{ steps.done.outputs.ok }}
@@ -80,6 +80,8 @@ jobs:
           SWAPER_PASSWORD: ${{ secrets.SWAPER_PASSWORD }}
           SWAPER_TOTP_SECRET: ${{ secrets.SWAPER_TOTP_SECRET }}
           GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+          CRON_JOB_API_KEY: ${{ secrets.CRON_JOB_API_KEY }}
+          SWAPER_PROBE_CRON_JOB_ID: ${{ secrets.SWAPER_PROBE_CRON_JOB_ID }}
           GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
         run: xvfb-run -a --server-args="-screen 0 1920x1080x24" python -m monitors.market_probe swaper
 
@@ -127,5 +129,5 @@ jobs:
     needs: probe
     if: ${{ !cancelled() && needs.probe.outputs.ok != 'true' }}
     runs-on: ubuntu-22.04
-    timeout-minutes: 20
+    timeout-minutes: 140
     steps: *probe_steps

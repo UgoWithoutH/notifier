@@ -15,7 +15,7 @@ concurrency:
 jobs:
   probe:
     runs-on: ubuntu-22.04
-    timeout-minutes: 20
+    timeout-minutes: 140  # includes the startup wait of "config robots" (up to 2h)
 
     steps:
       - name: Checkout repository
@@ -59,6 +59,8 @@ jobs:
           AFRANGA_PASSWORD: ${{ secrets.AFRANGA_PASSWORD }}
           AFRANGA_TOTP_SECRET: ${{ secrets.AFRANGA_TOTP_SECRET }}
           GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+          CRON_JOB_API_KEY: ${{ secrets.CRON_JOB_API_KEY }}
+          AFRANGA_PROBE_CRON_JOB_ID: ${{ secrets.AFRANGA_PROBE_CRON_JOB_ID }}
           GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
         run: python -m monitors.market_probe afranga
 
