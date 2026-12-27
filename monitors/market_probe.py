@@ -17,6 +17,8 @@ est écrite quand même, mais le run finit en erreur.
 Fréquence : colonne "Temps planification sonde marché" de "config robots" (vide =
 sonde désactivée). C'est la web app (Apps Script) qui l'applique au job
 cron-job.org de la sonde, pas ce module.
+Marchés lus : colonnes "Sonde marché primaire / secondaire" ("x"). Le secondaire
+n'existe que pour Afranga et Mintos.
 Mintos : sans session valide, sort avec le code 75 et le workflow relance la sonde
 avec un vrai Chrome (MINTOS_LOGIN_PASS=1), comme le bot.
 """
@@ -45,6 +47,8 @@ log = logging.getLogger("market_probe")
 
 FOLDER = Path(__file__).parent
 MINTOS_MAX_PAGES = 200
+# Lendermarket and Income Marketplace have no secondary market; Swaper lists resold loans with the others.
+SECONDARY_PLATFORMS = {"Afranga", "Mintos"}
 # Page asked to Swaper (10000 accepted, verified live 2026-12-26; the site's own page shows 13 loans).
 SWAPER_PAGE_SIZE = 5000
 # Income Marketplace always returns 20 loans per page, in 3-4 s whatever the page: pages are read in parallel
@@ -126,7 +130,12 @@ def probe_afranga(config, state: dict) -> None:
         session = requests.Session()
         login(session)
     save_session_state(session, bot.SESSION_STATE_FILE)
-    for market, page_url in (("primaire", bot.PRIMARY_PAGE_URL), ("secondaire", bot.SECONDARY_PAGE_URL)):
+    for market, enabled, page_url in (
+        ("primaire", config.probe_primary, bot.PRIMARY_PAGE_URL),
+        ("secondaire", config.probe_secondary, bot.SECONDARY_PAGE_URL),
+    ):
+        if not enabled:
+            continue
         for row in bot.fetch_market(session, page_url, {}).rows:
             loan = config.find_loan((row.get("originator") or {}).get("name"))
             if loan is None:
@@ -239,6 +248,33 @@ def probe_income(config, state: dict) -> None:
         _raise_if_incomplete(problems)
 
 
+def iter_mintos_notes(session, headers: dict, market: str, company_ids: list):
+    """Yields `(new notes, number of notes announced)` for every page of the `market` ("primary" / "secondary")
+    listing."""
+    from monitors import mintos_invest_bot as bot
+
+    # Several investors can sell shares of the same note.
+    key = "shareId" if market == "secondary" else "isin"
+    read = set()
+    for number in range(1, MINTOS_MAX_PAGES + 1):
+        r = session.post(
+            f"{bot.API_BASE}/note-series/{market}", headers=headers, timeout=60,
+            json=bot.listing_body(company_ids, number),
+        )
+        bot._check_authenticated(r)
+        if not r.ok:
+            raise IncompleteListing(f"the {market} listing returned HTTP {r.status_code}")
+        data = r.json() or {}
+        pagination = data.get("pagination") or {}
+        listed = data.get("items") or []
+        total = _announced_total(listed, pagination.get("total"))
+        notes = [note for note in listed if note.get(key) not in read]
+        read.update(note.get(key) for note in notes)
+        yield notes, total
+        if not pagination.get("hasNextPage"):
+            return
+
+
 def probe_mintos(config, state: dict) -> None:
     from monitors import mintos_invest_bot as bot
 
@@ -251,17 +287,35 @@ def probe_mintos(config, state: dict) -> None:
     lenders = bot.fetch_lenders(session)
     today = _today()
     problems = []
+    markets = [
+        market for market, enabled in (("primary", config.probe_primary), ("secondary", config.probe_secondary))
+        if enabled
+    ]
     for name in config.loans:
         ids = bot.resolve_lender_ids(name, lenders)
-        notes = bot.fetch_primary_notes(session, headers, ids, MINTOS_MAX_PAGES) if ids else []
-        if notes is None:
-            problems.append(f"{name}: the listing failed")
-        for note in notes or []:
-            if note.get("manualInvestmentAllowed"):
-                market_log.record(
-                    "primaire", name, note.get("isin"), bot._to_float(note.get("interestRate")),
-                    months_from_days(bot.note_remaining_days(note, today), today), bot.note_available_eur(note),
-                )
+        for market in markets if ids else []:
+            read, total = 0, 0
+            try:
+                for notes, total in iter_mintos_notes(session, headers, market, ids):
+                    read += len(notes)
+                    for note in notes:
+                        if note.get("assetType", "loans") != "loans" or not note.get("manualInvestmentAllowed"):
+                            continue
+                        secondary = market == "secondary"
+                        share = note.get("shareAmount") or {}
+                        market_log.record(
+                            "secondaire" if secondary else "primaire", name,
+                            note.get("shareId" if secondary else "isin"), bot._to_float(note.get("interestRate")),
+                            months_from_days(bot.note_remaining_days(note, today), today),
+                            (bot._to_float(share.get("amount")) if share.get("currency") == "EUR" else None)
+                            if secondary else bot.note_available_eur(note),
+                            premium=(bot._to_float(note.get("premiumOrDiscount")) or 0.0) if secondary else None,
+                        )
+            except IncompleteListing as exc:
+                problems.append(f"{name}: {exc}")
+                continue
+            log.info("%s: %d of %d %s notes read.", name, read, total, market)
+            _check_complete(problems, f"{name} ({market})", read, total)
     # The cookie slides forward at every call: saved again for the bot.
     save_session_state(session, bot.SESSION_STATE_FILE)
     _raise_if_incomplete(problems)
@@ -345,6 +399,9 @@ def run(key: str) -> None:
     config = get_platform_config(platform)
     if config.probe_minutes is None:
         log.info("%s: no probe frequency in 'config robots', market not read.", platform)
+        return
+    if not (config.probe_primary or (config.probe_secondary and platform in SECONDARY_PLATFORMS)):
+        log.info("%s: no market selected for the probe in 'config robots', nothing read.", platform)
         return
     state_file = FOLDER / f"{key}_probe_state.json"
     state = load_state(state_file, {})

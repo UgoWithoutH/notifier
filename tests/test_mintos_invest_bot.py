@@ -137,5 +137,132 @@ class PlanAndConfirmTest(unittest.TestCase):
         self.assertNotEqual(ulid, generate_ulid(now_ms=1_700_000_000_000))
 
 
+class FakeResponse:
+    def __init__(self, payload, ok=True):
+        self.payload, self.ok, self.status_code, self.text = payload, ok, 200 if ok else 400, str(payload)
+
+    def json(self):
+        return self.payload
+
+
+def share(share_id="s1", **overrides) -> dict:
+    """A share on sale: 100 EUR of principal for 101 EUR (1 % premium)."""
+    values = {
+        "shareId": share_id, "isin": "LVX9", "manualInvestmentAllowed": True, "interestRate": 12,
+        "maturityDate": "2026-03-01", "premiumOrDiscount": 1, "weightedAverageYieldToMaturity": "6.0",
+        "shareAmount": {"currency": "EUR", "amount": "100"}, "sharePrice": {"currency": "EUR", "amount": "101"},
+    }
+    values.update(overrides)
+    return values
+
+
+class PrimaryListingTest(unittest.TestCase):
+    def test_a_note_listed_on_two_pages_counts_once_and_best_rate_comes_first(self):
+        pages = [[("A", 10), ("B", 10)], [("B", 10), ("C", 12)]]
+
+        def post(_url, json, **_kwargs):
+            number = json["pagination"]["page"]
+            return FakeResponse({
+                "items": [{"isin": isin, "interestRate": rate} for isin, rate in pages[number - 1]],
+                "pagination": {"hasNextPage": number < len(pages)},
+            })
+
+        with mock.patch.object(bot, "_check_authenticated"):
+            notes = bot.fetch_primary_notes(mock.Mock(post=post), {}, [130])
+        self.assertEqual([n["isin"] for n in notes], ["C", "A", "B"])
+
+
+class ShareRulesTest(unittest.TestCase):
+    RULES = dict(secondary_active=True, min_rate=12, max_months=3, max_premium=1)
+
+    def test_sheet_bounds_and_real_yield(self):
+        rules = loan(**self.RULES)
+        self.assertIsNone(bot.share_rejection_reason(share(), rules, TODAY))
+        self.assertIn("décote/prime", bot.share_rejection_reason(share(premiumOrDiscount=2), rules, TODAY))
+        self.assertIn("taux", bot.share_rejection_reason(share(interestRate=10), rules, TODAY))
+        self.assertIn("nul ou négatif", bot.share_rejection_reason(
+            share(weightedAverageYieldToMaturity="-0.4"), rules, TODAY))
+
+    def test_no_share_is_left_with_a_rest_under_one_euro(self):
+        config = PlatformConfig(platform="Mintos", country_max_pct=None, loans={"E": loan()})
+        lookup = {"a": ("E",), "b": ("E",)}
+        self.assertEqual(bot.cents_plan({"a": 100.5, "b": 101}, lookup, config, {"a": 101, "b": 101}),
+                         {"a": 100.0, "b": 101.0})
+
+
+class SecondaryPurchaseTest(unittest.TestCase):
+    def _buy(self, price_in_cart):
+        cart, posted = [], []
+
+        def post(url, json, **_kwargs):
+            posted.append(url)
+            if url == bot.SHARES_ADD_URL:
+                cart.extend({"shareId": item["id"], "investmentAmountWithPremiumOrDiscount":
+                             {"currency": "EUR", "amount": price_in_cart or item["price"]}} for item in json)
+                return FakeResponse({})
+            return FakeResponse({"successfulItems": [{"id": "s1"}], "failedItems": []})
+
+        session = mock.Mock(post=post, get=lambda *a, **k: FakeResponse({"items": list(cart)}),
+                            delete=lambda *a, **k: cart.clear() or FakeResponse({}))
+        with mock.patch.object(bot, "save_state"), mock.patch.object(bot, "_log_invest_diagnostics"), \
+                mock.patch.object(bot, "_check_authenticated"), \
+                mock.patch.object(bot, "_balance_available", return_value=500.0):
+            result = bot.buy_notes(session, {}, {"s1": 50.0}, {}, secondary=True)
+        return result, posted
+
+    def test_buys_the_share_at_the_planned_price(self):
+        (succeeded, failed, fatal), posted = self._buy(None)
+        self.assertEqual((succeeded, failed, fatal), ({"s1": 50.0}, {}, False))
+        self.assertEqual(posted, [bot.SHARES_ADD_URL, bot.SHARES_CONFIRM_URL])
+
+    def test_never_confirms_a_cart_with_another_amount(self):
+        (succeeded, _failed, fatal), posted = self._buy("101")
+        self.assertEqual((succeeded, fatal), ({}, True))
+        self.assertEqual(posted, [bot.SHARES_ADD_URL])
+
+
+class BothMarketsTest(unittest.TestCase):
+    def test_best_real_yield_first_then_shortest_and_secondary_pause_keeps_primary(self):
+        config = PlatformConfig(platform="Mintos", country_max_pct=None,
+                                loans={"Evergreen Finance": loan(secondary_active=True, max_amount=60)})
+        primary = [note(isin="P12", interestRate=12, maturityDate="2030-01-01")]
+        shares = [
+            share("premium", weightedAverageYieldToMaturity="6.0", maturityDate="2030-01-01"),
+            share("long", weightedAverageYieldToMaturity="14.04", maturityDate="2031-01-01"),
+            share("short", weightedAverageYieldToMaturity="13.96", maturityDate="2030-06-01"),
+        ]
+        for state, expected in (({}, ["short", "long", "P12"]),
+                                ({"secondary_blocked_until": float("inf")}, ["P12"])):
+            logged = {}
+            with mock.patch.multiple(
+                bot, DRY_RUN=True, fetch_loan_investments=mock.Mock(return_value=[]), get_csrf_token=mock.DEFAULT,
+                fetch_lenders=mock.Mock(return_value=LENDERS), report_missing_loans=mock.DEFAULT,
+                fetch_primary_notes=mock.Mock(return_value=primary),
+                fetch_secondary_shares=mock.Mock(return_value=shares),
+                _log_invest_diagnostics=lambda tag, **fields: logged.__setitem__(tag, fields),
+            ):
+                bot.invest_notes(None, 160.0, config, None, state)
+            self.assertEqual(list(logged["plan"]["plan"]), expected)
+
+
+class CaptureTest(unittest.TestCase):
+    def test_exchanges_are_recorded_without_session_secrets(self):
+        session = bot.requests.Session()
+        response = mock.Mock(url="https://x", status_code=200, text="{}", headers={"Set-Cookie": "secret"})
+        response.request = mock.Mock(method="POST", body=b'{"a": 1}',
+                                     headers={"Cookie": "secret", "Anti-Csrf-Token": "secret"})
+        with mock.patch.object(bot, "_log_invest_diagnostics") as log:
+            with bot._capture_exchanges(session):
+                session.hooks["response"][0](response)
+        self.assertNotIn("secret", str(log.call_args))
+        self.assertEqual(session.hooks["response"], [])
+
+    def test_site_code_snippets_around_the_cart_calls(self):
+        files = {"a.js": "x" * 5000 + 'o.SHARES_BASE_URL="/v1/cart/note-series-shares"' + "y" * 5000}
+        snippets = bot._site_code_snippets(files)
+        self.assertEqual(len(snippets), 1)
+        self.assertIn("note-series-shares", snippets[0]["code"])
+
+
 if __name__ == "__main__":
     unittest.main()

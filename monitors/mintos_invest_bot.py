@@ -1,9 +1,16 @@
-"""Mintos primary-market auto-invest bot (loan Notes only, never bonds).
+"""Mintos auto-invest bot (primary + secondary market, loan Notes only, never bonds).
 
 Driven by the "config robots" Google Sheet like the other invest bots
 (Mintos platform row + one row per lending company, e.g. "Evergreen Finance").
 The invest rules (rate, amount, caps,
 equal split, remaining term) are the shared ones of shared/robot_config.py.
+"Actif marché primaire" drives the primary market, "Actif marché secondaire"
+(+ rate / remaining months / discount-premium bounds, like Afranga) the
+secondary market: notes shares sold by other investors, paid at their price
+(premium or discount included). When a secondary market is active, both markets
+are served together, best real yield first (primary: interest rate; secondary:
+Mintos' weighted yield to maturity, premium included), then shortest term. A
+share with a yield of 0 or less is never bought.
 
 Pure HTTP on the same authenticated session as the diversification report
 (cookies PHPSESSID / MW_SESSION_ID + `Anti-Csrf-Token` header).
@@ -27,6 +34,17 @@ Endpoints (marketplace-api/v1, all under https://www.mintos.com/webapp/api):
     POST   cart/note-series             add notes: [{"isin", "amount": "<EUR as string>"}]
     DELETE cart/note-series             empty the cart
     POST   cart/note-series/confirm     buy EVERYTHING in the cart:     {"reference": <ULID>}
+    POST   note-series/secondary        secondary-market listing (shares on sale)
+    GET    cart/note-series-shares      current shares cart (separate from the notes cart)
+    POST   ../v2/cart/note-series-shares    add shares: [{"id": <shareId>, "price": "<EUR as string>"}]
+    DELETE cart/note-series-shares      empty the shares cart
+    POST   cart/note-series-shares/confirm  buy EVERYTHING in it:   {"reference": <ULID>}
+
+The secondary cart calls come from the site's JavaScript (2026-12-27) and have
+never bought anything yet: every attempt records its HTTP exchanges, the listing
+items and the site's cart code in the diagnostics attached to the email. The cart
+is only confirmed when it shows exactly the planned amounts, and a failed
+secondary purchase pauses the secondary market only.
 
 The first five were verified against the live site (read-only, nothing was
     ever bought while building this bot). The confirm endpoint comes from the
@@ -53,10 +71,13 @@ MINTOS_MIN_INVESTMENT_AMOUNT (default 10), MINTOS_CRON_JOB_ID.
 import json
 import logging
 import os
+import re
 import secrets
 import sys
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from math import floor
 from pathlib import Path
@@ -102,6 +123,11 @@ API_BASE = "https://www.mintos.com/webapp/api/marketplace-api/v1"
 PRIMARY_URL = f"{API_BASE}/note-series/primary"
 CART_URL = f"{API_BASE}/cart/note-series"
 CONFIRM_URL = f"{CART_URL}/confirm"
+SECONDARY_URL = f"{API_BASE}/note-series/secondary"
+SHARES_CART_URL = f"{API_BASE}/cart/note-series-shares"
+SHARES_ADD_URL = "https://www.mintos.com/webapp/api/marketplace-api/v2/cart/note-series-shares"
+SHARES_CONFIRM_URL = f"{SHARES_CART_URL}/confirm"
+CURRENCIES_URL = f"{API_BASE}/currencies"
 
 STATE_FILE = Path(__file__).parent / "mintos_invest_state.json"
 CRON_SCHEDULE_STATE_FILE = Path(__file__).parent / "mintos_cron_schedule_state.json"
@@ -116,8 +142,13 @@ MORE_ATTEMPTS = os.environ.get("MINTOS_MORE_ATTEMPTS") == "1"
 NEED_LOGIN_EXIT_CODE = 75
 
 MAX_PASSES = 3
-LISTING_PAGE_SIZE = 30
+# Larger pages fall back to 30.
+LISTING_PAGE_SIZE = 300
 MAX_LISTING_PAGES = 30
+SECONDARY_MAX_PAGES = 100
+# Minimum per note series on the secondary market (GET currencies, 2026-12-27): no smaller rest is left on a share.
+SECONDARY_MIN_LEFT = 1.0
+MAX_SITE_CODE_CHARS = 300_000
 SESSION_ALERT_INTERVAL_SECONDS = 6 * 3600
 PURCHASE_BLOCK_SECONDS = 6 * 3600
 MAX_INVEST_DIAGNOSTICS_EMAIL_CHARS = 2_000_000
@@ -127,7 +158,9 @@ DAYS_PER_MONTH = 30.4375
 DEFAULT_STATE = {
     "missing_gates": {},
     "bot_cart_isins": [],
+    "bot_cart_shares": [],
     "purchase_blocked_until": 0,
+    "secondary_blocked_until": 0,
     "session_alert_at": 0,
 }
 
@@ -253,17 +286,48 @@ def floor_cents(amount: float) -> float:
     return floor(amount * 100 + 1e-6) / 100
 
 
-def cents_plan(plan: dict, lookup: dict, config: PlatformConfig) -> dict:
+def cents_plan(plan: dict, lookup: dict, config: PlatformConfig, shares: dict | None = None) -> dict:
     """Round each planned amount down to the cent (Mintos accepts cents) and
-    drop what falls under the loan's minimum."""
+    drop what falls under the loan's minimum. `shares`: {share id: price} of the
+    secondary offers, never left with a rest under SECONDARY_MIN_LEFT."""
     result = {}
     for isin, amount in plan.items():
         loan = config.loans[lookup[isin][0]]
         minimum = loan.min_amount if loan.min_amount is not None else MIN_INVESTMENT_AMOUNT
         rounded = floor_cents(amount)
+        price = (shares or {}).get(isin)
+        if price is not None and 0.005 < price - rounded < SECONDARY_MIN_LEFT:
+            rounded = floor_cents(price - SECONDARY_MIN_LEFT)
         if rounded > 0 and rounded >= minimum:
             result[isin] = rounded
     return result
+
+
+def _money(value) -> float | None:
+    """Amount of a Mintos {"currency", "amount"} object, None unless in EUR."""
+    if not isinstance(value, dict) or value.get("currency") != "EUR":
+        return None
+    return _to_float(value.get("amount"))
+
+
+def share_rejection_reason(share: dict, loan: LoanConfig, today: date) -> str | None:
+    """None if this share on sale may be bought for its lending company row."""
+    if not share.get("manualInvestmentAllowed"):
+        return "investissement manuel non autorisé"
+    if not _money(share.get("shareAmount")) or not _money(share.get("sharePrice")):
+        return "offre non disponible en EUR"
+    reason = loan.secondary_rejection_reason(
+        _to_float(share.get("interestRate")), _to_float(share.get("premiumOrDiscount")),
+        note_remaining_months(share, today),
+    )
+    if reason is not None:
+        return reason
+    real_yield = _to_float(share.get("weightedAverageYieldToMaturity"))
+    if real_yield is None:
+        return "rendement réel inconnu"
+    if real_yield <= 0:
+        return f"rendement réel {real_yield}% nul ou négatif"
+    return None
 
 
 ULID_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
@@ -292,11 +356,12 @@ def _cart_isins(payload) -> set:
 
 
 def _item_isins(item) -> set:
-    """ISINs of one confirm result item: Mintos identifies the note by `id`
-    (verified on a live purchase), `isin` anywhere inside is also accepted."""
+    """Ids of one confirm result item: Mintos identifies the note by `id`
+    (verified on a live purchase), `isin` anywhere inside is also accepted, and
+    `shareId` for the secondary market."""
     found = _cart_isins(item)
-    if isinstance(item, dict) and isinstance(item.get("id"), str):
-        found.add(item["id"])
+    if isinstance(item, dict):
+        found.update(item[key] for key in ("id", "shareId") if isinstance(item.get(key), str))
     return found
 
 
@@ -328,32 +393,59 @@ def fetch_lenders(session: requests.Session) -> list:
     return (r.json() or {}).get("items") or []
 
 
+def listing_body(company_ids: list, page: int) -> dict:
+    """Body of the note-series listings (primary and secondary). Sorted by listing date: sorted by rate, the many
+    notes of equal rate are shuffled from one page to the next (seen twice, others never)."""
+    return {
+        "pledgeTypeGroups": None, "countries": None, "lenderCompanies": company_ids, "lenderGroups": None,
+        "minLendingCompanyRiskScore": None, "maxLendingCompanyRiskScore": None, "lateLoanExposure": None,
+        "scheduleTypes": None, "isin": None, "minInterestRate": None, "maxInterestRate": None,
+        "termFrom": None, "termTo": None,
+        "sorting": {"sortField": "listedAt", "sortOrder": "DESC"},
+        "pagination": {"maxResults": LISTING_PAGE_SIZE, "page": page},
+        "minAmount": None,
+    }
+
+
 def fetch_primary_notes(session: requests.Session, headers: dict, company_ids: list,
                         max_pages: int = MAX_LISTING_PAGES) -> list | None:
     """Primary-market loan Notes of the given lending companies (all pages,
     best rate first). None if the listing could not be read completely."""
-    notes = []
+    notes: dict = {}
     for page in range(1, max_pages + 1):
-        body = {
-            "pledgeTypeGroups": None, "countries": None, "lenderCompanies": company_ids, "lenderGroups": None,
-            "minLendingCompanyRiskScore": None, "maxLendingCompanyRiskScore": None, "lateLoanExposure": None,
-            "scheduleTypes": None, "isin": None, "minInterestRate": None, "maxInterestRate": None,
-            "termFrom": None, "termTo": None,
-            "sorting": {"sortField": "interestRate", "sortOrder": "DESC"},
-            "pagination": {"maxResults": LISTING_PAGE_SIZE, "page": page},
-            "minAmount": None,
-        }
-        r = session.post(PRIMARY_URL, json=body, headers=headers, timeout=30)
+        r = session.post(PRIMARY_URL, json=listing_body(company_ids, page), headers=headers, timeout=30)
         _check_authenticated(r)
         if not r.ok:
             log.error("Mintos primary listing returned HTTP %s (page %d).", r.status_code, page)
             return None
         data = r.json() or {}
-        notes += [n for n in data.get("items") or [] if n.get("assetType", "loans") == "loans"]
+        # By ISIN: a note listed while reading shifts the pages, and a note counted twice takes budget twice.
+        notes.update((n.get("isin"), n) for n in data.get("items") or [] if n.get("assetType", "loans") == "loans")
         if not (data.get("pagination") or {}).get("hasNextPage"):
-            return notes
-    log.warning("Mintos primary listing truncated after %d pages.", max_pages)
-    return notes
+            break
+    else:
+        log.warning("Mintos primary listing truncated after %d pages.", max_pages)
+    return sorted(notes.values(), key=lambda note: _to_float(note.get("interestRate")) or 0.0, reverse=True)
+
+
+def fetch_secondary_shares(session: requests.Session, headers: dict, company_ids: list) -> list | None:
+    """Shares on sale of the given lending companies (all pages). None if the
+    listing could not be read."""
+    shares: dict = {}
+    for page in range(1, SECONDARY_MAX_PAGES + 1):
+        r = session.post(SECONDARY_URL, json=listing_body(company_ids, page), headers=headers, timeout=60)
+        _check_authenticated(r)
+        if not r.ok:
+            log.error("Mintos secondary listing returned HTTP %s (page %d).", r.status_code, page)
+            return None
+        data = r.json() or {}
+        for share in data.get("items") or []:
+            if share.get("assetType", "loans") == "loans" and share.get("shareId"):
+                shares[share["shareId"]] = share
+        if not (data.get("pagination") or {}).get("hasNextPage"):
+            return list(shares.values())
+    log.warning("Mintos secondary listing truncated after %d pages.", SECONDARY_MAX_PAGES)
+    return list(shares.values())
 
 
 def _log_http(tag: str, r: requests.Response | None, **fields) -> None:
@@ -363,19 +455,112 @@ def _log_http(tag: str, r: requests.Response | None, **fields) -> None:
     )
 
 
-def _clear_cart(session: requests.Session, headers: dict) -> bool:
-    r = session.delete(CART_URL, headers=headers, timeout=20)
+def _redact_headers(headers) -> dict:
+    return {
+        key: "<redacted>" if any(word in key.lower() for word in ("cookie", "token", "csrf", "auth")) else value
+        for key, value in headers.items()
+    }
+
+
+@contextmanager
+def _capture_exchanges(session: requests.Session):
+    """Records every HTTP exchange of the session in the diagnostics, without its secrets."""
+    def record(r, **_kwargs):
+        body = r.request.body
+        _log_invest_diagnostics(
+            "secondary_http", method=r.request.method, url=r.url, status=r.status_code,
+            request_headers=_redact_headers(r.request.headers),
+            request_body=body.decode("utf-8", "replace") if isinstance(body, bytes) else body,
+            response_headers=_redact_headers(r.headers), response_body=r.text[:50_000],
+        )
+
+    session.hooks["response"].append(record)
+    try:
+        yield
+    finally:
+        session.hooks["response"].remove(record)
+
+
+# Most useful first: the capture stops at MAX_SITE_CODE_CHARS.
+SITE_CODE_KEYWORDS = (
+    "note-series-shares", "confirmShares(", "confirmShareCart", "addShare([", "updateShare(", "setInvestmentError(",
+    "investShares", "investmentAmountWithPremiumOrDiscount", "NOTE_SERIES_LOCKED", "minInvestmentInOneNoteSeries",
+    "setNoteSeriesCartShares",
+)
+
+
+def _site_code_snippets(files: dict) -> list:
+    """Extracts around SITE_CODE_KEYWORDS of the site's JavaScript files {name: source}."""
+    snippets, seen, size = [], {}, 0
+    for keyword in SITE_CODE_KEYWORDS:
+        for name, source in files.items():
+            for match in re.finditer(re.escape(keyword), source):
+                if any(start <= match.start() < end for start, end in seen.get(name, [])):
+                    continue
+                start, end = max(0, match.start() - 1200), match.end() + 1200
+                seen.setdefault(name, []).append((start, end))
+                snippet = source[start:end]
+                size += len(snippet)
+                if size > MAX_SITE_CODE_CHARS:
+                    return snippets
+                snippets.append({"file": name, "keyword": keyword, "code": snippet})
+    return snippets
+
+
+def _fetch_site_code() -> dict:
+    """{name: source} of every JavaScript file of the Mintos web app (public, no session)."""
+    base = "https://assets.mintos.com/webapp/"
+
+    def get(url: str) -> str:
+        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
+        return r.text if r.ok else ""
+
+    page = get("https://www.mintos.com/fr/login/")
+    with ThreadPoolExecutor(8) as pool:
+        urls = sorted(set(re.findall(re.escape(base) + r"[\w.\-]+\.js", page)))
+        files = dict(zip(urls, pool.map(get, urls)))
+        # The other files are only listed, as chunk id -> hash, in the webpack runtime.
+        chunks = [
+            f"{base}{number}.{digest}.js" for source in list(files.values())
+            for number, digest in re.findall(r'[{,](\d+):"([0-9a-f]{20})"', source)
+        ]
+        missing = [url for url in dict.fromkeys(chunks) if url not in files]
+        files.update(zip(missing, pool.map(get, missing)))
+    return {url.rsplit("/", 1)[-1]: source for url, source in files.items()}
+
+
+def _capture_secondary_context(session: requests.Session, share_items: list, rejected_items: list) -> None:
+    """What is needed besides the HTTP exchanges to fix the secondary purchase. Never fails the run."""
+    _log_invest_diagnostics("secondary_listing_items", planned=share_items, rejected_sample=rejected_items[:5])
+    try:
+        with _capture_exchanges(session):
+            session.get(CURRENCIES_URL, timeout=20)
+        _log_invest_diagnostics("secondary_site_code", snippets=_site_code_snippets(_fetch_site_code()))
+    except Exception:
+        log.exception("Could not capture the Mintos secondary market context.")
+        _log_invest_diagnostics("secondary_capture_failed", traceback=traceback.format_exc())
+
+
+def _clear_cart(session: requests.Session, headers: dict, secondary: bool = False) -> bool:
+    r = session.delete(SHARES_CART_URL if secondary else CART_URL, headers=headers, timeout=20)
     _log_http("cart_clear", r)
     return r.ok
 
 
-def _read_cart(session: requests.Session, headers: dict) -> set | None:
-    r = session.get(CART_URL, headers=headers, timeout=20)
+def _read_cart(session: requests.Session, headers: dict, secondary: bool = False) -> dict | None:
+    """{ISIN or share id: price in the cart (secondary only)}, None if unreadable."""
+    r = session.get(SHARES_CART_URL if secondary else CART_URL, headers=headers, timeout=20)
     _check_authenticated(r)
     if not r.ok:
         _log_http("cart_read_failed", r)
         return None
-    return _cart_isins(r.json())
+    if not secondary:
+        return dict.fromkeys(_cart_isins(r.json()))
+    # An item without share id still counts: the cart is not empty.
+    return {
+        item.get("shareId") or f"?{number}": _money(item.get("investmentAmountWithPremiumOrDiscount"))
+        for number, item in enumerate(r.json().get("items") or [])
+    }
 
 
 def _balance_available(session: requests.Session) -> float | None:
@@ -390,37 +575,51 @@ class CartBusyError(RuntimeError):
     """The cart holds notes the bot did not add: it must not be confirmed."""
 
 
-def buy_notes(session: requests.Session, headers: dict, plan: dict, state: dict) -> tuple:
-    """Add the planned notes to an empty cart and confirm it. Returns
-    (succeeded {isin: amount}, failed {isin: reason}, fatal), `fatal` meaning
-    the purchase flow itself failed (nothing can be trusted, buying is paused).
-    Raises CartBusyError (nothing touched) if the cart is not the bot's own."""
+def buy_notes(session: requests.Session, headers: dict, plan: dict, state: dict, secondary: bool = False) -> tuple:
+    """Add the planned notes (`secondary`: shares, {share id: price}) to an empty
+    cart and confirm it. Returns (succeeded {id: amount}, failed {id: reason},
+    fatal), `fatal` meaning the purchase flow itself failed (nothing can be
+    trusted, buying is paused). Raises CartBusyError (nothing touched) if the
+    cart is not the bot's own."""
     planned = set(plan)
-    in_cart = _read_cart(session, headers)
+    owned = "bot_cart_shares" if secondary else "bot_cart_isins"
+    in_cart = _read_cart(session, headers, secondary)
     if in_cart is None:
         return {}, {i: "panier illisible" for i in planned}, True
     if in_cart:
-        if not in_cart <= set(state.get("bot_cart_isins") or []):
-            _log_invest_diagnostics("cart_not_empty_skipped", cart_isins=sorted(in_cart))
+        if not set(in_cart) <= set(state.get(owned) or []):
+            _log_invest_diagnostics("cart_not_empty_skipped", cart_isins=sorted(in_cart), secondary=secondary)
             raise CartBusyError(f"{len(in_cart)} note(s) ajoutée(s) manuellement au panier Mintos")
-        _clear_cart(session, headers)
+        _clear_cart(session, headers, secondary)
 
-    state["bot_cart_isins"] = sorted(planned)
+    state[owned] = sorted(planned)
     save_state(STATE_FILE, state)
-    items = [{"amount": f"{amount:.2f}", "isin": isin} for isin, amount in plan.items()]
+    if secondary:
+        items = [{"price": f"{amount:.2f}", "id": share_id} for share_id, amount in plan.items()]
+    else:
+        items = [{"amount": f"{amount:.2f}", "isin": isin} for isin, amount in plan.items()]
     try:
-        r = session.post(CART_URL, json=items, headers=headers, timeout=30)
+        r = session.post(SHARES_ADD_URL if secondary else CART_URL, json=items, headers=headers, timeout=30)
         _log_http("cart_add", r, request=items)
         if not r.ok:
             return {}, {i: f"ajout au panier refusé (HTTP {r.status_code})" for i in planned}, True
-        cart_now = _read_cart(session, headers)
-        if cart_now != planned:
-            _log_invest_diagnostics("cart_mismatch", expected=sorted(planned), actual=sorted(cart_now or []))
+        cart_now = _read_cart(session, headers, secondary)
+        matches = cart_now is not None and set(cart_now) == planned
+        if matches and secondary:
+            # Never confirm another amount than the planned one: the add format has never been used yet.
+            matches = all(
+                price is not None and abs(price - plan[share_id]) < 0.011 for share_id, price in cart_now.items()
+            )
+        if not matches:
+            _log_invest_diagnostics("cart_mismatch", expected=plan, actual=cart_now)
             return {}, {i: "le panier ne correspond pas au plan" for i in planned}, True
 
         before = _balance_available(session)
         reference = generate_ulid()
-        r = session.post(CONFIRM_URL, json={"reference": reference}, headers=headers, timeout=60)
+        r = session.post(
+            SHARES_CONFIRM_URL if secondary else CONFIRM_URL, json={"reference": reference}, headers=headers,
+            timeout=60,
+        )
         _log_http("cart_confirm", r, request={"reference": reference}, balance_before=before, plan=plan)
         if not r.ok:
             return {}, {i: f"confirmation refusée (HTTP {r.status_code})" for i in planned}, True
@@ -429,6 +628,8 @@ def buy_notes(session: requests.Session, headers: dict, plan: dict, state: dict)
             parsed = parse_confirm_response(r.json(), planned)
         except ValueError:
             parsed = None
+        if parsed is not None and secondary and not (parsed[0] or parsed[1]):
+            parsed = None  # items identified another way than expected: trust the balance
         if parsed is not None:
             succeeded, failed = parsed
             for isin in planned - succeeded - set(failed):
@@ -452,19 +653,19 @@ def buy_notes(session: requests.Session, headers: dict, plan: dict, state: dict)
     finally:
         # The confirm buys the whole cart: never leave anything behind.
         try:
-            leftover = _read_cart(session, headers)
+            leftover = _read_cart(session, headers, secondary)
             if leftover:
-                _clear_cart(session, headers)
+                _clear_cart(session, headers, secondary)
         except Exception:
             log.exception("Could not verify/empty the Mintos cart after the purchase.")
-        state["bot_cart_isins"] = []
+        state[owned] = []
         save_state(STATE_FILE, state)
 
 
 # ------------------------------------------------------------------- main step
 
-def invest_primary_notes(session: requests.Session, balance: float, config: PlatformConfig,
-                         geo_snapshot: dict | None, state: dict) -> dict:
+def invest_notes(session: requests.Session, balance: float, config: PlatformConfig,
+                 geo_snapshot: dict | None, state: dict) -> dict:
     stats = {
         "balance_before": balance, "balance_after": balance, "invested": [], "failures": 0,
         "failed_attempts": [], "invest_attempts": 0, "problems": [],
@@ -478,16 +679,22 @@ def invest_primary_notes(session: requests.Session, balance: float, config: Plat
     _log_invest_diagnostics(
         "run_start", balance=balance, keep_uninvested=config.keep_uninvested,
         investable=config.investable_balance(balance), active_lenders=config.active_names(),
-        dry_run=DRY_RUN, min_investment=MIN_INVESTMENT_AMOUNT,
+        secondary_lenders=config.secondary_names(), dry_run=DRY_RUN, min_investment=MIN_INVESTMENT_AMOUNT,
     )
     headers = {"Anti-Csrf-Token": get_csrf_token(session)}
     lenders = fetch_lenders(session)
     today = date.today()
     excluded: set = set()
+    skipped_markets: set = set()
+    if config.secondary_names() and time.time() < float(state.get("secondary_blocked_until") or 0):
+        log.warning("Secondary market purchases paused after a failed purchase flow, primary market only.")
+        skipped_markets.add("secondary")
 
     for pass_number in range(1, MAX_PASSES + 1):
         first_pass = pass_number == 1
-        open_names = tracker.investable_names(MIN_INVESTMENT_AMOUNT)
+        open_names = tracker.investable_names(
+            MIN_INVESTMENT_AMOUNT, list(dict.fromkeys(config.active_names() + config.secondary_names())),
+        )
         ids_by_name = {name: resolve_lender_ids(name, lenders) for name in open_names}
         if first_pass:
             report_missing_loans(
@@ -495,43 +702,83 @@ def invest_primary_notes(session: requests.Session, balance: float, config: Plat
                 state.setdefault("missing_gates", {}), all_names=open_names,
             )
 
-        candidates, lookup, raw = [], {}, {}
+        # lookup: id -> (lending company, rate, market, principal bought per euro paid)
+        candidates, lookup, raw, share_prices, rejected_shares = [], {}, {}, {}, []
         for name, ids in ids_by_name.items():
             if not ids:
                 continue
-            notes = fetch_primary_notes(session, headers, ids)
-            if notes is None:
-                stats["problems"].append(f"{name}: listing du marché primaire illisible")
-                _log_invest_diagnostics("listing_failed", lender=name, lender_ids=ids)
-                continue
-            rejected = 0
-            rejections = []
-            for note in notes:
-                isin = note.get("isin")
-                if not isin or isin in excluded:
-                    continue
-                reason = note_rejection_reason(note, config.loans[name], today)
-                if reason is not None:
-                    rejected += 1
-                    rejections.append({"isin": isin, "rate": note.get("interestRate"), "reason": reason})
-                    continue
-                available = note_available_eur(note)
-                if available <= 0:
-                    continue
-                rate = _to_float(note.get("interestRate"))
-                candidates.append(Candidate(isin, name, available, rate, note_remaining_days(note, today)))
-                lookup[isin] = (name, rate)
-                raw[isin] = note
-            log.info("%s: %d primary note(s), %d rejected by the sheet rules.", name, len(notes), rejected)
-            _log_invest_diagnostics(
-                "listing", pass_number=pass_number, lender=name, lender_ids=ids, notes=len(notes),
-                rejected=rejected, rejections=rejections[:MAX_DIAGNOSTICS_ROWS],
-            )
+            loan = config.loans[name]
+            if loan.active and "primary" not in skipped_markets:
+                notes = fetch_primary_notes(session, headers, ids)
+                if notes is None:
+                    stats["problems"].append(f"{name}: listing du marché primaire illisible")
+                    _log_invest_diagnostics("listing_failed", lender=name, lender_ids=ids)
+                    notes = []
+                rejections = []
+                for note in notes:
+                    isin = note.get("isin")
+                    if not isin or isin in excluded:
+                        continue
+                    reason = note_rejection_reason(note, loan, today)
+                    if reason is not None:
+                        rejections.append({"isin": isin, "rate": note.get("interestRate"), "reason": reason})
+                        continue
+                    available = note_available_eur(note)
+                    if available <= 0:
+                        continue
+                    rate = _to_float(note.get("interestRate"))
+                    candidates.append(Candidate(
+                        isin, name, available, rate, note_remaining_days(note, today),
+                        # Bought at par: the rate is the yield, compared with the secondary market's.
+                        yield_rate=rate if config.secondary_names() else None,
+                    ))
+                    lookup[isin] = (name, rate, "primary", 1.0)
+                    raw[isin] = note
+                log.info("%s: %d primary note(s), %d rejected by the sheet rules.", name, len(notes), len(rejections))
+                _log_invest_diagnostics(
+                    "listing", pass_number=pass_number, lender=name, lender_ids=ids, notes=len(notes),
+                    rejected=len(rejections), rejections=rejections[:MAX_DIAGNOSTICS_ROWS],
+                )
+            if loan.secondary_active and "secondary" not in skipped_markets:
+                shares = fetch_secondary_shares(session, headers, ids)
+                if shares is None:
+                    stats["problems"].append(f"{name}: listing du marché secondaire illisible")
+                    _log_invest_diagnostics("listing_failed", lender=name, lender_ids=ids, secondary=True)
+                    shares = []
+                rejections = []
+                for share in shares:
+                    share_id = share["shareId"]
+                    if share_id in excluded:
+                        continue
+                    reason = share_rejection_reason(share, loan, today)
+                    if reason is not None:
+                        rejections.append({
+                            "share": share_id, "isin": share.get("isin"), "rate": share.get("interestRate"),
+                            "premium": share.get("premiumOrDiscount"), "reason": reason,
+                        })
+                        rejected_shares.append(share)
+                        continue
+                    price = floor_cents(_money(share["sharePrice"]))
+                    rate = _to_float(share.get("interestRate"))
+                    candidates.append(Candidate(
+                        share_id, name, price, rate, note_remaining_days(share, today),
+                        yield_rate=_to_float(share.get("weightedAverageYieldToMaturity")), prefiltered=True,
+                    ))
+                    ratio = _money(share["shareAmount"]) / _money(share["sharePrice"])
+                    lookup[share_id] = (name, rate, "secondary", ratio)
+                    raw[share_id] = share
+                    share_prices[share_id] = price
+                log.info("%s: %d share(s) on sale, %d rejected by the sheet rules.", name, len(shares), len(rejections))
+                _log_invest_diagnostics(
+                    "listing", pass_number=pass_number, secondary=True, lender=name, lender_ids=ids,
+                    shares=len(shares), rejected=len(rejections), rejections=rejections[:MAX_DIAGNOSTICS_ROWS],
+                )
 
         _log_invest_diagnostics(
             "candidates", pass_number=pass_number, count=len(candidates),
             candidates=[
-                {"isin": c.id, "lender": c.loan_name, "available_eur": c.available, "rate": c.rate}
+                {"id": c.id, "lender": c.loan_name, "market": lookup[c.id][2], "available_eur": c.available,
+                 "rate": c.rate, "yield": c.yield_rate, "days": c.days}
                 for c in candidates[:MAX_DIAGNOSTICS_ROWS]
             ],
         )
@@ -539,12 +786,14 @@ def invest_primary_notes(session: requests.Session, balance: float, config: Plat
             log.info("No eligible Mintos note - nothing to invest this run.")
             break
         budget = config.investable_balance(stats["balance_after"])
-        plan = cents_plan(plan_allocations(candidates, tracker, budget, MIN_INVESTMENT_AMOUNT), lookup, config)
+        plan = cents_plan(
+            plan_allocations(candidates, tracker, budget, MIN_INVESTMENT_AMOUNT), lookup, config, share_prices,
+        )
         _log_invest_diagnostics("plan", pass_number=pass_number, budget=budget, plan=plan)
         if not plan:
             log.info("%d candidate note(s), nothing fundable (investable=%.2f EUR).", len(candidates), budget)
             break
-        log.info("Investment plan (ISIN -> EUR): %s", plan)
+        log.info("Investment plan (ISIN or share -> EUR): %s", plan)
         if DRY_RUN:
             log.info("Dry run - nothing bought.")
             break
@@ -552,20 +801,50 @@ def invest_primary_notes(session: requests.Session, balance: float, config: Plat
             log.warning("Purchases paused after a failed purchase flow, skipping.")
             break
 
-        try:
-            succeeded, failed, fatal = buy_notes(session, headers, plan, state)
-        except CartBusyError as exc:
-            log.warning("%s: not touching the cart, purchase skipped this run.", exc)
-            break
-        stats["invest_attempts"] += len(plan)
-        for isin, amount in succeeded.items():
-            name, rate = lookup[isin]
+        succeeded, failed, fatal = {}, {}, False
+        # Primary first: the secondary purchase flow is not verified yet and must not hold it back.
+        for market in ("primary", "secondary"):
+            part = {key: amount for key, amount in plan.items() if lookup[key][2] == market}
+            if not part or fatal:
+                continue
+            secondary = market == "secondary"
+            try:
+                if secondary:
+                    with _capture_exchanges(session):
+                        done, errors, fatal = buy_notes(session, headers, part, state, secondary=True)
+                else:
+                    done, errors, fatal = buy_notes(session, headers, part, state)
+            except CartBusyError as exc:
+                log.warning("%s: not touching the cart, %s purchase skipped this run.", exc, market)
+                skipped_markets.add(market)
+                continue
+            except Exception as exc:
+                if not secondary:
+                    raise
+                log.exception("Unexpected error during the Mintos secondary purchase.")
+                _log_invest_diagnostics("secondary_error", error=str(exc), traceback=traceback.format_exc())
+                done, errors, fatal = {}, dict.fromkeys(part, str(exc)), True
+            if secondary:
+                _capture_secondary_context(session, [raw[key] for key in part], rejected_shares)
+            stats["invest_attempts"] += len(part)
+            succeeded.update(done)
+            failed.update(errors)
+            if fatal:
+                state["secondary_blocked_until" if secondary else "purchase_blocked_until"] = (
+                    time.time() + PURCHASE_BLOCK_SECONDS
+                )
+                _log_invest_diagnostics("purchase_flow_failed", market=market, failed=errors)
+
+        for key, amount in succeeded.items():
+            name, rate, market, ratio = lookup[key]
+            secondary = market == "secondary"
             stats["invested"].append({
-                "loan": name, "amount": float(amount), "rate": rate, "market": "primaire",
-                "term_days": note_remaining_days(raw[isin], today),
+                "loan": f"{name} (secondaire)" if secondary else name, "amount": float(amount), "rate": rate,
+                "market": "secondaire" if secondary else "primaire",
+                "term_days": note_remaining_days(raw[key], today),
             })
             stats["balance_after"] -= amount
-            tracker.add(name, amount)
+            tracker.add(name, amount * ratio)
         real_balance = _balance_available(session)
         _log_invest_diagnostics(
             "balance_after", pass_number=pass_number, computed=stats["balance_after"], real=real_balance,
@@ -573,14 +852,13 @@ def invest_primary_notes(session: requests.Session, balance: float, config: Plat
         )
         if real_balance is not None:
             stats["balance_after"] = real_balance
-        for isin, reason in failed.items():
-            name, _rate = lookup[isin]
-            excluded.add(isin)
+        for key, reason in failed.items():
+            name, _rate, market, _ratio = lookup[key]
+            excluded.add(key)
             stats["failures"] += 1
-            stats["failed_attempts"].append({"label": f"{name} ({isin})", "amount": plan[isin], "reason": reason})
+            label = f"{name} (secondaire, {raw[key].get('isin')})" if market == "secondary" else f"{name} ({key})"
+            stats["failed_attempts"].append({"label": label, "amount": plan[key], "reason": reason})
         if fatal:
-            state["purchase_blocked_until"] = time.time() + PURCHASE_BLOCK_SECONDS
-            _log_invest_diagnostics("purchase_flow_failed", failed=failed)
             break
         if not failed or config.investable_balance(stats["balance_after"]) < MIN_INVESTMENT_AMOUNT:
             break
@@ -637,9 +915,9 @@ def _alert_once(state: dict, message: str, robot_config=None, run_started_at: da
 def run() -> None:
     run_started_at = datetime.now(timezone.utc)
     state = load_state(STATE_FILE, DEFAULT_STATE)
-    if RESET_PURCHASE_BLOCK and state.get("purchase_blocked_until"):
+    if RESET_PURCHASE_BLOCK and (state.get("purchase_blocked_until") or state.get("secondary_blocked_until")):
         log.info("Purchase pause lifted manually.")
-        state["purchase_blocked_until"] = 0
+        state["purchase_blocked_until"] = state["secondary_blocked_until"] = 0
         save_state(STATE_FILE, state)
     if not LOGIN_PASS:
         # Second pass (after a login) skips these: already done by the first one.
@@ -676,7 +954,7 @@ def run() -> None:
 
         if config is None:
             pass
-        elif not config.active_names():
+        elif config.disabled:
             log.info("Skipping auto-invest: no Mintos lending company is active in the 'config robots' sheet.")
         elif config.investable_balance(balance) < MIN_INVESTMENT_AMOUNT:
             log.info("Auto-invest bot stopping: balance (%.2f EUR) minus the amount kept uninvested (%.2f EUR) is below the minimum.", balance, config.keep_uninvested)
@@ -689,7 +967,7 @@ def run() -> None:
 
             invest_error = None
             try:
-                stats = invest_primary_notes(session, balance, config, geo_snapshot, state)
+                stats = invest_notes(session, balance, config, geo_snapshot, state)
             except Exception as exc:
                 invest_error = str(exc)
                 stats = {"balance_after": balance, "invest_attempts": 0, "invested": [], "failures": 0}

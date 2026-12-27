@@ -9,6 +9,7 @@ os.environ.setdefault("GOOGLE_CREDENTIALS", "{}")
 from monitors import afranga_invest_bot as afranga
 from monitors import income_marketplace_invest_bot as income
 from monitors import market_probe as probe
+from monitors import mintos_invest_bot as mintos
 from monitors import swaper_invest_bot as swaper
 from shared.market_log import duration_tranche
 
@@ -100,6 +101,58 @@ class CompletenessTest(unittest.TestCase):
         probe._check_complete(problems, "b", 200, 5244)
         with self.assertRaisesRegex(probe.IncompleteListing, "b: 200 of 5244"):
             probe._raise_if_incomplete(problems)
+
+
+class MintosMarketsTest(unittest.TestCase):
+    def _probe(self, **markets):
+        """Probes one originator whose listings have two pages; returns the URLs read and the loans recorded."""
+        urls = []
+
+        def post(url, json, **_kwargs):
+            urls.append(url.rsplit("/", 1)[-1])
+            page = json["pagination"]["page"]
+            note = {
+                "isin": "LV1", "shareId": f"s{page}", "manualInvestmentAllowed": True, "interestRate": 12,
+                "maturityDate": "2099-01-01", "shareAmount": {"currency": "EUR", "amount": "50"},
+                "availableForInvestmentAmount": {"currency": "EUR", "amount": "7"}, "premiumOrDiscount": -2,
+            }
+            pagination = {"total": 2 if urls[-1] == "secondary" else 1,
+                          "hasNextPage": urls[-1] == "secondary" and page == 1}
+            return mock.Mock(ok=True, json=lambda: {"items": [note], "pagination": pagination})
+
+        session = mock.Mock(post=post)
+        config = mock.Mock(loans={"a": None}, **markets)
+        with mock.patch.object(mintos, "open_session", return_value=(session, {})), \
+                mock.patch.object(mintos, "get_csrf_token"), \
+                mock.patch.object(mintos, "_check_authenticated"), \
+                mock.patch.object(mintos, "fetch_lenders"), \
+                mock.patch.object(mintos, "resolve_lender_ids", return_value=[1]), \
+                mock.patch.object(probe, "save_session_state"), \
+                mock.patch.object(probe.market_log, "record") as record:
+            probe.probe_mintos(config, {})
+        return urls, record.call_args_list
+
+    def test_each_share_on_sale_is_recorded_with_its_premium(self):
+        urls, calls = self._probe(probe_primary=False, probe_secondary=True)
+        self.assertEqual(urls, ["secondary", "secondary"])
+        self.assertEqual(
+            [(call.args[0], call.args[2], call.args[5], call.kwargs["premium"]) for call in calls],
+            [("secondaire", "s1", 50.0, -2.0), ("secondaire", "s2", 50.0, -2.0)],
+        )
+
+    def test_only_the_selected_market_is_read(self):
+        urls, calls = self._probe(probe_primary=True, probe_secondary=False)
+        self.assertEqual(urls, ["primary"])
+        self.assertEqual([(call.args[0], call.args[5]) for call in calls], [("primaire", 7.0)])
+
+
+class NoMarketSelectedTest(unittest.TestCase):
+    def test_a_platform_without_secondary_market_is_not_read_when_primary_is_off(self):
+        config = mock.Mock(probe_minutes=60, probe_primary=False, probe_secondary=True)
+        with mock.patch.object(probe, "get_platform_config", return_value=config), \
+                mock.patch.object(probe, "record_market") as record_market:
+            probe.run("swaper")
+        record_market.assert_not_called()
 
 
 class TermInMonthsTest(unittest.TestCase):

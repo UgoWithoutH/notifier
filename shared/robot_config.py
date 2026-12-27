@@ -48,6 +48,9 @@ suivante) :
   PLATEFORME, même format) : intervalle entre deux sondes du marché
   (monitors/market_probe.py, workflow séparé du robot). Vide = pas de sonde.
   C'est la web app (Apps Script) qui l'applique au job cron-job.org de la sonde.
+- Sonde marché primaire / secondaire (colonnes facultatives, ligne de la
+  PLATEFORME) : "x" = la sonde lit ce marché. Le secondaire n'est lu que sur
+  Afranga et Mintos. Colonne absente = marché lu.
 - Temps attente avant démarrage borne inférieure / supérieure (colonnes
   facultatives, ligne de la PLATEFORME, même format) : le robot attend une
   durée aléatoire (jitter) entre ces deux bornes avant de démarrer (0min =
@@ -137,6 +140,8 @@ _OPTIONAL_COLUMN_PREFIXES = {
     "priority": "priorite",
     "run_start": "plage horaire debut",
     "run_end": "plage horaire fin",
+    "probe_primary": "sonde marche primaire",
+    "probe_secondary": "sonde marche secondaire",
 }
 
 
@@ -339,6 +344,8 @@ class PlatformConfig:
     country_max_amount: float | None = None
     run_window: tuple | None = None
     probe_minutes: int | None = None
+    probe_primary: bool = True
+    probe_secondary: bool = True
 
     def country_cap_label(self) -> str | None:
         return format_cap(self.country_max_pct, self.country_max_amount)
@@ -475,6 +482,9 @@ def get_platform_config(platform: str) -> PlatformConfig:
                 platform, raw,
             )
         setattr(config, attr, minutes)
+
+    for key in ("probe_primary", "probe_secondary"):
+        setattr(config, key, key not in columns or cell(grid[platform_idx], key).lower() == "x")
 
     keep_raw = cell(grid[platform_idx], "keep_uninvested")
     keep = _parse_number(keep_raw)
@@ -682,17 +692,17 @@ class CapTracker:
             return []
         return sorted(c for c, amount in self.country_invested.items() if amount >= cap)
 
-    def investable_names(self, default_min_amount: float) -> list:
-        """Loans actifs pour lesquels il reste, sous les plafonds du loan et de son pays,
-        de la place pour au moins le montant minimum d'un achat."""
-        names = []
-        for name in self.config.active_names():
+    def investable_names(self, default_min_amount: float, names: list | None = None) -> list:
+        """Loans actifs (ou `names`) pour lesquels il reste, sous les plafonds du loan et de
+        son pays, de la place pour au moins le montant minimum d'un achat."""
+        investable = []
+        for name in self.config.active_names() if names is None else names:
             loan = self.config.loans[name]
             min_amount = loan.min_amount if loan.min_amount is not None else default_min_amount
             room = min(self.loan_room(name), self.country_room(self.country_of(name)))
             if room + 1e-9 >= min_amount:
-                names.append(name)
-        return names
+                investable.append(name)
+        return investable
 
     def blocked_loans(self) -> list:
         return sorted(
@@ -738,10 +748,18 @@ class Candidate:
     available: float
     rate: float | None
     days: float | None = None  # durée restante, pour servir les plus courts d'abord
+    yield_rate: float | None = None  # rendement réel en % : le meilleur passe avant la durée
+    prefiltered: bool = False  # règles du marché secondaire déjà vérifiées par l'appelant
 
 
 def _term_key(days: float | None) -> float:
     return inf if days is None else round(days)
+
+
+def _order_key(candidate: Candidate) -> tuple:
+    """Rendements égaux à 0,1 point près : la durée la plus courte d'abord."""
+    rate = 0.0 if candidate.yield_rate is None else round(candidate.yield_rate, 1)
+    return -rate, _term_key(candidate.days)
 
 
 def _floor2(value: float) -> float:
@@ -895,9 +913,10 @@ def plan_allocations(candidates: list, tracker: CapTracker, budget: float, defau
     Les loans sans plafond sont servis après avec le solde restant :
     "répartition équivalente" d'abord, puis les autres séquentiellement.
 
-    Au sein d'un loan (et entre loans sans plafond), les prêts à la durée la
-    plus courte (au jour près) passent d'abord ; "répartition
-    équivalente" partage à parts égales entre prêts de même durée, sinon le
+    Au sein d'un loan (et entre loans sans plafond), les meilleurs rendements
+    (`yield_rate`, s'il est renseigné) passent d'abord, puis les prêts à la durée la
+    plus courte (au jour près) ; "répartition
+    équivalente" partage à parts égales entre prêts de même rang, sinon le
     premier prend le maximum possible, puis le suivant, etc. Si le reste
     passait sous le minimum du prêt suivant, l'achat plus court est réduit
     d'autant pour que tout soit placé.
@@ -912,7 +931,7 @@ def plan_allocations(candidates: list, tracker: CapTracker, budget: float, defau
     capped_items: dict = {}
     for candidate in candidates:
         loan = config.loans.get(candidate.loan_name)
-        if loan is None or loan.rejection_reason(candidate.rate) is not None:
+        if loan is None or (not candidate.prefiltered and loan.rejection_reason(candidate.rate) is not None):
             continue
         min_amount = loan.min_amount if loan.min_amount is not None else default_min_amount
         max_amount = loan.max_amount if loan.max_amount else inf
@@ -921,7 +940,7 @@ def plan_allocations(candidates: list, tracker: CapTracker, budget: float, defau
             candidate.available, max_amount,
             tracker.loan_room(candidate.loan_name), tracker.country_room(country),
         )
-        item = (candidate.id, cap, min_amount, candidate.loan_name, country, _term_key(candidate.days))
+        item = (candidate.id, cap, min_amount, candidate.loan_name, country, _order_key(candidate))
         if tracker.loan_cap_amount(candidate.loan_name) is not None:
             capped_items.setdefault(candidate.loan_name, []).append(item)
         else:
