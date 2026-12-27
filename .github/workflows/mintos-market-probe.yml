@@ -13,11 +13,16 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # A failed attempt (typically a blocked login) is retried twice, each time on a fresh runner (new WARP IP),
+  # like the bot. Only a failure of all three fails the workflow.
   probe:
     runs-on: ubuntu-22.04
     timeout-minutes: 20
+    continue-on-error: true
+    outputs:
+      ok: ${{ steps.done.outputs.ok }}
 
-    steps:
+    steps: &probe_steps
       - name: Checkout repository
         uses: actions/checkout@v7
 
@@ -35,7 +40,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: monitors/mintos_probe_state.json
-          key: mintos-market-probe-${{ github.run_id }}
+          key: mintos-market-probe-${{ github.run_id }}-${{ github.job }}-${{ github.run_attempt }}
           restore-keys: |
             mintos-market-probe-
 
@@ -44,7 +49,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: monitors/mintos_invest_session_state.json.gpg
-          key: mintos-session-probe-${{ github.run_id }}
+          key: mintos-session-${{ github.run_id }}-${{ github.job }}-${{ github.run_attempt }}
           restore-keys: |
             mintos-session-
 
@@ -95,7 +100,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: chrome-profile-mintos.tar.gz.gpg
-          key: chrome-profile-mintos-${{ github.run_id }}-probe
+          key: chrome-profile-mintos-${{ github.run_id }}-${{ github.job }}-${{ github.run_attempt }}
           restore-keys: |
             chrome-profile-mintos-
 
@@ -117,6 +122,10 @@ jobs:
           MINTOS_TOTP_SECRET: ${{ secrets.MINTOS_TOTP_SECRET }}
         run: xvfb-run -a --server-args="-screen 0 1280x960x24" python -m monitors.market_probe mintos
 
+      - name: Mark the attempt as successful
+        id: done
+        run: echo "ok=true" >> "$GITHUB_OUTPUT"
+
       # Only when Chrome was used. Emptied after a failed login.
       - name: Encrypt Chrome profile
         if: always() && steps.login_pass.outputs.login
@@ -130,7 +139,7 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: chrome-profile-mintos.tar.gz.gpg
-          key: chrome-profile-mintos-${{ github.run_id }}-probe-${{ github.run_attempt }}
+          key: chrome-profile-mintos-${{ github.run_id }}-${{ github.job }}-${{ github.run_attempt }}
 
       # Only when the probe refreshed it (an expired session is left untouched).
       - name: Encrypt session
@@ -145,11 +154,28 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: monitors/mintos_invest_session_state.json.gpg
-          key: mintos-session-${{ github.run_id }}-probe-${{ github.run_attempt }}
+          key: mintos-session-${{ github.run_id }}-${{ github.job }}-${{ github.run_attempt }}
 
       - name: Save probe state
         if: always()
         uses: actions/cache/save@v6
         with:
           path: monitors/mintos_probe_state.json
-          key: mintos-market-probe-${{ github.run_id }}
+          key: mintos-market-probe-${{ github.run_id }}-${{ github.job }}-${{ github.run_attempt }}
+
+  probe_retry:
+    needs: probe
+    if: ${{ !cancelled() && needs.probe.outputs.ok != 'true' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    continue-on-error: true
+    outputs:
+      ok: ${{ steps.done.outputs.ok }}
+    steps: *probe_steps
+
+  probe_retry2:
+    needs: [probe, probe_retry]
+    if: ${{ !cancelled() && needs.probe.outputs.ok != 'true' && needs.probe_retry.outputs.ok != 'true' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps: *probe_steps

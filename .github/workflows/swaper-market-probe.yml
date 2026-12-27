@@ -13,11 +13,16 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # A failed attempt is retried once on a fresh runner (Swaper refuses valid credentials from some runners).
+  # Only a failure of both fails the workflow.
   probe:
     runs-on: ubuntu-22.04
     timeout-minutes: 20
+    continue-on-error: true
+    outputs:
+      ok: ${{ steps.done.outputs.ok }}
 
-    steps:
+    steps: &probe_steps
       - name: Checkout repository
         uses: actions/checkout@v7
 
@@ -40,7 +45,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: monitors/swaper_probe_state.json
-          key: swaper-market-probe-${{ github.run_id }}
+          key: swaper-market-probe-${{ github.run_id }}-${{ github.job }}-${{ github.run_attempt }}
           restore-keys: |
             swaper-market-probe-
 
@@ -49,7 +54,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: monitors/swaper_storage_state.json.gpg
-          key: swaper-shared-session-${{ github.run_id }}-probe
+          key: swaper-shared-session-${{ github.run_id }}-probe-${{ github.job }}-${{ github.run_attempt }}
           restore-keys: |
             swaper-shared-session-
 
@@ -57,7 +62,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: chrome-profile-swaper.tar.gz.gpg
-          key: chrome-profile-swaper-${{ github.run_id }}-probe
+          key: chrome-profile-swaper-${{ github.run_id }}-${{ github.job }}-${{ github.run_attempt }}
           restore-keys: |
             chrome-profile-swaper-
 
@@ -78,6 +83,10 @@ jobs:
           GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
         run: xvfb-run -a --server-args="-screen 0 1920x1080x24" python -m monitors.market_probe swaper
 
+      - name: Mark the attempt as successful
+        id: done
+        run: echo "ok=true" >> "$GITHUB_OUTPUT"
+
       - name: Encrypt session
         id: session
         if: always()
@@ -90,7 +99,7 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: monitors/swaper_storage_state.json.gpg
-          key: swaper-shared-session-${{ github.run_id }}-probe-${{ github.run_attempt }}
+          key: swaper-shared-session-${{ github.run_id }}-probe-${{ github.job }}-${{ github.run_attempt }}
 
       # Only when the probe logged in. Emptied after a failed login.
       - name: Encrypt Chrome profile
@@ -105,11 +114,18 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: chrome-profile-swaper.tar.gz.gpg
-          key: chrome-profile-swaper-${{ github.run_id }}-probe-${{ github.run_attempt }}
+          key: chrome-profile-swaper-${{ github.run_id }}-${{ github.job }}-${{ github.run_attempt }}
 
       - name: Save probe state
         if: always()
         uses: actions/cache/save@v6
         with:
           path: monitors/swaper_probe_state.json
-          key: swaper-market-probe-${{ github.run_id }}
+          key: swaper-market-probe-${{ github.run_id }}-${{ github.job }}-${{ github.run_attempt }}
+
+  probe_retry:
+    needs: probe
+    if: ${{ !cancelled() && needs.probe.outputs.ok != 'true' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps: *probe_steps

@@ -1,10 +1,7 @@
 import json
 import os
-import time
 import unittest
 from unittest import mock
-
-import requests
 
 os.environ.setdefault("GOOGLE_SHEET_ID", "x")
 os.environ.setdefault("GOOGLE_CREDENTIALS", "{}")
@@ -82,33 +79,6 @@ class CompletenessTest(unittest.TestCase):
         probe._check_complete(problems, "b", 200, 5244)
         with self.assertRaisesRegex(probe.IncompleteListing, "b: 200 of 5244"):
             probe._raise_if_incomplete(problems)
-
-
-class LoginPauseTest(unittest.TestCase):
-    def _paused_after(self, error) -> bool:
-        state = {}
-        with self.assertRaises(type(error)), probe._logging_in(state):
-            raise error
-        return state["login_paused_until"] > 0
-
-    def test_only_a_refused_login_pauses_the_next_ones(self):
-        self.assertTrue(self._paused_after(RuntimeError("code refused")))
-        self.assertTrue(self._paused_after(requests.HTTPError(response=mock.Mock(status_code=403))))
-        self.assertFalse(self._paused_after(requests.HTTPError(response=mock.Mock(status_code=503))))
-        self.assertFalse(self._paused_after(requests.ReadTimeout()))
-        self.assertFalse(self._paused_after(RuntimeError("Page.goto: net::ERR_CERT_VERIFIER_CHANGED at x")))
-
-    def test_a_paused_run_fails_and_keeps_the_pause(self):
-        until = time.time() + 60
-        with mock.patch.multiple(
-            probe, get_platform_config=mock.DEFAULT, save_state=mock.DEFAULT,
-            load_state=mock.Mock(return_value={"login_paused_until": until}),
-            PROBES={"swaper": ("Swaper", lambda _config, state: probe._check_login_allowed(state))},
-        ) as patched:
-            with self.assertRaises(SystemExit) as raised:
-                probe.run("swaper")
-        self.assertEqual(raised.exception.code, 1)
-        self.assertEqual(patched["save_state"].call_args.args[1]["login_paused_until"], until)
 
 
 class TermInMonthsTest(unittest.TestCase):

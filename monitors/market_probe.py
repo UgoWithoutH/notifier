@@ -7,10 +7,9 @@ Usage : python -m monitors.market_probe <afranga|income|lendermarket|mintos|swap
 
 La session de chaque plateforme est partagée avec son bot : la sonde la réutilise
 tant qu'elle est valide, sinon elle se connecte et l'enregistre pour les deux
-(Lendermarket : API publique, sans session). Après un échec de connexion, elle
-n'essaie plus pendant LOGIN_PAUSE_SECONDS, pour ne pas faire bloquer le compte
-(sauf si le site était injoignable ou en panne) : les runs qui ont besoin de se
-connecter finissent alors en erreur, sans lire le marché.
+(Lendermarket : API publique, sans session).
+Mintos et Swaper : un essai raté est relancé sur un runner neuf (3 essais pour
+Mintos, 2 pour Swaper).
 
 Une lecture incomplète (moins de COMPLETE_RATIO des prêts annoncés par le site)
 est écrite quand même, mais le run finit en erreur.
@@ -22,7 +21,6 @@ Mintos : sans session valide, sort avec le code 75 et le workflow relance la son
 avec un vrai Chrome (MINTOS_LOGIN_PASS=1), comme le bot.
 """
 
-import contextlib
 import json
 import logging
 import sys
@@ -55,7 +53,6 @@ INCOME_PARALLEL_PAGES = 8
 INCOME_REQUEST_TIMEOUT_MS = 60_000
 # Loans are bought while the listing is read, so a few may be missed.
 COMPLETE_RATIO = 0.98
-LOGIN_PAUSE_SECONDS = 6 * 3600
 
 _POST_PAGES_JS = """
 async ({url, numbers, token, body, timeout}) => Promise.all(numbers.map(async number => {
@@ -72,10 +69,6 @@ async ({url, numbers, token, body, timeout}) => Promise.all(numbers.map(async nu
     }
 }))
 """
-
-
-class LoginPaused(RuntimeError):
-    pass
 
 
 class IncompleteListing(RuntimeError):
@@ -102,34 +95,6 @@ def _raise_if_incomplete(problems: list) -> None:
 def _today() -> date:
     """Day of the sheet: the runners are in UTC, still the day before at the midnight run."""
     return datetime.now(ZoneInfo("Europe/Paris")).date()
-
-
-def _site_unavailable(exc: Exception) -> bool:
-    """The site was not reached or is down: says nothing about the credentials."""
-    if isinstance(exc, requests.HTTPError):
-        return exc.response is not None and exc.response.status_code >= 500
-    return isinstance(exc, (requests.ConnectionError, requests.Timeout)) or "Page.goto:" in str(exc)
-
-
-def _check_login_allowed(state: dict) -> None:
-    until = state.get("login_paused_until", 0)
-    if time.time() < until:
-        when = datetime.fromtimestamp(until, ZoneInfo("Europe/Paris"))
-        raise LoginPaused(f"a login failed, no new attempt before {when:%d/%m %H:%M}")
-
-
-@contextlib.contextmanager
-def _logging_in(state: dict):
-    """A login that fails pauses the next ones, so a refused password or code is not sent again and again."""
-    _check_login_allowed(state)
-    state["login_paused_until"] = time.time() + LOGIN_PAUSE_SECONDS
-    try:
-        yield
-    except Exception as exc:
-        if _site_unavailable(exc):
-            state["login_paused_until"] = 0
-        raise
-    state["login_paused_until"] = 0
 
 
 def probe_lendermarket(config, state: dict) -> None:
@@ -159,8 +124,7 @@ def probe_afranga(config, state: dict) -> None:
     ).url
     if not valid:
         session = requests.Session()
-        with _logging_in(state):
-            login(session)
+        login(session)
     save_session_state(session, bot.SESSION_STATE_FILE)
     for market, page_url in (("primaire", bot.PRIMARY_PAGE_URL), ("secondaire", bot.SECONDARY_PAGE_URL)):
         for row in bot.fetch_market(session, page_url, {}).rows:
@@ -241,8 +205,7 @@ def probe_income(config, state: dict) -> None:
         _goto_login_page(page)
         token = _reuse_persisted_session(page)
         if not token:
-            with _logging_in(state):
-                token = login(page)
+            token = login(page)
         context.storage_state(path=str(bot.STORAGE_STATE_FILE))
 
         def post_pages(body: dict, numbers: list) -> list:
@@ -253,8 +216,7 @@ def probe_income(config, state: dict) -> None:
 
         def relogin() -> None:
             nonlocal token
-            with _logging_in(state):
-                token = login(page)
+            token = login(page)
             context.storage_state(path=str(bot.STORAGE_STATE_FILE))
 
         problems = []
@@ -279,13 +241,8 @@ def probe_mintos(config, state: dict) -> None:
     from monitors import mintos_invest_bot as bot
 
     try:
-        if bot.LOGIN_PASS:
-            with _logging_in(state):
-                session, _summary = bot.open_session()
-        else:
-            session, _summary = bot.open_session()
+        session, _summary = bot.open_session()
     except bot.LoginRequired:
-        _check_login_allowed(state)
         log.info("No valid Mintos session: exiting with code %d so the workflow logs in.", bot.NEED_LOGIN_EXIT_CODE)
         sys.exit(bot.NEED_LOGIN_EXIT_CODE)
     headers = {"Anti-Csrf-Token": bot.get_csrf_token(session)}
@@ -351,8 +308,7 @@ def probe_swaper(config, state: dict) -> None:
             goto(page, bot.LOANS_PAGE_URL)
             page.wait_for_timeout(5000)
             if "/login" in page.url:
-                with _logging_in(state):
-                    bot.login_and_report(page)
+                bot.login_and_report(page)
             listed = bot.extract_loans(bot.fetch_loans(page, []))
             for name, group in bot._resolve_group_names(list(config.loans), listed).items():
                 read, total = 0, 0
@@ -366,7 +322,6 @@ def probe_swaper(config, state: dict) -> None:
                 log.info("%s: %d of %d loans read.", name, read, total)
                 _check_complete(problems, name, read, total)
         except bot.SwaperMaintenanceMode:
-            state["login_paused_until"] = 0  # says nothing about the credentials
             log.warning("Swaper is in maintenance, market not read.")
             return
         page.context.storage_state(path=str(bot.STORAGE_STATE_FILE))
@@ -391,11 +346,9 @@ def run(key: str) -> None:
         return
     state_file = FOLDER / f"{key}_probe_state.json"
     state = load_state(state_file, {})
+    state.pop("login_paused_until", None)  # left in the cached states by the removed login pause
     try:
         record_market(platform, state.setdefault("market_log", {}), lambda: probe(config, state))
-    except LoginPaused as exc:
-        log.error("%s: %s, market not read.", platform, exc)
-        sys.exit(1)
     finally:
         save_state(state_file, state)
 
