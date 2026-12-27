@@ -5,17 +5,18 @@ Un workflow par plateforme (.github/workflows/*-market-probe.yml), séparé des
 bots pour ne pas les ralentir.
 
 Un nom introuvable sur la plateforme est signalé par mail, une seule fois :
-Mintos et Afranga dès le premier run (liste complète des sociétés),
-Lendermarket après un scan du marché, Income Marketplace et Swaper après 6 h
-sans aucun prêt (un nom inconnu ne s'y distingue pas d'une société sans prêt).
-Une société où l'on est investi ("répartition géographique") est toujours
-considérée comme connue sur ces trois plateformes.
+Mintos, Afranga, Loanch et Nectaro dès le premier run (liste complète des
+sociétés), Lendermarket après un scan du marché, Income Marketplace et Swaper
+après 6 h sans aucun prêt (un nom inconnu ne s'y distingue pas d'une société
+sans prêt). Une société où l'on est investi ("répartition géographique") est
+toujours considérée comme connue sur ces trois plateformes.
 
-Usage : python -m monitors.market_probe <afranga|income|lendermarket|mintos|swaper>
+Usage : python -m monitors.market_probe <afranga|income|lendermarket|loanch|mintos|nectaro|swaper>
 
-La session de chaque plateforme est partagée avec son bot : la sonde la réutilise
-tant qu'elle est valide, sinon elle se connecte et l'enregistre pour les deux
-(Lendermarket : API publique, sans session).
+La session d'une plateforme qui a un bot est partagée avec lui : la sonde la
+réutilise tant qu'elle est valide, sinon elle se connecte et l'enregistre pour
+les deux (Lendermarket et Loanch : API publique, sans session ; Nectaro, sans
+bot : session propre à la sonde).
 Mintos et Swaper : un essai raté est relancé sur un runner neuf (3 essais pour
 Mintos, 2 pour Swaper).
 
@@ -44,6 +45,7 @@ import logging
 import os
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -53,6 +55,8 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 from scripts.name_matching import GEO_SHEET_NAME, geo_platform_names, invested_lines, key as name_key
 from shared.cron_schedule import apply_startup_jitter, ensure_schedule_interval, format_run_window, in_run_window
@@ -77,6 +81,19 @@ SWAPER_PAGE_SIZE = 5000
 # (verified live 2026-12-26: 8 at once take 4 s, 20 at once make requests fail).
 INCOME_PARALLEL_PAGES = 8
 INCOME_REQUEST_TIMEOUT_MS = 60_000
+LOANCH_API = "https://api.loanch.com/api/v1"
+# The server never returns more than 200 loans a page, and its answer time grows with the number of loans matched
+# (0.2 s for 1,000, 4 s for 87,000): the listing is cut into ranges of remaining days (verified live 2026-12-27).
+LOANCH_PAGE_SIZE = 200
+LOANCH_RANGE_SIZE = 5000
+LOANCH_MAX_DAYS = 4096
+LOANCH_PARALLEL_PAGES = 4
+# Too many requests are answered by HTTP 429 with a Retry-After of up to 36 s (verified live 2026-12-27): retries of one
+# request before giving up, high enough since the parallel requests compete again after each wait.
+LOANCH_MAX_RETRIES = 30
+NECTARO_LISTING_URL = "https://api.nectaro.eu/api/investment/list"
+NECTARO_PAGE_SIZE = 500
+NECTARO_SESSION_FILE = FOLDER / "nectaro_probe_session_state.json"
 # Loans are bought while the listing is read, so a few may be missed.
 COMPLETE_RATIO = 0.98
 
@@ -440,12 +457,155 @@ def probe_swaper(config, state: dict, found: dict, known: set) -> None:
     _raise_if_incomplete(problems)
 
 
+def iter_loanch_loans(get_page):
+    """Yields `(loans, number of loans announced)` for every listing page of one originator. `get_page(days, number)`
+    returns one page of its loans whose remaining days are in `days` = (first, last); a range too large to page through
+    quickly is halved."""
+    with ThreadPoolExecutor(LOANCH_PARALLEL_PAGES) as pool:
+        ranges, total = [(0, LOANCH_MAX_DAYS)], None
+        while ranges:
+            first_pages = list(pool.map(lambda days: get_page(days, 1), ranges))
+            if total is None:
+                total = first_pages[0]["count"]
+            halves, others = [], []
+            for (first, last), data in zip(ranges, first_pages):
+                if data["count"] > LOANCH_RANGE_SIZE and first < last:
+                    middle = (first + last) // 2
+                    halves += [(first, middle), (middle + 1, last)]
+                    continue
+                yield data["results"], total
+                others += [((first, last), number) for number in range(2, data["total_pages"] + 1)]
+            for data in pool.map(lambda page: get_page(*page), others):
+                yield data["results"], total
+            ranges = halves
+
+
+def probe_loanch(config, state: dict, found: dict, known: set) -> None:
+    from diversification.loanch_diversification import _HEADERS
+
+    session = requests.Session()
+    session.headers.update(_HEADERS)
+    # HTTP 429 waits for the server's Retry-After.
+    retry = Retry(total=LOANCH_MAX_RETRIES, backoff_factor=1, backoff_max=30, status_forcelist=(429, 500, 502, 503, 504))
+    session.mount("https://", HTTPAdapter(max_retries=retry, pool_maxsize=LOANCH_PARALLEL_PAGES))
+
+    def get_json(path: str, params: dict) -> dict:
+        r = session.get(f"{LOANCH_API}{path}", params=params, timeout=90)
+        # The last pages disappear when loans are bought while the listing is read.
+        if r.status_code == 404 and params.get("page", 1) > 1:
+            return {"results": []}
+        r.raise_for_status()
+        return r.json()
+
+    originators = {
+        o["originator_name"]: o["originator_id"]
+        for o in get_json("/autoinvest/originators/", {"page_size": LOANCH_PAGE_SIZE})["results"]
+    }
+    known.update(originators)
+    today = _today()
+    problems = []
+    for name in config.probe_companies:
+        originator = match_name(name, originators)
+        if originators:
+            found[name] = originator is not None
+        if originator is None:
+            continue
+
+        def get_page(days: tuple, number: int) -> dict:
+            first, last = days
+            # Sorted by id: many loans share their date and rate, the pages would overlap.
+            params = {
+                "originator": originators[originator], "ordering": "id", "page": number, "page_size": LOANCH_PAGE_SIZE,
+            }
+            if first > 0:
+                params["days_until_maturity_gte"] = first
+            if last < LOANCH_MAX_DAYS:
+                params["days_until_maturity_lte"] = last
+            return get_json("/loans", params)
+
+        read, total = set(), 0
+        for loans, total in iter_loanch_loans(get_page):
+            for loan in loans:
+                read.add(loan["id"])
+                market_log.record(
+                    "primaire", name, loan["id"], float(loan["interest_rate"]),
+                    months_from_days(loan.get("remaining_days"), today), loan.get("available_amount"),
+                )
+        log.info("%s: %d of %d loans read.", name, len(read), total)
+        _check_complete(problems, name, len(read), total)
+    _raise_if_incomplete(problems)
+
+
+def _without_quotes(name: str) -> str:
+    """Nectaro writes some companies with quotes: 'SIA "Abele Finance"'."""
+    return name.replace('"', "")
+
+
+def probe_nectaro(config, state: dict, found: dict, known: set) -> None:
+    from diversification import nectaro_diversification as nectaro
+
+    session = requests.Session()
+    token = (load_session_state(session, NECTARO_SESSION_FILE) or {}).get("token")
+
+    def get_page(number: int) -> dict:
+        nonlocal token
+        for _attempt in range(2):
+            if token is None:
+                token = nectaro.login(session)
+                save_session_state(session, NECTARO_SESSION_FILE, extra={"token": token})
+            r = session.post(
+                NECTARO_LISTING_URL, headers={**nectaro._HEADERS, "Authorization": f"Bearer {token}"}, timeout=60,
+                json={"meta": [{"limit": NECTARO_PAGE_SIZE, "page": number}], "filters": []},
+            )
+            if r.status_code != 401:
+                break
+            token = None  # expired (~45 min)
+        r.raise_for_status()
+        return r.json()["data"]
+
+    r = session.get(nectaro.PRODUCTS_URL, headers=nectaro._HEADERS, timeout=30)
+    r.raise_for_status()
+    listed = {_without_quotes(p["entity"]["loanOriginator"]["legalName"]) for p in r.json()["data"].values()}
+    known.update(listed)
+    companies = {_without_quotes(name): name for name in config.probe_companies}
+    for plain, name in companies.items():
+        if listed:
+            found[name] = match_name(plain, listed) is not None
+
+    today = _today()
+    read, total, number = set(), 0, 0
+    while True:
+        number += 1
+        data = get_page(number)
+        loans = data.get("payload") or []
+        total = _announced_total(loans, (data.get("meta") or {}).get("total"))
+        new = [loan for loan in loans if loan["id"] not in read]
+        for loan in new:
+            read.add(loan["id"])
+            name = companies.get(match_name(_without_quotes(loan["lendingCompany"]), companies))
+            if name is None:
+                continue
+            days = (date.fromisoformat(loan["maturityDate"]) - today).days
+            market_log.record(
+                "primaire", name, loan["id"], loan.get("interestRate"), months_from_days(days, today),
+                loan.get("availableAmount"),
+            )
+        if not new or len(read) >= total:
+            break
+    log.info("Nectaro: %d of %d loans read.", len(read), total)
+    problems = []
+    _check_complete(problems, "Nectaro", len(read), total)
+    _raise_if_incomplete(problems)
+
+
 # argument : (nom dans "config robots", sonde)
 PROBES = {
     "afranga": ("Afranga", probe_afranga),
     "income": ("Income Marketplace", probe_income),
     "lendermarket": ("Lendermarket", probe_lendermarket),
+    "loanch": ("Loanch", probe_loanch),
     "mintos": ("Mintos", probe_mintos),
+    "nectaro": ("Nectaro", probe_nectaro),
     "swaper": ("Swaper", probe_swaper),
 }
 # Platforms where a company without loans can look unknown: one invested in is known, and the value is the wait

@@ -27,7 +27,8 @@ from shared.robot_config import CONFIG_SHEET_NAME
 log = logging.getLogger(__name__)
 
 MARKET_SHEET_NAME = "marché robots"
-PLATFORMS = ["Afranga", "Income Marketplace", "Lendermarket", "Mintos", "Swaper"]
+# L'ordre donne le bloc de colonnes de chaque plateforme dans l'onglet : ajouter les nouvelles à la fin.
+PLATFORMS = ["Afranga", "Income Marketplace", "Lendermarket", "Mintos", "Swaper", "Loanch", "Nectaro"]
 HEADERS = ["Date", "Société", "Marché", "Durée", "Taux %", "Volume €", "Décote / prime %", "Heures vues"]
 BLOCK_STRIDE = len(HEADERS)
 FIRST_DATA_ROW = 4

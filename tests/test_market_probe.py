@@ -6,7 +6,7 @@ from unittest import mock
 os.environ.setdefault("GOOGLE_SHEET_ID", "x")
 os.environ.setdefault("GOOGLE_CREDENTIALS", "{}")
 
-from diversification import afranga_diversification
+from diversification import afranga_diversification, nectaro_diversification
 from monitors import afranga_invest_bot as afranga
 from monitors import income_marketplace_invest_bot as income
 from monitors import market_probe as probe
@@ -263,6 +263,49 @@ class ProbeColumnsTest(unittest.TestCase):
         self.assertEqual(
             (config.startup_wait_min_minutes, config.startup_wait_max_minutes, config.run_window), (2, 3, (1260, 1320)),
         )
+
+
+class LoanchRangesTest(unittest.TestCase):
+    def test_large_ranges_of_remaining_days_are_halved_until_each_loan_is_read_once(self):
+        days_of_loans = [0] * 3 + [30] * 9 + [31, 90, 4000]  # 30 days alone holds more than a range
+
+        def get_page(days, number):
+            matched = [(i, d) for i, d in enumerate(days_of_loans) if days[0] <= d <= days[1]]
+            return {
+                "count": len(matched), "total_pages": max(1, -(-len(matched) // 2)),
+                "results": [i for i, _ in matched[(number - 1) * 2:number * 2]],
+            }
+
+        with mock.patch.object(probe, "LOANCH_RANGE_SIZE", 4):
+            batches = list(probe.iter_loanch_loans(get_page))
+        self.assertEqual(sorted(i for batch, _total in batches for i in batch), list(range(15)))
+        self.assertEqual({total for _batch, total in batches}, {15})
+
+
+class NectaroProbeTest(unittest.TestCase):
+    def test_quoted_names_match_and_an_expired_token_logs_in_again(self):
+        loan = {"id": 1, "lendingCompany": 'SIA "Abele Finance"', "maturityDate": "2999-01-01",
+                "interestRate": 12, "availableAmount": 10}
+        expired = mock.Mock(status_code=401)
+        page = mock.Mock(status_code=200)
+        page.json.return_value = {"data": {"payload": [loan], "meta": {"total": 1}}}
+        session = mock.Mock()
+        session.post.side_effect = [expired, page]
+        session.get.return_value.json.return_value = {
+            "data": {"3": {"entity": {"loanOriginator": {"legalName": 'SIA "Abele Finance"'}}}},
+        }
+        config = mock.Mock(probe_companies=["SIA Abele Finance", "Nobody"])
+        found = {}
+        with mock.patch.object(probe.requests, "Session", return_value=session), \
+                mock.patch.object(probe, "load_session_state", return_value={"token": "old"}), \
+                mock.patch.object(probe, "save_session_state"), \
+                mock.patch.object(nectaro_diversification, "login", return_value="new") as login, \
+                mock.patch.object(probe.market_log, "record") as record:
+            probe.probe_nectaro(config, {}, found, set())
+        login.assert_called_once()
+        self.assertEqual(session.post.call_args.kwargs["headers"]["Authorization"], "Bearer new")
+        self.assertEqual([call.args[:3] for call in record.call_args_list], [("primaire", "SIA Abele Finance", 1)])
+        self.assertEqual(found, {"SIA Abele Finance": True, "Nobody": False})
 
 
 class TermInMonthsTest(unittest.TestCase):
