@@ -789,6 +789,8 @@ class Candidate:
     days: float | None = None  # durée restante, pour servir les plus courts d'abord
     yield_rate: float | None = None  # rendement réel en % : le meilleur passe avant la durée
     prefiltered: bool = False  # règles du marché secondaire déjà vérifiées par l'appelant
+    min_amount: float = 0.0  # achat minimal imposé par la plateforme sur ce prêt
+    min_remaining: float = 0.0  # reliquat non nul minimal qu'un achat peut laisser sur ce prêt
 
 
 def _term_key(days: float | None) -> float:
@@ -963,16 +965,21 @@ def plan_allocations(candidates: list, tracker: CapTracker, budget: float, defau
     `min_remaining` > 0 (ex. Swaper) : la plateforme refuse un achat qui laisse
     sur le prêt un reliquat non nul inférieur à ce montant. Un achat qui le
     ferait est porté à tout le prêt si budget, plafonds et montant max le
-    permettent, sinon réduit pour laisser `min_remaining`, sinon abandonné."""
+    permettent, sinon réduit pour laisser `min_remaining`, sinon abandonné.
+    Les `min_amount` / `min_remaining` d'un candidat relèvent ces minimums
+    pour ce seul prêt."""
     config = tracker.config
     available_by_id = {candidate.id: candidate.available for candidate in candidates}
+    min_remaining_by_id = {candidate.id: max(min_remaining, candidate.min_remaining) for candidate in candidates}
     equal_items, greedy_items = [], []
     capped_items: dict = {}
     for candidate in candidates:
         loan = config.loans.get(candidate.loan_name)
         if loan is None or (not candidate.prefiltered and loan.rejection_reason(candidate.rate) is not None):
             continue
-        min_amount = loan.min_amount if loan.min_amount is not None else default_min_amount
+        min_amount = max(
+            loan.min_amount if loan.min_amount is not None else default_min_amount, candidate.min_amount,
+        )
         max_amount = loan.max_amount if loan.max_amount else inf
         country = tracker.country_of(candidate.loan_name)
         cap = min(
@@ -1000,6 +1007,7 @@ def plan_allocations(candidates: list, tracker: CapTracker, budget: float, defau
         )
         amount = _floor2(amount)
         available = available_by_id[loan_id]
+        min_remaining = min_remaining_by_id[loan_id]
         if min_remaining > 0 and amount > 0 and 0 < available - amount < min_remaining - 1e-9:
             max_amount = config.loans[loan_name].max_amount or inf
             ceiling = min(
@@ -1026,7 +1034,7 @@ def plan_allocations(candidates: list, tracker: CapTracker, budget: float, defau
         if capacity > 0:
             levelled_by_rank.setdefault(config.loans[name].priority_rank, []).append((
                 name, tracker.loan_cap_amount(name) - tracker.loan_invested.get(name, 0.0),
-                capacity, items[0][2], items[0][4],
+                capacity, min(item[2] for item in items), items[0][4],
             ))
 
     def fill(items, amount, equal_split):
@@ -1082,8 +1090,9 @@ def plan_allocations(candidates: list, tracker: CapTracker, budget: float, defau
             tracker.country_room(country, spent_country.get(country, 0.0)),
         ))
         available = available_by_id[loan_id]
-        if min_remaining > 0 and 0 < available - amount < min_remaining - 1e-9:
-            amount = _floor2(available - min_remaining)
+        left_min = min_remaining_by_id[loan_id]
+        if left_min > 0 and 0 < available - amount < left_min - 1e-9:
+            amount = _floor2(available - left_min)
         extra = round(amount - plan[loan_id], 2)
         if extra <= 0:
             continue

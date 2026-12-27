@@ -3,18 +3,22 @@
 Configuration comes entirely from the "config robots" Google Sheet (see
 shared/robot_config.py): "Actif" drives the primary market, "Actif marché
 secondaire" (+ rate / remaining months / discount-premium bounds) the
-secondary market. "Répartition équivalente" only applies to the primary
-market. Caps (per country / per loan, in % of balance + invested) apply to both.
+secondary market. Caps (per country / per loan, in % of balance + invested)
+apply to both.
 
-Order of a run: secondary market first (priority loan first, then most discounted
-listing, then shortest remaining term), then whatever budget is left on the primary market.
+Both markets are planned together with the shared rules (priority, caps, equal
+split), like the Mintos bot: within them the best real yield first (primary:
+interest rate; secondary: premium or discount spread over the remaining term,
+see real_yield()), then the shortest remaining term. A listing with a yield of
+0 or less is never bought. The secondary lines of the plan are bought first.
 
 Endpoints (found 2026-10-07 by reading the pages' own JS, all JSON):
     GET  /profile/invest-sm/api/rows   secondary listings, Laravel-style filters
          interest_rate_percent[from|to], discount[from|to] (signed %, negative =
-         discount), remaining_term[from|to] (months), originator_id[], limit, page,
-         order[market_secondary][premium]=asc|desc (server-side sort, verified 2026-11-20)
+         discount), remaining_term[from|to] (months), originator_id[], limit, page
     GET  /profile/invest/api/rows      primary listings (interest_rate_percent, term)
+         Both: `preview.interest_wht_per_eur` is the gross interest per EUR until
+         maturity (= rate x days / 365 on every listing seen, 2026-12-28).
     POST /profile/cart/add-to-cart     JSON, header X-CSRF-TOKEN (token embedded in
          the market page's `investMarket(JSON.parse(...))` config)
     POST /profile/cart/<id>/destroy    removes a cart line
@@ -50,7 +54,7 @@ import sys
 import traceback
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from math import floor, inf
+from math import ceil, floor
 from pathlib import Path
 
 import requests
@@ -86,8 +90,6 @@ MODE = os.environ.get("AFRANGA_BOT_MODE", "live").strip().lower()
 MIN_INVESTMENT_AMOUNT = float(os.environ.get("AFRANGA_MIN_INVESTMENT_AMOUNT", "10"))
 PAGE_SIZE = 100
 MAX_PASSES = 3
-# Server-side sort (verified 2026-11-20): the same key plan_secondary() uses, so reading can stop early.
-SECONDARY_ORDER = {"order[market_secondary][premium]": "asc"}
 # Secondary: a partial purchase must be >= this and leave >= this; smaller listings are bought in full only.
 SECONDARY_MIN_LEFT = 100.0
 MAX_DIAGNOSTICS_EMAIL_CHARS = 2_000_000
@@ -143,6 +145,10 @@ def _floor2(value: float) -> float:
     return floor(value * 100 + 1e-9) / 100
 
 
+def _ceil2(value: float) -> float:
+    return ceil(value * 100 - 1e-6) / 100
+
+
 def _number(text) -> float | None:
     cleaned = re.sub(r"[^\d.\-]", "", str(text or "").replace(",", "."))
     try:
@@ -162,7 +168,6 @@ def _extract_market_config(html: str) -> dict:
 class MarketRows:
     config: dict
     rows: list
-    complete: bool = True
 
 
 def _ajax_headers(csrf: str | None = None) -> dict:
@@ -172,10 +177,9 @@ def _ajax_headers(csrf: str | None = None) -> dict:
     return headers
 
 
-def fetch_market(session: requests.Session, page_url: str, filters: dict, enough=None) -> MarketRows:
-    """Loads the market page (for its csrf/urls config) then the pages of
-    `<page>/api/rows` matching `filters` (already in Laravel query form), until
-    the last one or until `enough(rows_so_far)` is true (`complete` is then False)."""
+def fetch_market(session: requests.Session, page_url: str, filters: dict) -> MarketRows:
+    """Loads the market page (for its csrf/urls config) then every page of
+    `<page>/api/rows` matching `filters` (already in Laravel query form)."""
     r = session.get(page_url, headers=_HEADERS, timeout=20)
     r.raise_for_status()
     config = _extract_market_config(r.text)
@@ -191,8 +195,6 @@ def fetch_market(session: requests.Session, page_url: str, filters: dict, enough
         rows.extend(body.get("rows") or [])
         if page >= (body.get("last_page") or 1):
             return MarketRows(config, rows)
-        if enough is not None and enough(rows):
-            return MarketRows(config, rows, complete=False)
 
 
 def _row_key(market: str, row: dict):
@@ -214,107 +216,93 @@ class Line:
     amount: float
     cost: float
     market: str
+    yield_rate: float | None = None
 
 
-def plan_secondary(rows: list, tracker, budget: float) -> list:
-    """Highest priority loan first, then most discounted (most negative
-    premium), then shortest remaining term. A listing under SECONDARY_MIN_LEFT
-    (or `full_exit_only`) is bought in full only; otherwise the purchase must
-    be >= SECONDARY_MIN_LEFT and may not leave less than SECONDARY_MIN_LEFT
-    behind."""
+def real_yield(row: dict) -> float | None:
+    """Yearly yield in % of a listing, secondary premium included (None when it
+    can't be computed). The gross interest per EUR over the rate gives the years
+    left, over which the premium or discount is spread."""
+    rate = _number(row.get("interest_rate"))
+    premium = (row.get("premium") or 0.0) / 100.0
+    if not premium:
+        return rate
+    interest = (row.get("preview") or {}).get("interest_wht_per_eur")  # before withholding tax
+    if rate is None or not interest:
+        return None
+    return rate * (interest - premium) / (interest * (1 + premium))
+
+
+def plan_purchases(secondary_rows: list, primary_rows: list, tracker, budget: float) -> list:
+    """Plans both markets together with the shared rules (priority, caps, then
+    best real yield, then shortest remaining term). Secondary candidates are
+    expressed in EUR paid (principal x price), since that is what the budget
+    pays. A secondary listing under SECONDARY_MIN_LEFT (or `full_exit_only`) is
+    bought in full only; otherwise the purchase must be >= SECONDARY_MIN_LEFT
+    and may not leave less than SECONDARY_MIN_LEFT behind."""
     config = tracker.config
-    candidates = []
-    for row in rows:
+    candidates, found = [], {}
+
+    def add(market: str, row: dict, loan, available: float, months: float | None, **rules) -> None:
+        key = _row_key(market, row)
+        if key in found:  # pages can overlap when listings change while being read
+            return
+        found[key] = (row, loan.name)
+        candidates.append(Candidate(
+            key, loan.name, available, _number(row.get("interest_rate")),
+            months * DAYS_PER_MONTH if months is not None else None, **rules,
+        ))
+
+    for row in secondary_rows:
         loan = config.find_loan((row.get("originator") or {}).get("name"))
         if loan is None:
             continue
-        rate = _number(row.get("interest_rate"))
         months = _number(row.get("remaining_term"))
-        if loan.secondary_rejection_reason(rate, row.get("premium"), months) is not None:
+        if loan.secondary_rejection_reason(_number(row.get("interest_rate")), row.get("premium"), months) is not None:
             continue
-        candidates.append((row, loan, row.get("premium") or 0.0, months if months is not None else inf))
-    candidates.sort(key=lambda item: (item[1].priority_rank, item[2], item[3]))
-
-    plan, remaining = [], budget
-    spent_loan: dict = {}
-    spent_country: dict = {}
-    for row, loan, premium, _months in candidates:
-        factor = 1 + premium / 100.0
-        max_principal = float(row["max_principal"])
-        min_principal = float(row["min_principal"])
-        country = tracker.country_of(loan.name)
-        ceiling = min(
-            max_principal,
-            loan.max_amount if loan.max_amount else inf,
-            tracker.loan_room(loan.name, spent_loan.get(loan.name, 0.0)),
-            tracker.country_room(country, spent_country.get(country, 0.0)),
-            remaining / factor,
-        )
-        amount = _floor2(ceiling)
+        yield_rate = real_yield(row)
+        if yield_rate is None or yield_rate <= 0:
+            continue
+        factor = 1 + (row.get("premium") or 0.0) / 100.0
+        principal = float(row["max_principal"])
+        price = round(principal * factor + 1e-9, 2)
         # The platform rejects any purchase below MIN_INVESTMENT_AMOUNT, even a full exit of a tiny residual.
-        min_amount = max(min_principal, loan.min_amount or 0.0, MIN_INVESTMENT_AMOUNT)
-        if row.get("full_exit_only") or max_principal < SECONDARY_MIN_LEFT:
-            if amount + 0.005 < max_principal:
+        floor_principal = max(float(row.get("min_principal") or 0), MIN_INVESTMENT_AMOUNT)
+        if row.get("full_exit_only") or principal < SECONDARY_MIN_LEFT:
+            if principal < floor_principal:
                 continue
-            amount = max_principal
+            min_cost, min_left = price, 0.0
         else:
-            left = max_principal - amount
-            if 0 < left < SECONDARY_MIN_LEFT:
-                full_cost_ok = _floor2(min(ceiling, max_principal)) + 0.005 >= max_principal
-                amount = max_principal if full_cost_ok else _floor2(max_principal - SECONDARY_MIN_LEFT)
-            min_amount = max(min_amount, SECONDARY_MIN_LEFT)
-        if amount < min_amount or amount <= 0:
-            continue
-        cost = round(amount * factor + 1e-9, 2)
-        if cost > remaining + 1e-9:
-            continue
-        plan.append(Line(row, loan.name, amount, cost, "secondary"))
-        remaining -= cost
-        spent_loan[loan.name] = spent_loan.get(loan.name, 0.0) + amount
-        if country:
-            spent_country[country] = spent_country.get(country, 0.0) + amount
-    return plan
+            min_cost = _ceil2(max(floor_principal, SECONDARY_MIN_LEFT) * factor)
+            min_left = _ceil2(SECONDARY_MIN_LEFT * factor)
+        add("secondary", row, loan, price, months,
+            yield_rate=yield_rate, prefiltered=True, min_amount=min_cost, min_remaining=min_left)
 
-
-def plan_primary(rows: list, tracker, budget: float) -> list:
-    candidates, by_id = [], {}
-    for row in rows:
-        loan = tracker.config.find_loan((row.get("originator") or {}).get("name"))
+    for row in primary_rows:
+        loan = config.find_loan((row.get("originator") or {}).get("name"))
         if loan is None:
             continue
         months = _number(row.get("remaining_term") or row.get("term"))
         if loan.term_rejection_reason(months) is not None:
             continue
-        candidates.append(Candidate(
-            row["loan_id"], loan.name, float(row["max_principal"]), _number(row.get("interest_rate")),
-            months * DAYS_PER_MONTH if months is not None else None,
-        ))
-        by_id[row["loan_id"]] = row
-    allocations = plan_allocations(candidates, tracker, budget, MIN_INVESTMENT_AMOUNT)
+        add("primary", row, loan, float(row["max_principal"]), months,
+            # Bought at par: the rate is the yield, compared with the secondary market's.
+            yield_rate=real_yield(row) if config.secondary_names() else None,
+            min_amount=float(row.get("min_principal") or 0))
+
     plan = []
-    for loan_id, amount in allocations.items():
-        row = by_id[loan_id]
-        if amount < float(row.get("min_principal") or 0):
-            continue
-        plan.append(Line(row, (tracker.config.find_loan(row["originator"]["name"])).name, amount, amount, "primary"))
+    for key, paid in plan_allocations(candidates, tracker, budget, MIN_INVESTMENT_AMOUNT).items():
+        market = key[0]
+        row, loan_name = found[key]
+        amount = cost = paid
+        if market == "secondary":
+            factor = 1 + (row.get("premium") or 0.0) / 100.0
+            principal = float(row["max_principal"])
+            full = paid + 0.005 >= round(principal * factor + 1e-9, 2)
+            amount = principal if full else _floor2(paid / factor)
+            cost = round(amount * factor + 1e-9, 2)
+        plan.append(Line(row, loan_name, amount, cost, market, real_yield(row)))
     return plan
-
-
-def _secondary_enough(tracker, budget: float, excluded: set):
-    """Stop condition of the secondary listing: the budget is fully placed and
-    every listing tied with the worst premium of the plan has been read."""
-    def enough(rows: list) -> bool:
-        # With several priority levels, a priority loan may sit at any premium: read everything.
-        if len({loan.priority_rank for loan in tracker.config.loans.values() if loan.secondary_active}) > 1:
-            return False
-        premiums = [row.get("premium") or 0.0 for row in rows]
-        if premiums != sorted(premiums):
-            return False  # server order not honoured: read everything
-        lines = plan_secondary([row for row in rows if _row_key("secondary", row) not in excluded], tracker, budget)
-        if not lines or budget - sum(line.cost for line in lines) >= MIN_INVESTMENT_AMOUNT:
-            return False
-        return premiums[-1] > max(line.row.get("premium") or 0.0 for line in lines)
-    return enough
 
 
 def _add_to_cart(session: requests.Session, csrf: str, urls: dict, line: Line) -> tuple:
@@ -488,7 +476,9 @@ def execute_market(session: requests.Session, market: MarketRows, lines: list, t
             )
     else:
         stats["failures"] += len(added)
-        for line, _id in added:
+        for line, cart_loan_id in added:
+            # The other market is confirmed next: these lines must not stay in the cart.
+            _remove_from_cart(session, csrf, urls, cart_loan_id)
             stats["failed_attempts"].append({
                 "label": f"[{line.market}] {line.loan_name}", "amount": line.amount,
                 "reason": "confirmation du panier refusée (voir diagnostics 'confirm_*')",
@@ -496,26 +486,28 @@ def execute_market(session: requests.Session, market: MarketRows, lines: list, t
     return refused
 
 
-def run_market(session, tracker, config, stats: dict, budget: float, build, on_listing) -> float:
-    """Plans and buys on one market (`build(budget, excluded)` -> (market, lines)).
+def run_markets(session, tracker, config, stats: dict, budget: float, build, on_listing) -> None:
+    """Plans both markets together (`build(budget, excluded)` -> ({market:
+    MarketRows}, lines)) and buys, one cart per market in the order of the dict.
     Lines refused when added to the cart (loan taken, amount changed) leave part
-    of the budget unplaced: a fresh listing is then read without them and the
-    rest planned, up to MAX_PASSES. Returns the budget left."""
+    of the budget unplaced: fresh listings are then read without them and the
+    rest planned, up to MAX_PASSES."""
     excluded: set = set()
     for pass_number in range(1, MAX_PASSES + 1):
-        market, lines = build(budget, excluded)
+        markets, lines = build(budget, excluded)
         if pass_number == 1:
-            on_listing(market)
+            on_listing(markets)
         stats["plan"] += [_line_summary(line) for line in lines]
         failures_before = stats["failures"]
-        refused = execute_market(session, market, lines, tracker, stats)
+        refused = []
+        for name, market in markets.items():
+            refused += execute_market(session, market, [line for line in lines if line.market == name], tracker, stats)
         budget = config.investable_balance(stats["balance_after"]) if MODE == "live" else budget - sum(line.cost for line in lines)
         excluded |= {_row_key(line.market, line.row) for line in refused}
         # A refused confirmation (not only refused lines) is not retried.
         if MODE != "live" or not refused or pass_number == MAX_PASSES or stats["failures"] - failures_before > len(refused) or budget < MIN_INVESTMENT_AMOUNT:
             break
         log.info("Part of the plan could not be placed - planning the remaining %.2f EUR (pass %d/%d).", budget, pass_number + 1, MAX_PASSES)
-    return budget
 
 
 def run() -> None:
@@ -584,62 +576,56 @@ def run() -> None:
         # Companies searched by their sheet name: mail (once) when none of the
         # fetched listings has a loan of a company flagged in the sheet.
         state = load_state(STATE_FILE, {"missing_loans": {}})
-        seen_names, checked_names = set(), set()
         all_names = sorted(set(config.active_names()) | set(config.secondary_names()))
 
-        def check_originators(expected: list, market: MarketRows) -> None:
-            for row in market.rows:
-                loan = config.find_loan((row.get("originator") or {}).get("name"))
-                if loan is not None:
-                    seen_names.add(loan.name)
-            # A partly read listing only settles the originators seen in it.
-            checked_names.update(expected if market.complete else [name for name in expected if name in seen_names])
-            if not checked_names:
+        searches = []
+        if config.secondary_names():
+            filters = {}
+            _range_filters(filters, "interest_rate_percent", config.lowest_min_rate(secondary=True), None)
+            _range_filters(filters, "discount", *config.secondary_bounds("min_premium", "max_premium"))
+            _range_filters(filters, "remaining_term", *config.secondary_bounds("min_months", "max_months"))
+            searches.append(("secondary", SECONDARY_PAGE_URL, filters))
+        open_primary = tracker.investable_names(MIN_INVESTMENT_AMOUNT)
+        if open_primary:
+            filters = {}
+            _range_filters(filters, "interest_rate_percent", config.lowest_min_rate(names=set(open_primary)), None)
+            searches.append(("primary", PRIMARY_PAGE_URL, filters))
+
+        def check_originators(markets: dict) -> None:
+            seen, expected = set(), set()
+            for name, market in markets.items():
+                expected |= set(config.secondary_names() if name == "secondary" else open_primary)
+                for row in market.rows:
+                    loan = config.find_loan((row.get("originator") or {}).get("name"))
+                    if loan is not None:
+                        seen.add(loan.name)
+            if not expected:
                 return
             report_missing_loans(
-                "Afranga", {name: name in seen_names for name in checked_names},
+                "Afranga", {name: name in seen for name in sorted(expected)},
                 state.setdefault("missing_loans", {}), all_names=all_names, grace_seconds=TRANSIENT_GRACE_SECONDS,
             )
             save_state(STATE_FILE, state)
 
-        budget = investable
-        if config.secondary_names():
-            filters = dict(SECONDARY_ORDER)
-            _range_filters(filters, "interest_rate_percent", config.lowest_min_rate(secondary=True), None)
-            _range_filters(filters, "discount", *config.secondary_bounds("min_premium", "max_premium"))
-            _range_filters(filters, "remaining_term", *config.secondary_bounds("min_months", "max_months"))
-
-            def build_secondary(pass_budget: float, excluded: set) -> tuple:
-                market = fetch_market(session, SECONDARY_PAGE_URL, filters, _secondary_enough(tracker, pass_budget, excluded))
-                rows = [row for row in market.rows if _row_key("secondary", row) not in excluded]
-                lines = plan_secondary(rows, tracker, pass_budget)
+        def build(pass_budget: float, excluded: set) -> tuple:
+            markets, rows = {}, {"secondary": [], "primary": []}
+            for name, page_url, filters in searches:
+                markets[name] = fetch_market(session, page_url, filters)
+                rows[name] = [row for row in markets[name].rows if _row_key(name, row) not in excluded]
+            lines = plan_purchases(rows["secondary"], rows["primary"], tracker, pass_budget)
+            for name, market in markets.items():
                 log.info(
-                    "Secondary: %d listing(s) fetched%s, %d planned.",
-                    len(market.rows), "" if market.complete else " (enough read)", len(lines),
+                    "%s: %d listing(s) fetched, %d planned.",
+                    name.capitalize(), len(market.rows), sum(line.market == name for line in lines),
                 )
-                return market, lines
+            for line in lines:
+                log.info(
+                    "Planned: %s %s %.2f EUR, yield %s%%.", line.market, line.loan_name, line.cost,
+                    "?" if line.yield_rate is None else f"{line.yield_rate:.2f}",
+                )
+            return markets, lines
 
-            budget = run_market(
-                session, tracker, config, stats, budget, build_secondary,
-                lambda market: check_originators(config.secondary_names(), market),
-            )
-
-        open_primary = tracker.investable_names(MIN_INVESTMENT_AMOUNT)
-        if open_primary and budget >= MIN_INVESTMENT_AMOUNT:
-            filters = {}
-            _range_filters(filters, "interest_rate_percent", config.lowest_min_rate(names=set(open_primary)), None)
-
-            def build_primary(pass_budget: float, excluded: set) -> tuple:
-                market = fetch_market(session, PRIMARY_PAGE_URL, filters)
-                rows = [row for row in market.rows if _row_key("primary", row) not in excluded]
-                lines = plan_primary(rows, tracker, pass_budget)
-                log.info("Primary: %d listing(s) fetched, %d planned.", len(market.rows), len(lines))
-                return market, lines
-
-            run_market(
-                session, tracker, config, stats, budget, build_primary,
-                lambda market: check_originators(open_primary, market),
-            )
+        run_markets(session, tracker, config, stats, investable, build, check_originators)
     except Exception as exc:
         error = str(exc)
         _log_diagnostics("run_error", error=error, traceback=traceback.format_exc())
@@ -668,6 +654,7 @@ def _line_summary(line: Line) -> dict:
         "market": line.market, "loan": line.loan_name, "amount": line.amount, "cost": line.cost,
         "rate": _number(row.get("interest_rate")), "premium": row.get("premium"),
         "remaining_months": _number(row.get("remaining_term") or row.get("term")),
+        "yield": None if line.yield_rate is None else round(line.yield_rate, 2),
     }
 
 
