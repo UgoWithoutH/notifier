@@ -219,7 +219,7 @@ class UnknownCompanyTest(unittest.TestCase):
                 mock.patch.object(probe, "ensure_schedule_interval"), \
                 mock.patch.object(probe, "load_state", return_value={}), \
                 mock.patch.object(probe, "save_state"), \
-                mock.patch.object(probe, "record_market", lambda _platform, _state, run: run()), \
+                mock.patch.object(probe, "record_market", lambda _platform, _state, run, _watched: run()), \
                 mock.patch.object(probe, "send_unknown_probe_companies_email") as send, \
                 self.assertRaises(probe.IncompleteListing):
             probe.run("mintos")
@@ -229,7 +229,7 @@ class UnknownCompanyTest(unittest.TestCase):
 class WindowAndWaitTest(unittest.TestCase):
     def _run(self, in_window=True, env=None, low=5, high=10):
         config = mock.Mock(
-            probe_minutes=60, probe_primary=True, probe_window=(540, 600),
+            probe_minutes=60, probe_primary=True, probe_window=(540, 600), probe_companies=["a"],
             probe_wait_min_minutes=low, probe_wait_max_minutes=high,
         )
         with mock.patch.dict(os.environ, {"MINTOS_LOGIN_PASS": "", "MINTOS_PROBE_CRON_JOB_ID": "42", **(env or {})}), \

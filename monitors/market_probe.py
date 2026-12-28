@@ -462,7 +462,7 @@ def probe_swaper(config, state: dict, found: dict, known: set) -> None:
                 _check_complete(problems, name, read, total)
         except bot.SwaperMaintenanceMode:
             log.warning("Swaper is in maintenance, market not read.")
-            return
+            return False
         page.context.storage_state(path=str(bot.STORAGE_STATE_FILE))
     _raise_if_incomplete(problems)
 
@@ -713,8 +713,14 @@ def run(key: str) -> None:
     state = load_state(state_file, {})
     state.pop("login_paused_until", None)  # left in the cached states by the removed login pause
     found, known = {}, set()
+    markets = (["primaire"] if config.probe_primary else []) + (
+        ["secondaire"] if config.probe_secondary and platform in SECONDARY_PLATFORMS else []
+    )
+    watched = [(market, name) for market in markets for name in config.probe_companies]
     try:
-        record_market(platform, state.setdefault("market_log", {}), lambda: probe(config, state, found, known))
+        record_market(
+            platform, state.setdefault("market_log", {}), lambda: probe(config, state, found, known), watched,
+        )
     finally:
         _report_unknown(platform, config.probe_companies, found, known, state.setdefault("unknown_companies", {}))
         save_state(state_file, state)

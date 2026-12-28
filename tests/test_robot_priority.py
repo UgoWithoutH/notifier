@@ -110,9 +110,26 @@ class MarketLogTest(unittest.TestCase):
 
         run(datetime(2026, 1, 1, 14), 1, 2)
         self.assertEqual(run(datetime(2026, 1, 1, 14, 30), 2), [
-            ("2026-01-01", "0-1 mois", "14:00"), ("2026-01-01", "1-2 mois", "14:00, 14:30"),
+            ("2026-01-01", "0-1 mois", "14:00"), ("2026-01-01", "1-2 mois", "14:00, 14:30 +0 €"),
         ])
-        self.assertEqual(run(datetime(2026, 1, 2, 14), 1), [("2026-01-02", "0-1 mois", "14:00")])
+        self.assertEqual(run(datetime(2026, 1, 2, 14), 1), [("2026-01-02", "0-1 mois", "14:00 +10 €")])
+
+    def test_each_time_carries_the_amount_arrived_since_the_previous_run(self):
+        log, state = MarketLog(), {}
+
+        def run(now, offers, complete=True):
+            for offer_id, amount in offers.items():
+                log.record("primaire", "a", offer_id, 15, 1, amount)
+            rows = log.day_rows(state, now, [("primaire", "a")], complete)
+            return rows[0][7] if rows else None
+
+        self.assertIsNone(run(datetime(2026, 1, 1, 8), {}))
+        self.assertEqual(run(datetime(2026, 1, 1, 9), {1: 1000, 2: 500}), "09:00 +1 500 €")
+        # 1 partly bought, 2 refilled, 3 new
+        self.assertEqual(run(datetime(2026, 1, 1, 10), {1: 400, 2: 700, 3: 50}), "09:00 +1 500 €, 10:00 +250 €")
+        run(datetime(2026, 1, 1, 11), {3: 50}, complete=False)
+        self.assertTrue(run(datetime(2026, 1, 1, 12), {1: 400, 2: 700, 3: 50}).endswith("12:00 +0 €"))
+        self.assertEqual(run(datetime(2026, 1, 2, 8), {1: 400, 4: 20}), "08:00 +20 €")
 
     def test_an_offer_changing_tranche_or_rate_keeps_its_first_line_of_the_day(self):
         log, state = MarketLog(), {}
@@ -147,6 +164,9 @@ class MarketLogTest(unittest.TestCase):
         row = ["2026-01-10", "a", "primaire", "0-1 mois", 15]
         result = merge_history([[*row, 50, "", "09:00, 14:00"]], [[*row, 60, "", "14:00, 14:30"]], 2, date(2026, 1, 10))
         self.assertEqual(result, [[*row, 60, "", "09:00, 14:00, 14:30"]])
+        result = merge_history([[*row, 50, "", "09:00 +5 €, 14:00"]], [[*row, 60, "", "09:00, 14:00 +7 €"]], 2,
+                               date(2026, 1, 10))
+        self.assertEqual(result, [[*row, 60, "", "09:00 +5 €, 14:00 +7 €"]])
 
     def test_history_keeps_one_line_per_premium(self):
         row = ["2026-01-10", "a", "secondaire", "0-1 mois", 15]
