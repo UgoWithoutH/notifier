@@ -255,10 +255,11 @@ import pyotp
 from dotenv import load_dotenv
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 
-from shared.notifier import send_swaper_investment_summary_email
+from shared.notifier import send_swaper_investment_summary_email, swaper_actual_amount
 from shared.state import load_state, save_state
 from shared.cron_schedule import ensure_schedule_interval, apply_startup_jitter
 from shared.google_sheet import get_geo_platform_snapshot
+from shared.invest_history import invest_history
 from shared.missing_loans import TRANSIENT_GRACE_SECONDS, report_missing_loans
 from shared.robot_config import (
     Candidate, begin_run, build_tracker, get_platform_config, match_name, months_from_days, plan_allocations,
@@ -981,6 +982,26 @@ def _extract_balance_from_attempts(attempts: list):
     return None
 
 
+def _record_history(attempts: list) -> None:
+    """Ajoute à l'historique les achats confirmés, sauf ceux que l'appel `buy` a refusés."""
+    for attempt in attempts:
+        if not attempt.get("confirmed") or attempt.get("error") or attempt.get("not_approved"):
+            continue
+        buys = [
+            call for call in attempt.get("confirm_api_calls") or []
+            if call.get("method") == "POST" and "/buy" in (call.get("url") or "")
+        ]
+        if buys and not any(200 <= int(call.get("status") or 0) < 300 for call in buys):
+            continue
+        amount = swaper_actual_amount(attempt)
+        invest_history.record(
+            attempt.get("originator"), attempt.get("amount") if amount is None else amount,
+            attempt.get("rate"), attempt.get("term_days"),
+            ref=attempt.get("loan_number") or attempt.get("loan_id"),
+            note="montant demandé, non vérifié" if amount is None else "",
+        )
+
+
 def _loan_offer(loan: dict) -> tuple:
     """(amount still buyable, interest rate) of a marketplace loan."""
     shares_for_sale = loan.get("totalSellSharesAmount")
@@ -1527,6 +1548,7 @@ def run() -> None:
                                     # in the same run see them.
                                     if not attempt.get("error"):
                                         tracker.add(name, attempt.get("amount") or 0.0)
+                                _record_history(attempts)
                                 pass_attempts.extend(attempts)
 
                         investment_attempts.extend(pass_attempts)
@@ -1595,6 +1617,7 @@ def run() -> None:
             except Exception:
                 log.exception("Failed to persist storage state.")
 
+    invest_history.flush("Swaper")
     loans = extract_loans(payload)
     balance = extract_balance(payload)
 

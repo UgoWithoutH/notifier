@@ -65,6 +65,7 @@ load_dotenv()
 from diversification.afranga_diversification import _HEADERS, fetch_investments, fetch_uninvested_balance, login
 from shared.cron_schedule import apply_startup_jitter, ensure_schedule_interval
 from shared.google_sheet import get_geo_platform_snapshot
+from shared.invest_history import invest_history
 from shared.missing_loans import TRANSIENT_GRACE_SECONDS, report_missing_loans
 from shared.notifier import send_afranga_invest_summary_email
 from shared.robot_config import (
@@ -474,6 +475,13 @@ def execute_market(session: requests.Session, market: MarketRows, lines: list, t
                  "rate": _number(line.row.get("interest_rate")), "premium": line.row.get("premium"),
                  "term_days": round(months * 30.4375) if months else None}
             )
+            secondary = line.market == "secondary"
+            invest_history.record(
+                line.loan_name, line.cost, _number(line.row.get("interest_rate")),
+                months * DAYS_PER_MONTH if months else None, market="secondaire" if secondary else "primaire",
+                premium=line.row.get("premium") if secondary else None, principal=line.amount,
+                ref=line.row.get("loan_id"),
+            )
     else:
         stats["failures"] += len(added)
         for line, cart_loan_id in added:
@@ -631,6 +639,7 @@ def run() -> None:
         _log_diagnostics("run_error", error=error, traceback=traceback.format_exc())
         log.exception("Afranga invest bot failed.")
     finally:
+        invest_history.flush("Afranga")
         _log_diagnostics("run_summary", stats=stats, error=error)
         had_problem = bool(error or stats["failures"])
         # Successful runs attach only the cart/confirmation exchanges; failures

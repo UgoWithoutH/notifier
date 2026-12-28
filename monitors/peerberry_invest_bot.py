@@ -236,6 +236,7 @@ from monitors.peerberry_monitor import login, _login_for_cache, PEERBERRY_EMAIL,
 from shared.session_cache import get_or_refresh_session, save_session_state
 from shared.notifier import send_peerberry_invest_bot_summary_email
 from shared.google_sheet import get_geo_platform_snapshot
+from shared.invest_history import invest_history
 from shared.robot_config import (
     Candidate, build_tracker, get_platform_config, is_platform_disabled, months_from_days, plan_allocations,
 )
@@ -1188,6 +1189,10 @@ def run() -> None:
                         "loanId": loan_id, "amount": amount, "rate": _to_rate(loan.get("interestRate")),
                         "term_days": _to_days(loan.get("remainingTerm")),
                     })
+                    invest_history.record(
+                        matched_originator, amount, _to_rate(loan.get("interestRate")),
+                        _to_days(loan.get("remainingTerm")), ref=loan_id,
+                    )
                     available_money -= amount
                     log.info("Solde disponible actualisé après investissement : %.2f EUR (investi %.2f EUR dans le prêt %s).", available_money, amount, loan_id)
                     tracker.add(matched_originator, amount)
@@ -1266,6 +1271,8 @@ def run() -> None:
         stats["errors"] += 1
         _log_diagnostics("run_error", error=run_error, traceback=traceback.format_exc())
         log.exception("Unhandled error during the poll loop.")
+
+    invest_history.flush("PeerBerry")
 
     stats["loans_seen"] = len(stats["loans_seen"])
     stats["raw_originators_seen"] = sorted(str(v) for v in stats["raw_originators_seen"])

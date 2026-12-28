@@ -67,6 +67,7 @@ from dotenv import load_dotenv
 from shared.missing_loans import report_missing_loans
 from shared.notifier import send_lendermarket_invest_summary_email
 from shared.google_sheet import get_geo_platform_snapshot
+from shared.invest_history import invest_history
 from shared.robot_config import (
     Candidate,
     PlatformConfig,
@@ -838,9 +839,11 @@ def invest_selected_lenders(
                 stats["balance_after"] -= invested
                 lender_stat["successes"] += 1
                 lender_stat["invested_amount"] += invested
+                term_days = _term_days(loan_raw.get(loan_uuid))
                 lender_stat["invested_loans"].append({
-                    "amount": invested, "interestRate": rate, "term_days": _term_days(loan_raw.get(loan_uuid)),
+                    "amount": invested, "interestRate": rate, "term_days": term_days,
                 })
+                invest_history.record(sheet_name, invested, rate, term_days, ref=loan_uuid)
                 tracker.add(sheet_name, invested)
                 if invested < amount - 0.01:
                     unplaced = True
@@ -950,6 +953,7 @@ def run() -> None:
                 invest_stats = {"balance_before": balance, "balance_after": balance, "invest_attempts": 0}
                 _log_invest_diagnostics("run_error", error=invest_error, traceback=traceback.format_exc())
                 log.exception("Unexpected error during the Lendermarket auto-invest step.")
+            invest_history.flush("Lendermarket")
 
             # The bot runs BEFORE the loan-availability recap below, so the
             # recap/notification email further down must reflect the

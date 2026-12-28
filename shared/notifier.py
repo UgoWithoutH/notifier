@@ -196,7 +196,7 @@ def _swaper_failure_reason(attempt: dict) -> str:
     return "échec inconnu"
 
 
-def _swaper_actual_amount(attempt: dict) -> float | None:
+def swaper_actual_amount(attempt: dict) -> float | None:
     """Return Swaper's accepted buy amount, when the successful response provides it."""
     for call in reversed(attempt.get("confirm_api_calls") or []):
         if call.get("method") != "POST" or "/buy" not in (call.get("url") or ""):
@@ -240,7 +240,7 @@ def send_swaper_investment_summary_email(attempts: list, error: str | None = Non
         if attempt.get("confirmed") and not attempt.get("error") and not attempt.get("not_approved"):
             name = attempt.get("originator") or f"Prêt {loan_ref}"
             entry = invested.setdefault(name, {"label": name, "amount": 0.0, "purchases": []})
-            actual_amount = _swaper_actual_amount(attempt)
+            actual_amount = swaper_actual_amount(attempt)
             amount = actual_amount if actual_amount is not None else (attempt.get("amount") or 0.0)
             try:
                 rate = float(attempt.get("rate"))

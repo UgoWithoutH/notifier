@@ -96,6 +96,7 @@ from diversification.mintos_diversification import (
 )
 from shared.cron_schedule import apply_startup_jitter, ensure_schedule_interval
 from shared.google_sheet import get_geo_platform_snapshot
+from shared.invest_history import invest_history
 from shared.missing_loans import report_missing_loans
 from shared.notifier import send_mintos_invest_summary_email
 from shared.robot_config import (
@@ -844,6 +845,12 @@ def invest_notes(session: requests.Session, balance: float, config: PlatformConf
                 "term_days": note_remaining_days(raw[key], today),
                 "premium": _to_float(raw[key].get("premiumOrDiscount")),
             })
+            invest_history.record(
+                name, amount, rate, note_remaining_days(raw[key], today),
+                market="secondaire" if secondary else "primaire",
+                premium=_to_float(raw[key].get("premiumOrDiscount")) if secondary else None,
+                principal=amount * ratio, ref=raw[key].get("isin") or key,
+            )
             stats["balance_after"] -= amount
             tracker.add(name, amount * ratio)
         real_balance = _balance_available(session)
@@ -974,6 +981,7 @@ def run() -> None:
                 stats = {"balance_after": balance, "invest_attempts": 0, "invested": [], "failures": 0}
                 _log_invest_diagnostics("run_error", error=invest_error, traceback=traceback.format_exc())
                 log.exception("Unexpected error during the Mintos auto-invest step.")
+            invest_history.flush("Mintos")
             balance = stats.get("balance_after", balance)
 
             problems = stats.get("problems") or []

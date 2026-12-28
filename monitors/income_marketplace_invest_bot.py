@@ -74,6 +74,7 @@ from diversification.income_marketplace_diversification import (
 from shared.browser_stealth import apply_stealth, get_context_options, get_launch_options
 from shared.cron_schedule import apply_startup_jitter, ensure_schedule_interval
 from shared.google_sheet import get_geo_platform_snapshot
+from shared.invest_history import invest_history
 from shared.missing_loans import TRANSIENT_GRACE_SECONDS, report_missing_loans
 from shared.notifier import send_income_marketplace_invest_summary_email
 from shared.robot_config import Candidate, add_months, begin_run, build_tracker, get_platform_config, plan_allocations
@@ -472,7 +473,11 @@ def run() -> None:
                         stats["successes"] += 1
                         stats["total_invested"] += invested
                         tracker.add(loan_name, invested)
-                        stats["invested"].append(_line_summary(loan, loan_name, invested))
+                        line = _line_summary(loan, loan_name, invested)
+                        stats["invested"].append(line)
+                        invest_history.record(
+                            loan_name, invested, line["rate"], line["term_days"], ref=loan.get("loan_ref"),
+                        )
                         if invested < amount - 0.01:
                             shortfall = True
                             excluded.add(loan["loan_ref"])
@@ -500,6 +505,7 @@ def run() -> None:
         _log_diagnostics("run_error", error=error, traceback=traceback.format_exc())
         log.exception("%s invest bot failed.", PLATFORM)
     finally:
+        invest_history.flush(PLATFORM)
         _log_diagnostics("run_summary", stats=stats, error=error)
         if error or (MODE == "live" and stats["attempts"]):
             had_problem = bool(error or stats["failures"])
