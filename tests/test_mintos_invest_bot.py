@@ -61,15 +61,18 @@ class BlockedLoginTest(unittest.TestCase):
 
 class ReportSessionTest(unittest.TestCase):
     def test_logs_in_only_when_the_saved_session_no_longer_works(self):
-        from diversification import mintos_get_session as report
+        from diversification import mintos_diversification, mintos_get_session as report
 
-        def fetch(session):
+        def get_csrf_token(session):
             if session.cookies.get("PHPSESSID") != "fresh":
                 raise RuntimeError("expired")
 
+        # the accounts endpoint still accepts the old session, the pages do not
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(
             report, "SESSION_STATE_FILE", Path(folder) / "session.json",
-        ), mock.patch.object(report, "fetch_account_summary", fetch), mock.patch.object(
+        ), mock.patch.object(mintos_diversification, "fetch_account_summary"), mock.patch.object(
+            mintos_diversification, "get_csrf_token", get_csrf_token,
+        ), mock.patch.object(
             report, "login_and_get_cookies", return_value={"PHPSESSID": "fresh", "MW_SESSION_ID": "mw"},
         ) as login:
             report.SESSION_STATE_FILE.write_text(

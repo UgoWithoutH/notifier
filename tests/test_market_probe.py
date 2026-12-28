@@ -3,6 +3,8 @@ import os
 import unittest
 from unittest import mock
 
+import requests
+
 os.environ.setdefault("GOOGLE_SHEET_ID", "x")
 os.environ.setdefault("GOOGLE_CREDENTIALS", "{}")
 
@@ -84,6 +86,22 @@ class SwaperPagesTest(unittest.TestCase):
         with mock.patch.object(swaper, "fetch_loans", fetch_loans):
             loans = [loan["id"] for batch, _total in probe.iter_swaper_loans(None, "a") for loan in batch]
         self.assertEqual(loans, [1, 2, 3, 4])
+
+
+class SwaperSessionTest(unittest.TestCase):
+    def test_a_session_refused_by_the_loans_api_is_dropped_before_logging_in_again(self):
+        page = mock.MagicMock(url="https://swaper.com/en/loans")
+        calls = mock.Mock()
+        calls.fetch.side_effect = [swaper.SwaperSessionExpired("401"), {"totalRecords": 0, "results": []}]
+        with mock.patch("playwright.sync_api.sync_playwright"), mock.patch("shared.ci_chrome.goto"), \
+                mock.patch.object(swaper, "open_swaper_page") as open_page, \
+                mock.patch.object(swaper, "fetch_loans", calls.fetch), \
+                mock.patch.object(swaper, "forget_session", calls.forget), \
+                mock.patch.object(swaper, "login_and_report", calls.login):
+            open_page.return_value.__enter__.return_value = page
+            probe.probe_swaper(mock.Mock(probe_companies=[]), {}, {}, set())
+        self.assertEqual([call[0] for call in calls.mock_calls], ["fetch", "forget", "login", "fetch"])
+        page.context.storage_state.assert_called_once()
 
 
 class CompletenessTest(unittest.TestCase):
@@ -280,6 +298,40 @@ class LoanchRangesTest(unittest.TestCase):
             batches = list(probe.iter_loanch_loans(get_page))
         self.assertEqual(sorted(i for batch, _total in batches for i in batch), list(range(15)))
         self.assertEqual({total for _batch, total in batches}, {15})
+
+
+class LoanchServerErrorTest(unittest.TestCase):
+    def _read(self, fails):
+        """Ids read by the Loanch probe, 11 loans listed in pages of 4, `fails(size, page)` answering HTTP 500."""
+        def get(url, params, timeout):
+            response = requests.Response()
+            response.status_code = 200
+            if "originators" in url:
+                payload = {"results": [{"originator_name": "AhaPay", "originator_id": "a"}]}
+            else:
+                size, number = params["page_size"], params["page"]
+                if fails(size, number):
+                    response.status_code = 500
+                loans = [{"id": i, "interest_rate": "12", "remaining_days": 30} for i in range(11)]
+                payload = {"count": 11, "total_pages": -(-11 // size), "results": loans[(number - 1) * size:number * size]}
+            response._content = json.dumps(payload).encode()
+            return response
+
+        session = mock.Mock()
+        session.get.side_effect = get
+        with mock.patch.object(probe.requests, "Session", return_value=session), \
+                mock.patch.object(probe, "LOANCH_PAGE_SIZE", 4), \
+                mock.patch.object(probe.time, "sleep"), \
+                mock.patch.object(probe.market_log, "record") as record:
+            probe.probe_loanch(mock.Mock(probe_companies=["AhaPay"]), {}, {}, set())
+        return sorted(call.args[2] for call in record.call_args_list)
+
+    def test_a_page_the_server_fails_on_is_read_in_smaller_pages(self):
+        self.assertEqual(self._read(lambda size, page: (size, page) in {(4, 1), (4, 2), (2, 3)}), list(range(11)))
+
+    def test_a_server_failing_at_every_page_size_still_fails_the_probe(self):
+        with self.assertRaises(requests.HTTPError):
+            self._read(lambda _size, _page: True)
 
 
 class NectaroProbeTest(unittest.TestCase):

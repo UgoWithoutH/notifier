@@ -95,7 +95,7 @@ load_dotenv()
 # Loaded before the project imports below: shared.google_sheet reads its settings at import time.
 load_dotenv(Path(__file__).resolve().parent.parent / "to_ignore")
 
-from diversification.mintos_diversification import SESSION_STATE_FILE, fetch_account_summary
+from diversification.mintos_diversification import SESSION_STATE_FILE, check_session
 from diversification.mintos_diversification import run as run_diversification
 from shared.browser_stealth import close_real_chrome, human_mouse_wander, human_pause, human_type
 from shared.ci_chrome import (
@@ -337,7 +337,7 @@ def open_session() -> requests.Session:
         return None, {}
 
     get_or_refresh_session(
-        session, SESSION_STATE_FILE, fetch_fn=lambda extra: fetch_account_summary(session),
+        session, SESSION_STATE_FILE, fetch_fn=lambda extra: check_session(session),
         login_fn=login, platform_name="Mintos",
     )
     return session

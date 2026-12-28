@@ -91,6 +91,9 @@ LOANCH_PARALLEL_PAGES = 4
 # Too many requests are answered by HTTP 429 with a Retry-After of up to 36 s (verified live 2026-12-27): retries of one
 # request before giving up, high enough since the parallel requests compete again after each wait.
 LOANCH_MAX_RETRIES = 30
+# Some pages are answered by HTTP 500 every time while the same loans come through in smaller pages (verified live
+# 2026-12-28: page 13 of 200 loans of one originator): attempts before reading a page as two halves.
+LOANCH_500_ATTEMPTS = 3
 NECTARO_LISTING_URL = "https://api.nectaro.eu/api/investment/list"
 NECTARO_PAGE_SIZE = 500
 NECTARO_SESSION_FILE = FOLDER / "nectaro_probe_session_state.json"
@@ -434,7 +437,14 @@ def probe_swaper(config, state: dict, found: dict, known: set) -> None:
             page.wait_for_timeout(5000)
             if "/login" in page.url:
                 bot.login_and_report(page)
-            listed = bot.extract_loans(bot.fetch_loans(page, [], page_size=SWAPER_PAGE_SIZE))
+            try:
+                payload = bot.fetch_loans(page, [], page_size=SWAPER_PAGE_SIZE)
+            except bot.SwaperSessionExpired:
+                log.warning("Swaper: the loans API refuses the session, logging in again.")
+                bot.forget_session(page)
+                bot.login_and_report(page)
+                payload = bot.fetch_loans(page, [], page_size=SWAPER_PAGE_SIZE)
+            listed = bot.extract_loans(payload)
             known.update(
                 str(loan[field]).strip() for loan in listed for field in bot._ORIGINATOR_FIELD_CANDIDATES if loan.get(field)
             )
@@ -480,17 +490,40 @@ def iter_loanch_loans(get_page):
             ranges = halves
 
 
+def _read_loanch_page(get_json, params: dict) -> dict:
+    """One listing page, read as two pages half its size (and so on) when the server fails on it."""
+    try:
+        return get_json("/loans", params)
+    except requests.HTTPError as error:
+        size, number = params["page_size"], params["page"]
+        if error.response.status_code != 500 or size % 2:
+            raise
+        log.warning("Loanch: HTTP 500 on page %d of %d loans, read as two smaller pages.", number, size)
+        first, second = (
+            _read_loanch_page(get_json, {**params, "page": half, "page_size": size // 2})
+            for half in (2 * number - 1, 2 * number)
+        )
+        data = {**first, "results": first["results"] + second["results"]}
+        if "count" in data:
+            data["total_pages"] = -(-data["count"] // size)
+        return data
+
+
 def probe_loanch(config, state: dict, found: dict, known: set) -> None:
     from diversification.loanch_diversification import _HEADERS
 
     session = requests.Session()
     session.headers.update(_HEADERS)
     # HTTP 429 waits for the server's Retry-After.
-    retry = Retry(total=LOANCH_MAX_RETRIES, backoff_factor=1, backoff_max=30, status_forcelist=(429, 500, 502, 503, 504))
+    retry = Retry(total=LOANCH_MAX_RETRIES, backoff_factor=1, backoff_max=30, status_forcelist=(429, 502, 503, 504))
     session.mount("https://", HTTPAdapter(max_retries=retry, pool_maxsize=LOANCH_PARALLEL_PAGES))
 
     def get_json(path: str, params: dict) -> dict:
-        r = session.get(f"{LOANCH_API}{path}", params=params, timeout=90)
+        for attempt in range(1, LOANCH_500_ATTEMPTS + 1):
+            r = session.get(f"{LOANCH_API}{path}", params=params, timeout=90)
+            if r.status_code != 500 or attempt == LOANCH_500_ATTEMPTS:
+                break
+            time.sleep(attempt)
         # The last pages disappear when loans are bought while the listing is read.
         if r.status_code == 404 and params.get("page", 1) > 1:
             return {"results": []}
@@ -521,7 +554,7 @@ def probe_loanch(config, state: dict, found: dict, known: set) -> None:
                 params["days_until_maturity_gte"] = first
             if last < LOANCH_MAX_DAYS:
                 params["days_until_maturity_lte"] = last
-            return get_json("/loans", params)
+            return _read_loanch_page(get_json, params)
 
         read, total = set(), 0
         for loans, total in iter_loanch_loans(get_page):

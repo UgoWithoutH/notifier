@@ -90,6 +90,7 @@ from diversification.mintos_diversification import (
     SESSION_EXPIRED_MESSAGE,
     SESSION_STATE_FILE,
     _check_authenticated,
+    check_session,
     fetch_account_summary,
     fetch_loan_investments,
     get_csrf_token,
@@ -906,7 +907,7 @@ def open_session() -> tuple:
         return None, {}
 
     summary, _extra = get_or_refresh_session(
-        session, SESSION_STATE_FILE, fetch_fn=lambda extra: fetch_account_summary(session),
+        session, SESSION_STATE_FILE, fetch_fn=lambda extra: check_session(session),
         login_fn=login, platform_name="Mintos",
     )
     return session, summary

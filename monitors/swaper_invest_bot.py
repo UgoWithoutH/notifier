@@ -515,13 +515,18 @@ def login(page) -> None:
                 rejections, LOGIN_CREDENTIALS_ATTEMPTS,
             )
             pause = (30.0, 60.0)
-        try:
-            # Swaper's own only: Google's cookies are the reCAPTCHA history the profile is kept for.
-            page.context.clear_cookies(domain=re.compile(r"(^|\.)swaper\.com$"))
-            page.evaluate("() => { localStorage.clear(); sessionStorage.clear(); }")
-        except Exception:
-            pass
+        forget_session(page)
         human_pause(*pause)
+
+
+def forget_session(page) -> None:
+    """Drops the Swaper session of the profile: login() reuses it as long as the site does not ask to log in."""
+    try:
+        # Swaper's own only: Google's cookies are the reCAPTCHA history the profile is kept for.
+        page.context.clear_cookies(domain=re.compile(r"(^|\.)swaper\.com$"))
+        page.evaluate("() => { localStorage.clear(); sessionStorage.clear(); }")
+    except Exception:
+        pass
 
 
 def _login_attempt(page) -> None:

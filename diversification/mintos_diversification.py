@@ -395,6 +395,14 @@ def _check_authenticated(r: requests.Response) -> None:
         raise RuntimeError(SESSION_EXPIRED_MESSAGE)
 
 
+def check_session(session: requests.Session) -> dict:
+    """Account summary of a session that is still fully usable, to decide whether to log in again. The accounts
+    endpoint alone is not enough: it can keep accepting a session the site's pages refuse (seen 2026-12-28)."""
+    summary = fetch_account_summary(session)
+    get_csrf_token(session)
+    return summary
+
+
 def fetch_account_summary(session: requests.Session) -> dict:
     """Fetch this account's total invested (loans) amount and its
     uninvested "available" cash balance ("non investi"). See module
