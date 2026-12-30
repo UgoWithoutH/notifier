@@ -1,7 +1,8 @@
 """Lendermarket portfolio diversification (by loan originator) fetcher.
 
-Logs into Lendermarket (reusing lendermarket_invest_bot.login(), which already
-handles email/password + TOTP 2FA over pure HTTP - not duplicated here) and
+Logs into Lendermarket (reusing lendermarket_invest_bot.authenticate(): the
+session captured by lendermarket_get_session.py, else the pure HTTP password +
+TOTP login - not duplicated here) and
 fetches every active investment via the site's own "Mes investissements"
 API, then groups them by loan originator ("fournisseur de crédit") and sums
 the remaining principal ("capital restant") per originator. No email is
@@ -198,8 +199,8 @@ from shared.daily_balances import DailyBalances, build_daily_balances, first_act
 load_dotenv()
 
 from monitors.lendermarket_invest_bot import (
-    login, LENDERMARKET_EMAIL, LENDERMARKET_PASSWORD, _xsrf_headers, fetch_account_balance,
-    fetch_account_pending_payments,
+    authenticate, save_lendermarket_session, LENDERMARKET_EMAIL, LENDERMARKET_PASSWORD, _xsrf_headers,
+    fetch_account_balance, fetch_account_pending_payments,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -767,13 +768,17 @@ def run() -> None:
         investments, extra = get_or_refresh_session(
             session, SESSION_STATE_FILE,
             fetch_fn=lambda extra: fetch_investments(session, extra["investor_id"]),
-            login_fn=lambda: (None, {"investor_id": login(session)}),
+            login_fn=lambda: (None, {"investor_id": authenticate(session)}),
             platform_name="Lendermarket",
         )
         investor_id = extra["investor_id"]
     except Exception:
-        log.exception("Failed to log in or fetch Lendermarket investments.")
+        log.exception(
+            "Failed to log in or fetch Lendermarket investments. Renew the session with "
+            "`python -m diversification.lendermarket_get_session --push-secret`."
+        )
         sys.exit(1)
+    save_lendermarket_session(session, SESSION_STATE_FILE, investor_id)
 
     try:
         statement_totals = retry_call(

@@ -51,6 +51,7 @@ jobs:
           LENDERMARKET_EMAIL: ${{ secrets.LENDERMARKET_EMAIL }}
           LENDERMARKET_PASSWORD: ${{ secrets.LENDERMARKET_PASSWORD }}
           LENDERMARKET_TOTP_SECRET: ${{ secrets.LENDERMARKET_TOTP_SECRET }}
+          LENDERMARKET_SESSION: ${{ secrets.LENDERMARKET_SESSION }}
           LENDERMARKET_BOT_MODE: ${{ github.event.inputs.mode || 'live' }}
           CRON_JOB_API_KEY: ${{ secrets.CRON_JOB_API_KEY }}
           LENDERMARKET_CRON_JOB_ID: ${{ secrets.LENDERMARKET_CRON_JOB_ID }}

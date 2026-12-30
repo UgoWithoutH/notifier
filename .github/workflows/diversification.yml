@@ -313,7 +313,9 @@ jobs:
       # No Playwright/Chromium install needed - Lendermarket logs in via a
       # pure-HTTP replay of its CSRF/XSRF + TOTP login flow instead (see
       # monitors/lendermarket_invest_bot.py's module docstring) - just
-      # `requests`/`pyotp`, already in requirements.txt. Session state
+      # `requests`/`pyotp`, already in requirements.txt. Since Lendermarket's
+      # login form requires Turnstile, the session comes from the
+      # LENDERMARKET_SESSION secret (lendermarket_get_session.py). Session state
       # (cookies + investorId) is persisted across runs alongside the
       # XIRR cache below - avoids a real login (incl. a TOTP submission)
       # for every month of a backfill, only logging in again once the
@@ -337,6 +339,7 @@ jobs:
           LENDERMARKET_EMAIL: ${{ secrets.LENDERMARKET_EMAIL }}
           LENDERMARKET_PASSWORD: ${{ secrets.LENDERMARKET_PASSWORD }}
           LENDERMARKET_TOTP_SECRET: ${{ secrets.LENDERMARKET_TOTP_SECRET }}
+          LENDERMARKET_SESSION: ${{ secrets.LENDERMARKET_SESSION }}
           GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
           GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
           SMTP_HOST: ${{ secrets.SMTP_HOST }}

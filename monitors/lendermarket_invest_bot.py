@@ -1,9 +1,13 @@
 """Lendermarket investment bot.
 
-Login + balance lookup is pure HTTP (no browser needed) - verified
-2026-07-18 via a real browser network capture that the whole auth flow
-(including the TOTP 2FA challenge) has NO reCAPTCHA or other client-side-JS
-requirement, unlike Swaper:
+Since 2026-12-30 the login form requires a Cloudflare Turnstile token, so the
+password login below is refused (422 "credentials do not match"). Log in by
+hand with `python -m diversification.lendermarket_get_session --push-secret`:
+the session is then reused (LENDERMARKET_SESSION in GitHub Actions) and stays
+alive as long as it is used at least every 2 h.
+
+Balance lookup is pure HTTP (no browser needed). Login flow, as verified
+2026-07-18 via a real browser network capture, before Turnstile:
   1. GET  /users/v1/auth/getCsrfToken   -> sets XSRF-TOKEN + users_session
      cookies (Laravel/Sanctum-style CSRF).
   2. POST /users/v1/auth/login          json={"email","password"}, header
@@ -35,6 +39,8 @@ Optional:
     LENDERMARKET_TOTP_SECRET                   -> base32 secret used to set up
                                                    Google Authenticator, needed
                                                    if 2FA is enabled on the account
+    LENDERMARKET_SESSION                       -> session captured by
+                                                   lendermarket_get_session.py
 
 NOTE: this module used to also have a one-time "invest-structure
 exploration" capture (added 2026-07-23, Playwright-based, emailed the raw
@@ -80,7 +86,7 @@ from shared.robot_config import (
     resolve_schedule_minutes,
 )
 from shared.state import load_state, save_state
-from shared.session_cache import get_or_refresh_session
+from shared.session_cache import get_or_refresh_session, save_session_state
 from shared.cron_schedule import ensure_schedule_interval, apply_startup_jitter
 
 load_dotenv()
@@ -91,6 +97,7 @@ log = logging.getLogger("lendermarket_monitor")
 LENDERMARKET_EMAIL = os.environ.get("LENDERMARKET_EMAIL")
 LENDERMARKET_PASSWORD = os.environ.get("LENDERMARKET_PASSWORD")
 LENDERMARKET_TOTP_SECRET = os.environ.get("LENDERMARKET_TOTP_SECRET")
+LENDERMARKET_SESSION = os.environ.get("LENDERMARKET_SESSION")
 LENDERMARKET_CRON_JOB_ID = os.environ.get("LENDERMARKET_CRON_JOB_ID")
 
 API_BASE = "https://api.lendermarket.com"
@@ -435,6 +442,39 @@ def login(session: requests.Session) -> str:
     return investor_id
 
 
+def _reuse_browser_session(session: requests.Session) -> str | None:
+    """Load the LENDERMARKET_SESSION cookies into `session`; return their investorId if the API accepts them."""
+    if not LENDERMARKET_SESSION:
+        return None
+    try:
+        data = json.loads(LENDERMARKET_SESSION)
+        session.cookies.clear()
+        for cookie in data["cookies"]:
+            session.cookies.set(
+                cookie["name"], cookie["value"], domain=cookie["domain"], path=cookie["path"], secure=cookie["secure"],
+            )
+        investor_id = data["extra"]["investor_id"]
+        _fetch_balance_payload(session, investor_id)
+    except Exception as exc:
+        log.warning("LENDERMARKET_SESSION is not usable (%s).", type(exc).__name__)
+        session.cookies.clear()
+        return None
+    return investor_id
+
+
+def authenticate(session: requests.Session) -> str:
+    """investorId of an authenticated `session`: the browser session if it is still alive, else a password login."""
+    return _reuse_browser_session(session) or login(session)
+
+
+def save_lendermarket_session(session: requests.Session, path: Path, investor_id: str) -> None:
+    """To call after each use: the server pushes the 2 h expiry forward on every call, so the cookies' original
+    expiry must not be kept, or `requests` would stop sending them while the session is still alive."""
+    for cookie in session.cookies:
+        cookie.expires = None
+    save_session_state(session, path, extra={"investor_id": investor_id})
+
+
 def _fetch_balance_payload(session: requests.Session, investor_id: str) -> dict:
     """Raises on any HTTP error (e.g. 401 on an expired persisted session)."""
     r = session.get(
@@ -500,13 +540,17 @@ def login_and_fetch_balance() -> tuple:
         payload, extra = get_or_refresh_session(
             session, SESSION_STATE_FILE,
             fetch_fn=lambda extra: _fetch_balance_payload(session, extra["investor_id"]),
-            login_fn=lambda: (None, {"investor_id": login(session)}),
+            login_fn=lambda: (None, {"investor_id": authenticate(session)}),
             platform_name="Lendermarket",
         )
     except Exception:
-        log.exception("Failed to log into Lendermarket to fetch the account balance.")
+        log.exception(
+            "Failed to log into Lendermarket to fetch the account balance. Renew the session with "
+            "`python -m diversification.lendermarket_get_session --push-secret`."
+        )
         return None, None, None
 
+    save_lendermarket_session(session, SESSION_STATE_FILE, extra["investor_id"])
     return session, extra["investor_id"], _parse_balance(payload)
 
 
