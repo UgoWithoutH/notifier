@@ -318,9 +318,23 @@ jobs:
       # for every month of a backfill, only logging in again once the
       # persisted session stops working.
 
-      - name: Install Xvfb and WireGuard (login of an expired session)
+      - name: Install Xvfb (login of an expired session)
         run: |
-          dpkg -s xvfb xdotool wireguard-tools >/dev/null 2>&1 || (sudo apt-get update || true; sudo apt-get install -y xvfb xdotool wireguard-tools)
+          dpkg -s xvfb xdotool >/dev/null 2>&1 || (sudo apt-get update || true; sudo apt-get install -y xvfb xdotool)
+
+      # Same Chrome profile from one login to the next (encrypted, see scripts/chrome_profile_cache.sh).
+      - name: Restore encrypted Chrome profile
+        uses: actions/cache/restore@v6
+        with:
+          path: chrome-profile-lendermarket.tar.gz.gpg
+          key: chrome-profile-lendermarket-report-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            chrome-profile-lendermarket-report-
+
+      - name: Decrypt Chrome profile
+        env:
+          CHROME_PROFILE_KEY: ${{ secrets.CHROME_PROFILE_KEY }}
+        run: bash scripts/chrome_profile_cache.sh restore lendermarket
 
       - name: Restore persisted state (session + XIRR cashflow cache)
         uses: actions/cache/restore@v6
@@ -336,11 +350,11 @@ jobs:
             lendermarket-diversification-state-
 
       - name: Run Lendermarket diversification report
+        id: lendermarket_report
         env:
           LENDERMARKET_EMAIL: ${{ secrets.LENDERMARKET_EMAIL }}
           LENDERMARKET_PASSWORD: ${{ secrets.LENDERMARKET_PASSWORD }}
           LENDERMARKET_TOTP_SECRET: ${{ secrets.LENDERMARKET_TOTP_SECRET }}
-          PROTON_WG_CONFIG: ${{ secrets.PROTON_WG_CONFIG }}
           GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
           GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
@@ -349,7 +363,21 @@ jobs:
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
-        run: xvfb-run -a --server-args="-screen 0 1280x960x24" bash scripts/run_diversification_for_month_range.sh diversification.lendermarket_diversification "${{ github.event.inputs.start_month }}" "${{ github.event.inputs.end_month }}"
+        run: xvfb-run -a --server-args="-screen 0 1920x1080x24" bash scripts/run_diversification_for_month_range.sh diversification.lendermarket_diversification "${{ github.event.inputs.start_month }}" "${{ github.event.inputs.end_month }}"
+
+      - name: Encrypt Chrome profile
+        if: ${{ !cancelled() && steps.lendermarket_report.outputs.login }}
+        env:
+          CHROME_PROFILE_KEY: ${{ secrets.CHROME_PROFILE_KEY }}
+          LOGIN_OUTCOME: ${{ steps.lendermarket_report.outputs.login }}
+        run: bash scripts/chrome_profile_cache.sh save lendermarket
+
+      - name: Save encrypted Chrome profile
+        if: ${{ !cancelled() && steps.lendermarket_report.outputs.login }}
+        uses: actions/cache/save@v6
+        with:
+          path: chrome-profile-lendermarket.tar.gz.gpg
+          key: chrome-profile-lendermarket-report-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload login screenshot
         if: failure()

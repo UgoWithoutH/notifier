@@ -35,11 +35,11 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements.txt
 
-      # Only used when the session has expired: the login goes through a real Chrome on a virtual display, behind
-      # Proton VPN (see monitors/lendermarket_browser_login.py).
-      - name: Install Xvfb and WireGuard (login of an expired session)
+      # Only used when the session has expired: the login goes through a real Chrome on a virtual display (see
+      # monitors/lendermarket_browser_login.py).
+      - name: Install Xvfb (login of an expired session)
         run: |
-          dpkg -s xvfb xdotool wireguard-tools >/dev/null 2>&1 || (sudo apt-get update || true; sudo apt-get install -y xvfb xdotool wireguard-tools)
+          dpkg -s xvfb xdotool >/dev/null 2>&1 || (sudo apt-get update || true; sudo apt-get install -y xvfb xdotool)
 
       - name: Restore persisted state (already-notified loan IDs + cron schedule + session)
         uses: actions/cache/restore@v6
@@ -52,12 +52,26 @@ jobs:
           restore-keys: |
             lendermarket-state-
 
+      # Same Chrome profile from one login to the next (encrypted, see scripts/chrome_profile_cache.sh).
+      - name: Restore encrypted Chrome profile
+        uses: actions/cache/restore@v6
+        with:
+          path: chrome-profile-lendermarket.tar.gz.gpg
+          key: chrome-profile-lendermarket-bot-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            chrome-profile-lendermarket-bot-
+
+      - name: Decrypt Chrome profile
+        env:
+          CHROME_PROFILE_KEY: ${{ secrets.CHROME_PROFILE_KEY }}
+        run: bash scripts/chrome_profile_cache.sh restore lendermarket
+
       - name: Run Lendermarket monitor
+        id: bot
         env:
           LENDERMARKET_EMAIL: ${{ secrets.LENDERMARKET_EMAIL }}
           LENDERMARKET_PASSWORD: ${{ secrets.LENDERMARKET_PASSWORD }}
           LENDERMARKET_TOTP_SECRET: ${{ secrets.LENDERMARKET_TOTP_SECRET }}
-          PROTON_WG_CONFIG: ${{ secrets.PROTON_WG_CONFIG }}
           LENDERMARKET_BOT_MODE: ${{ github.event.inputs.mode || 'live' }}
           CRON_JOB_API_KEY: ${{ secrets.CRON_JOB_API_KEY }}
           LENDERMARKET_CRON_JOB_ID: ${{ secrets.LENDERMARKET_CRON_JOB_ID }}
@@ -69,7 +83,21 @@ jobs:
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
-        run: xvfb-run -a --server-args="-screen 0 1280x960x24" python -m monitors.lendermarket_invest_bot
+        run: xvfb-run -a --server-args="-screen 0 1920x1080x24" python -m monitors.lendermarket_invest_bot
+
+      - name: Encrypt Chrome profile
+        if: ${{ !cancelled() && steps.bot.outputs.login }}
+        env:
+          CHROME_PROFILE_KEY: ${{ secrets.CHROME_PROFILE_KEY }}
+          LOGIN_OUTCOME: ${{ steps.bot.outputs.login }}
+        run: bash scripts/chrome_profile_cache.sh save lendermarket
+
+      - name: Save encrypted Chrome profile
+        if: ${{ !cancelled() && steps.bot.outputs.login }}
+        uses: actions/cache/save@v6
+        with:
+          path: chrome-profile-lendermarket.tar.gz.gpg
+          key: chrome-profile-lendermarket-bot-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload login screenshot
         if: failure()
