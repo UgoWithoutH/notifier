@@ -9,7 +9,7 @@ from unittest import mock
 import requests
 
 from monitors import lendermarket_invest_bot as bot
-from monitors.lendermarket_browser_login import _block_without_token, _checkbox_screen_position
+from monitors.lendermarket_browser_login import _block_without_token, _checkbox_screen_position, _login_vpn
 from shared.session_cache import load_session_state
 
 
@@ -49,6 +49,19 @@ class LendermarketSessionTest(unittest.TestCase):
         glide.assert_called_once_with(600, 600)
         page.frames = [hidden]
         self.assertIsNone(_checkbox_screen_position(page))
+    def test_the_vpn_is_taken_down_after_a_failed_login_and_only_used_when_installed(self):
+        with mock.patch("subprocess.run") as run:
+            run.return_value.stdout = "loc=NL\n"
+            with mock.patch.dict("os.environ", {"LOGIN_VPN_INTERFACE": "wg0"}), self.assertRaises(RuntimeError):
+                with _login_vpn():
+                    raise RuntimeError("refused")
+            self.assertEqual(
+                [call.args[0][-2:] for call in run.call_args_list[::2]], [["up", "wg0"], ["down", "wg0"]]
+            )
+            run.reset_mock()
+            with mock.patch.dict("os.environ", {"LOGIN_VPN_INTERFACE": ""}), _login_vpn():
+                pass
+            run.assert_not_called()
 
 
 if __name__ == "__main__":

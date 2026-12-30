@@ -2,14 +2,16 @@
 2026-12-30), which a pure HTTP login cannot provide.
 
 Chrome is a plain process (on a runner: under xvfb-run, see the workflows) and the script detaches from it while the
-security check runs, as it does not pass while Playwright is attached. On a runner, the check's checkbox is clicked
-with real X events (xdotool), as for Lande (harmless if it already passed); locally it is left to the user. The 2FA
-step and everything after stay pure HTTP (see lendermarket_invest_bot.login()).
+security check runs, as it does not pass while Playwright is attached. On a runner, the login goes out through Proton
+VPN (the check does not pass from plain runner IPs) and the check's checkbox is clicked with real X events (xdotool),
+as for Lande (harmless if it already passed); locally it is left to the user. The 2FA step and everything after stay
+pure HTTP (see lendermarket_invest_bot.login()).
 
 Like Swaper's: the profile is kept between runs (encrypted in the Actions cache, emptied after a failed login, see
 scripts/chrome_profile_cache.sh), so the site sees the same browser again.
 """
 
+import contextlib
 import logging
 import os
 import random
@@ -112,8 +114,34 @@ def _tick_security_checkbox() -> None:
         time.sleep(SECURITY_CHECK_SECONDS)
 
 
+@contextlib.contextmanager
+def _login_vpn():
+    """Brings up the VPN tunnel the workflow installed, if any, for the time of the login."""
+    interface = os.environ.get("LOGIN_VPN_INTERFACE")
+    if not interface:
+        yield
+        return
+    subprocess.run(["sudo", "wg-quick", "up", interface], check=True)
+    try:
+        # Retried: the first request right after the tunnel comes up can fail.
+        trace = subprocess.run(
+            ["curl", "-sS", "--max-time", "30", "--retry", "5", "--retry-delay", "3", "--retry-all-errors",
+             "https://www.cloudflare.com/cdn-cgi/trace"],
+            check=True, capture_output=True, text=True,
+        ).stdout
+        log.info("Login through the VPN: %s", [line for line in trace.splitlines() if line.startswith(("loc=", "colo="))])
+        yield
+    finally:
+        subprocess.run(["sudo", "wg-quick", "down", interface], check=False)
+
+
 def browser_password_login(email: str, password: str, api_base: str) -> tuple:
     """`(login response body, its Date header, Chrome's cookies for `api_base`)`."""
+    with _login_vpn():
+        return _login_in_chrome(email, password, api_base)
+
+
+def _login_in_chrome(email: str, password: str, api_base: str) -> tuple:
     set_login_output("failure")
     process = subprocess.Popen([
         find_chrome(), f"--remote-debugging-port={DEBUG_PORT}", f"--user-data-dir={PROFILE_DIR}",
@@ -151,6 +179,7 @@ def browser_password_login(email: str, password: str, api_base: str) -> tuple:
                 browser, page = _attach(playwright)
                 page.evaluate("document.querySelector('#usercentrics-cmp-ui')?.remove()")
                 page.route("**/users/v1/auth/login", _block_without_token)
+                missed = page.evaluate("window.missed ?? null")  # read before the submit button is clicked
                 try:
                     with page.expect_response(
                         lambda r: "/users/v1/auth/login" in r.url and r.request.method == "POST", timeout=20000,
@@ -159,7 +188,7 @@ def browser_password_login(email: str, password: str, api_base: str) -> tuple:
                 except PlaywrightTimeoutError:
                     log.warning(
                         "Security check not passed yet (attempt %d/%d), click seen by the page at %s.",
-                        attempt, SUBMIT_ATTEMPTS, page.evaluate("window.missed ?? null"),
+                        attempt, SUBMIT_ATTEMPTS, missed,
                     )
                     if attempt == SUBMIT_ATTEMPTS:
                         # Emptied first: the screenshot is uploaded by the workflow.

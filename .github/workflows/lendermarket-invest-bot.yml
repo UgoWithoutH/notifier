@@ -41,6 +41,21 @@ jobs:
         run: |
           dpkg -s xvfb xdotool >/dev/null 2>&1 || (sudo apt-get update || true; sudo apt-get install -y xvfb xdotool)
 
+      # Cloudflare's check does not pass from plain runner IPs. The tunnel is only installed here:
+      # monitors/lendermarket_browser_login.py brings it up for the login alone (Proton Free: one connection at a time).
+      - name: Install the Proton VPN tunnel (login of an expired session)
+        env:
+          WG_CONFIG: ${{ secrets.PROTON_WG_CONFIG }}
+        run: |
+          if [[ -z "$WG_CONFIG" ]]; then
+            echo "::warning::The PROTON_WG_CONFIG secret is missing, the login will use the runner's IP."
+            exit 0
+          fi
+          dpkg -s wireguard-tools >/dev/null 2>&1 || (sudo apt-get update || true; sudo apt-get install -y wireguard-tools)
+          # DNS line dropped: wg-quick would need resolvconf, the runner's DNS works through the tunnel.
+          printf '%s\n' "$WG_CONFIG" | tr -d '\r' | sed '/^DNS/d' | sudo install -D -m 600 /dev/stdin /etc/wireguard/wg0.conf
+          echo "LOGIN_VPN_INTERFACE=wg0" >> "$GITHUB_ENV"
+
       - name: Restore persisted state (already-notified loan IDs + cron schedule + session)
         uses: actions/cache/restore@v6
         with:
