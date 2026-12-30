@@ -10,6 +10,8 @@ ce jour-là. "Heures vues" : heure (Paris) de chaque passage de la sonde qui a v
 au moins un prêt de la ligne ce jour-là, suivie du montant arrivé depuis le
 passage précédent ("09:01 +1 500 €" : prêts nouveaux et hausses des prêts déjà
 proposés). Une heure sans montant n'a pas de passage précédent à comparer.
+Vient ensuite le montant disponible à ce passage ("09:01 +1 500 € =4 000 €"),
+absent si la lecture a échoué en cours de route.
 La durée réelle suit entre crochets, en mois et jours ("[5m12]" ou "[5m3-5m27]",
 la plus courte et la plus longue) : celle des prêts arrivés ; sans arrivée, celle
 des prêts vus, notée tant que la ligne n'en a aucune ce jour-là.
@@ -79,10 +81,12 @@ def _keep_largest(offers: dict, offer_id: str, offer: list) -> None:
         offers[offer_id] = [offer[0], *known[1:]]
 
 
-def _time_entry(time: str, amount: float | None, terms: list | None = None) -> str:
+def _time_entry(time: str, amount: float | None, terms: list | None = None, available: float | None = None) -> str:
     """Un passage de "Heures vues". `terms` : durées [mois, jours] la plus courte
     et la plus longue."""
     entry = time if amount is None else f"{time} +{amount:,.0f} €".replace(",", " ")
+    if available is not None:
+        entry += f" ={available:,.0f} €".replace(",", " ")
     if not terms:
         return entry
     low, high = (f"{months}m{days}" for months, days in terms)
@@ -125,6 +129,7 @@ class MarketLog:
         added: dict = {}  # lignes vues à ce run : montant arrivé depuis le précédent, None sans précédent
         seen_terms: dict = {}  # durées réelles des prêts vus à ce run
         new_terms: dict = {}  # et de ceux qui viennent d'arriver
+        present: dict = {}  # montant disponible à ce run
         for key, offers in state["offers"].items():
             market, loan = key.split("|", 1)
             before = previous.get(key)
@@ -135,6 +140,7 @@ class MarketLog:
                 offer = self._seen.get(key, {}).get(offer_id)
                 if offer is None:
                     continue
+                present[row_key] = present.get(row_key, 0.0) + offer[0]
                 term = offer[4]
                 if term is not None:
                     seen_terms.setdefault(row_key, []).append(term)
@@ -159,11 +165,15 @@ class MarketLog:
 
         seen = state.setdefault("seen", {})
         durations = state.setdefault("durations", {})
+        available = state.setdefault("available", {})
         rows = []
         for row_key, volume in sorted(totals.items(), key=lambda item: str(item[0])):
             times = seen.setdefault(json.dumps(row_key), {})
             terms = durations.setdefault(json.dumps(row_key), {})
+            stocks = available.setdefault(json.dumps(row_key), {})
             if row_key in added:
+                if complete:
+                    stocks[time] = present[row_key]
                 amount = added[row_key]
                 times[time] = times.get(time) if amount is None else (times.get(time) or 0.0) + amount
                 noted = new_terms.get(row_key) or ([] if terms else seen_terms.get(row_key, []))
@@ -171,7 +181,8 @@ class MarketLog:
                     noted = [*terms.get(time, []), *noted]
                     terms[time] = [min(noted), max(noted)]
             loan, market, tranche, rate, premium = row_key
-            hours = ", ".join(_time_entry(t, amount, terms.get(t)) for t, amount in sorted(times.items()))
+            hours = ", ".join(
+                _time_entry(t, amount, terms.get(t), stocks.get(t)) for t, amount in sorted(times.items()))
             rows.append([today, loan, market, tranche, rate, round(volume, 2), premium, hours])
         return rows
 
@@ -227,7 +238,7 @@ def merge_history(existing: list, rows: list, history_days: int, today: date) ->
         for entry in filter(None, str(row[7]).split(", ")):
             # Une heure sans montant (état perdu) n'efface pas le montant déjà écrit.
             known = times.get(entry[:5])
-            if known is None or "+" in entry or ("+" not in known and "[" in entry):
+            if known is None or "+" in entry or ("+" not in known and ("[" in entry or "=" in entry)):
                 times[entry[:5]] = entry
         merged[key] = (max(volume, float(row[5] or 0)), times)
     cutoff = (today - timedelta(days=history_days - 1)).isoformat()

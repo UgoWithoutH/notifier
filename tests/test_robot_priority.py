@@ -112,9 +112,9 @@ class MarketLogTest(unittest.TestCase):
 
         with mock.patch("shared.market_log._today", return_value=today):
             # sans arrivée : les prêts vus, une seule fois par jour
-            self.assertEqual(run(8, 162), "08:00 [5m11]")
-            self.assertEqual(run(9, 162, 154, 178), "08:00 [5m11], 09:00 +20 € [5m3-5m27]")
-            self.assertTrue(run(10, 162).endswith("10:00 +0 €"))
+            self.assertEqual(run(8, 162), "08:00 =10 € [5m11]")
+            self.assertEqual(run(9, 162, 154, 178), "08:00 =10 € [5m11], 09:00 +20 € =30 € [5m3-5m27]")
+            self.assertTrue(run(10, 162).endswith("10:00 +0 € =10 €"))
 
     def test_each_line_keeps_the_times_it_was_seen_that_day(self):
         log, state = MarketLog(), {}
@@ -122,7 +122,7 @@ class MarketLogTest(unittest.TestCase):
         def run(now, *months):
             for value in months:
                 log.record("primaire", "a", value, 15, value, 10)
-            return [(row[0], row[3], re.sub(r" \[.*?\]", "", row[7])) for row in log.day_rows(state, now)]
+            return [(row[0], row[3], re.sub(r" =[\d ]+ €| \[.*?\]", "", row[7])) for row in log.day_rows(state, now)]
 
         run(datetime(2026, 1, 1, 14), 1, 2)
         self.assertEqual(run(datetime(2026, 1, 1, 14, 30), 2), [
@@ -137,7 +137,7 @@ class MarketLogTest(unittest.TestCase):
             for offer_id, amount in offers.items():
                 log.record("primaire", "a", offer_id, 15, 1, amount)
             rows = log.day_rows(state, now, [("primaire", "a")], complete)
-            return re.sub(r" \[.*?\]", "", rows[0][7]) if rows else None
+            return re.sub(r" =[\d ]+ €| \[.*?\]", "", rows[0][7]) if rows else None
 
         self.assertIsNone(run(datetime(2026, 1, 1, 8), {}))
         self.assertEqual(run(datetime(2026, 1, 1, 9), {1: 1000, 2: 500}), "09:00 +1 500 €")
@@ -146,6 +146,20 @@ class MarketLogTest(unittest.TestCase):
         run(datetime(2026, 1, 1, 11), {3: 50}, complete=False)
         self.assertTrue(run(datetime(2026, 1, 1, 12), {1: 400, 2: 700, 3: 50}).endswith("12:00 +0 €"))
         self.assertEqual(run(datetime(2026, 1, 2, 8), {1: 400, 4: 20}), "08:00 +20 €")
+
+    def test_each_time_carries_the_amount_available_at_that_run(self):
+        log, state = MarketLog(), {}
+
+        def run(hour, offers, complete=True):
+            for offer_id, amount in offers.items():
+                log.record("primaire", "a", offer_id, 15, 1, amount)
+            rows = log.day_rows(state, datetime(2026, 1, 1, hour), [("primaire", "a")], complete)
+            return re.sub(r" \[.*?\]", "", rows[0][7])
+
+        run(8, {1: 1000, 2: 500})
+        self.assertTrue(run(9, {1: 400}).endswith("09:00 +0 € =400 €"))
+        # lecture partielle : le total disponible n'est pas connu
+        self.assertTrue(run(10, {1: 400}, complete=False).endswith("10:00 +0 €"))
 
     def test_an_offer_changing_tranche_or_rate_keeps_its_first_line_of_the_day(self):
         log, state = MarketLog(), {}
