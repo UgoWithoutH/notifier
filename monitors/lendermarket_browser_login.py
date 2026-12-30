@@ -51,6 +51,7 @@ def _block_without_token(route) -> None:
     """The site submits the form even when the security check gave no token, and such a login is refused as wrong
     credentials: it is not sent at all."""
     if (route.request.post_data_json or {}).get("turnstileToken"):
+        log.info("Login request sent with its security token.")
         route.continue_()
     else:
         log.warning("No security token: login request blocked.")
@@ -179,16 +180,19 @@ def _login_in_chrome(email: str, password: str, api_base: str) -> tuple:
                 browser, page = _attach(playwright)
                 page.evaluate("document.querySelector('#usercentrics-cmp-ui')?.remove()")
                 page.route("**/users/v1/auth/login", _block_without_token)
+                page.on("requestfailed", lambda r: "/users/v1/auth/login" in r.url and log.warning(
+                    "Login request failed: %s", r.failure,
+                ))
                 missed = page.evaluate("window.missed ?? null")  # read before the submit button is clicked
                 try:
                     with page.expect_response(
-                        lambda r: "/users/v1/auth/login" in r.url and r.request.method == "POST", timeout=20000,
+                        lambda r: "/users/v1/auth/login" in r.url and r.request.method == "POST", timeout=60000,
                     ) as submitted:
                         page.click("button#submit")
-                except PlaywrightTimeoutError:
+                except PlaywrightTimeoutError as exc:
                     log.warning(
-                        "Security check not passed yet (attempt %d/%d), click seen by the page at %s.",
-                        attempt, SUBMIT_ATTEMPTS, missed,
+                        "No login response (attempt %d/%d): %s Click seen by the page at %s.",
+                        attempt, SUBMIT_ATTEMPTS, str(exc).splitlines()[0], missed,
                     )
                     if attempt == SUBMIT_ATTEMPTS:
                         # Emptied first: the screenshot is uploaded by the workflow.
