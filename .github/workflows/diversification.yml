@@ -318,9 +318,9 @@ jobs:
       # for every month of a backfill, only logging in again once the
       # persisted session stops working.
 
-      - name: Install Xvfb (virtual display for a non-headless Chrome)
+      - name: Install Xvfb and WireGuard (login of an expired session)
         run: |
-          command -v xvfb-run xdotool || (sudo apt-get update || true; sudo apt-get install -y xvfb xdotool)
+          command -v xvfb-run xdotool wg-quick || (sudo apt-get update || true; sudo apt-get install -y xvfb xdotool wireguard-tools)
 
       - name: Restore persisted state (session + XIRR cashflow cache)
         uses: actions/cache/restore@v6
@@ -340,6 +340,7 @@ jobs:
           LENDERMARKET_EMAIL: ${{ secrets.LENDERMARKET_EMAIL }}
           LENDERMARKET_PASSWORD: ${{ secrets.LENDERMARKET_PASSWORD }}
           LENDERMARKET_TOTP_SECRET: ${{ secrets.LENDERMARKET_TOTP_SECRET }}
+          PROTON_WG_CONFIG: ${{ secrets.PROTON_WG_CONFIG }}
           GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
           GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
           SMTP_HOST: ${{ secrets.SMTP_HOST }}

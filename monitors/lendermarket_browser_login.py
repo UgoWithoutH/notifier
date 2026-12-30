@@ -4,9 +4,15 @@
 Chrome is a plain process (on a runner: under xvfb-run, see the workflows) and the script detaches from it while the
 security check runs, as it does not pass while Playwright is attached. Nothing is clicked in the check itself. The
 2FA step and everything after stay pure HTTP (see lendermarket_invest_bot.login()).
+
+On a runner, the login alone goes through Proton VPN (secret PROTON_WG_CONFIG, needs wireguard-tools): from a plain
+runner IP the site refuses it as "credentials do not match". The free plan allows one connection at a time (shared
+with the Twino and Lande reports), hence the tunnel is only up during the login.
 """
 
+import contextlib
 import logging
+import os
 import shutil
 import subprocess
 import tempfile
@@ -31,8 +37,38 @@ def _attach(playwright) -> tuple:
     return browser, next(page for page in pages if "lendermarket.com" in page.url)
 
 
+@contextlib.contextmanager
+def _proton_vpn():
+    """Proton VPN (WireGuard) for the duration of the block, when PROTON_WG_CONFIG is set."""
+    config = os.environ.get("PROTON_WG_CONFIG")
+    if not config:
+        yield
+        return
+    # DNS line dropped, as in diversification-protected.yml: wg-quick would need resolvconf.
+    config = "".join(f"{line}\n" for line in config.splitlines() if not line.startswith("DNS"))
+    subprocess.run(
+        ["sudo", "install", "-m", "600", "/dev/stdin", "/etc/wireguard/wg0.conf"], input=config, text=True, check=True,
+    )
+    subprocess.run(["sudo", "wg-quick", "up", "wg0"], check=True)
+    try:
+        # Retried: the first request right after the tunnel comes up can fail.
+        subprocess.run([
+            "curl", "-sS", "--max-time", "30", "--retry", "5", "--retry-delay", "3", "--retry-all-errors",
+            "-o", "/dev/null", "https://www.cloudflare.com/cdn-cgi/trace",
+        ], check=True)
+        log.info("Proton VPN connected for the login.")
+        yield
+    finally:
+        subprocess.run(["sudo", "wg-quick", "down", "wg0"], check=False)
+
+
 def browser_password_login(email: str, password: str, api_base: str) -> tuple:
     """`(login response body, its Date header, Chrome's cookies for `api_base`)`."""
+    with _proton_vpn():
+        return _chrome_login(email, password, api_base)
+
+
+def _chrome_login(email: str, password: str, api_base: str) -> tuple:
     profile = tempfile.mkdtemp(prefix="lendermarket_login_")
     process = subprocess.Popen([
         find_chrome(), f"--remote-debugging-port={DEBUG_PORT}", f"--user-data-dir={profile}",
@@ -73,7 +109,11 @@ def browser_password_login(email: str, password: str, api_base: str) -> tuple:
                     continue
                 response = submitted.value
                 if not response.ok:
-                    raise RuntimeError(f"Lendermarket refused the login (status={response.status}): {response.text()[:300]}")
+                    token_sent = bool((response.request.post_data_json or {}).get("turnstileToken"))
+                    raise RuntimeError(
+                        f"Lendermarket refused the login (status={response.status}, security token sent: {token_sent}): "
+                        f"{response.text()[:300]}"
+                    )
                 result = response.json(), response.headers.get("date"), browser.contexts[0].cookies(api_base)
                 close_real_chrome(browser)
                 return result
