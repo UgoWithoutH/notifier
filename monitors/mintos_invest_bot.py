@@ -1014,8 +1014,8 @@ def run() -> None:
 
     save_state(STATE_FILE, state)
 
-    if LOGIN_PASS and session is None:
-        # Login blocked: fail so the workflow tries again on a new runner.
+    if session is None:
+        # No session: fail the run (on the first pass, the workflow tries again on a new runner).
         sys.exit(1)
 
 

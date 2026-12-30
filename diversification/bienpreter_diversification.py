@@ -249,6 +249,7 @@ from shared.remaining_duration import RateWeights, overdue_months_and_days, rema
 from shared.report_date import get_report_now, is_current_month
 from shared.retry import retry_call
 from shared.session_cache import get_or_refresh_session, save_session_state
+from shared.login_guard import exit_if_login_failed, tracked_login
 from shared.notifier import send_bienpreter_geo_issues_email
 from shared.flow_types import report_unknown_flow_types
 from shared.state import load_state, save_state
@@ -316,6 +317,7 @@ def _build_session() -> requests.Session:
     return session
 
 
+@tracked_login()
 def login(session: requests.Session) -> str:
     """Log in to Bienpreter using BIENPRETER_EMAIL/BIENPRETER_PASSWORD via
     a plain HTTP POST (no browser). Returns the dashboard HTML (the login
@@ -1743,3 +1745,4 @@ def run() -> None:
 
 if __name__ == "__main__":
     run()
+    exit_if_login_failed()

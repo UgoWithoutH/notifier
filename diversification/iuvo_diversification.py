@@ -213,6 +213,7 @@ log = logging.getLogger("iuvo_diversification")
 
 from shared.google_sheet import country_name_key, french_country_name, with_countries
 from shared.flow_types import report_unknown_flow_types
+from shared.login_guard import exit_if_login_failed, tracked_login
 
 ORIGINATORS_PAGE_URL = "https://iuvo-group.com/en/originators/"
 _ORIGINATOR_ROW_RE = re.compile(
@@ -333,6 +334,7 @@ def _parse_amount(text):
         return None
 
 
+@tracked_login()
 def login(session: requests.Session) -> str:
     """Log in to Iuvo via a direct POST to its legacy TeleBid backend (no
     browser - see module docstring). Returns the `session_token` ("p2")
@@ -1300,3 +1302,4 @@ def run() -> None:
 
 if __name__ == "__main__":
     run()
+    exit_if_login_failed()

@@ -58,6 +58,7 @@ notification email and the real auto-invest step remain.
 import json
 import logging
 import os
+import sys
 import time
 import traceback
 from datetime import datetime, timezone
@@ -1048,6 +1049,10 @@ def run() -> None:
             )
 
     save_state(STATE_FILE, state)
+
+    if session is None:
+        # Login failed: the run goes on to monitor the public listings, then fails.
+        sys.exit(1)
 
 
 if __name__ == "__main__":

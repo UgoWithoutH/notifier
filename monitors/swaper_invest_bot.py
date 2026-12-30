@@ -260,6 +260,7 @@ from shared.state import load_state, save_state
 from shared.cron_schedule import ensure_schedule_interval, apply_startup_jitter
 from shared.google_sheet import get_geo_platform_snapshot
 from shared.invest_history import invest_history
+from shared.login_guard import exit_if_login_failed, tracked_login
 from shared.missing_loans import TRANSIENT_GRACE_SECONDS, report_missing_loans
 from shared.robot_config import (
     Candidate, begin_run, build_tracker, get_platform_config, match_name, months_from_days, plan_allocations,
@@ -484,6 +485,7 @@ def _type_with_retry(page, selector: str, text: str, attempts: int = 3) -> None:
     raise last_exc
 
 
+@tracked_login(ignore=(SwaperMaintenanceMode,))
 def login(page) -> None:
     """Log in to Swaper, retrying the whole attempt (with cookies cleared)
     when the page silently stays on /login: real GitHub Actions failures,
@@ -1667,3 +1669,4 @@ def run() -> None:
 
 if __name__ == "__main__":
     run()
+    exit_if_login_failed()

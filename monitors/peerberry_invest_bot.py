@@ -234,6 +234,7 @@ load_dotenv()
 
 from monitors.peerberry_monitor import login, _login_for_cache, PEERBERRY_EMAIL, PEERBERRY_PASSWORD, _HEADERS, API_BASE
 from shared.session_cache import get_or_refresh_session, save_session_state
+from shared.login_guard import exit_if_login_failed
 from shared.notifier import send_peerberry_invest_bot_summary_email
 from shared.google_sheet import get_geo_platform_snapshot
 from shared.invest_history import invest_history
@@ -1345,3 +1346,4 @@ def run() -> None:
 
 if __name__ == "__main__":
     run()
+    exit_if_login_failed()

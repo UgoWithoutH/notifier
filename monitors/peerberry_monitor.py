@@ -73,6 +73,7 @@ from shared.notifier import send_peerberry_available_email
 from shared.cron_schedule import ensure_schedule, apply_startup_jitter
 from shared.state import load_state, save_state
 from shared.session_cache import get_or_refresh_session
+from shared.login_guard import tracked_login
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("peerberry_monitor")
@@ -110,6 +111,7 @@ _HEADERS = {
 }
 
 
+@tracked_login()
 def login(session: requests.Session) -> str:
     """Log into PeerBerry via pure HTTP (email/password + TOTP 2FA if
     enabled) and return the `access_token` JWT, used as an `Authorization:

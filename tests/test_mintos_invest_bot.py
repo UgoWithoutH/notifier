@@ -58,6 +58,17 @@ class BlockedLoginTest(unittest.TestCase):
             self.assertEqual(raised.exception.code, 1)
             self.assertEqual(mocks["_alert_once"].call_count, alerts)
 
+    def test_first_pass_fails_too_when_the_session_cannot_be_opened(self):
+        with mock.patch.multiple(
+            bot, LOGIN_PASS=False, MORE_ATTEMPTS=True, RESET_PURCHASE_BLOCK=False,
+            load_state=mock.DEFAULT, save_state=mock.DEFAULT, _log_invest_diagnostics=mock.DEFAULT,
+            begin_run=mock.Mock(return_value=(False, None)), apply_startup_jitter=mock.DEFAULT,
+            open_session=mock.Mock(side_effect=RuntimeError("HTTP 503")),
+        ):
+            with self.assertRaises(SystemExit) as raised:
+                bot.run()
+        self.assertEqual(raised.exception.code, 1)
+
 
 class ReportSessionTest(unittest.TestCase):
     def test_logs_in_only_when_the_saved_session_no_longer_works(self):

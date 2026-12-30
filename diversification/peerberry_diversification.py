@@ -196,6 +196,7 @@ from shared.remaining_duration import RateWeights, base_term_between, base_term_
 from shared.report_date import get_report_now, is_current_month
 from shared.retry import retry_call
 from shared.session_cache import get_or_refresh_session, save_session_state
+from shared.login_guard import exit_if_login_failed
 from shared.state import load_state, save_state
 from shared.weighted_average import INVESTED_BALANCE_LABEL, NON_INVESTED_BALANCE_LABEL, compute_time_weighted_average
 from shared.monthly_yield_waterfall import compute_monthly_yield_shares
@@ -1564,3 +1565,4 @@ def run() -> None:
 
 if __name__ == "__main__":
     run()
+    exit_if_login_failed()
