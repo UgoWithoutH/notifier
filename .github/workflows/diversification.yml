@@ -310,16 +310,17 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements.txt
 
-      # No Playwright/Chromium install needed - Lendermarket logs in via a
-      # pure-HTTP replay of its CSRF/XSRF + TOTP login flow instead (see
-      # monitors/lendermarket_invest_bot.py's module docstring) - just
-      # `requests`/`pyotp`, already in requirements.txt. Since Lendermarket's
-      # login form requires Turnstile, the session comes from the
-      # LENDERMARKET_SESSION secret (lendermarket_get_session.py). Session state
+      # No Playwright browser download needed: a new login goes through the
+      # runner's own Google Chrome (monitors/lendermarket_browser_login.py),
+      # everything else is pure HTTP. Session state
       # (cookies + investorId) is persisted across runs alongside the
       # XIRR cache below - avoids a real login (incl. a TOTP submission)
       # for every month of a backfill, only logging in again once the
       # persisted session stops working.
+
+      - name: Install Xvfb (virtual display for a non-headless Chrome)
+        run: |
+          command -v xvfb-run xdotool || (sudo apt-get update || true; sudo apt-get install -y xvfb xdotool)
 
       - name: Restore persisted state (session + XIRR cashflow cache)
         uses: actions/cache/restore@v6
@@ -339,7 +340,6 @@ jobs:
           LENDERMARKET_EMAIL: ${{ secrets.LENDERMARKET_EMAIL }}
           LENDERMARKET_PASSWORD: ${{ secrets.LENDERMARKET_PASSWORD }}
           LENDERMARKET_TOTP_SECRET: ${{ secrets.LENDERMARKET_TOTP_SECRET }}
-          LENDERMARKET_SESSION: ${{ secrets.LENDERMARKET_SESSION }}
           GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
           GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
@@ -348,7 +348,15 @@ jobs:
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
-        run: bash scripts/run_diversification_for_month_range.sh diversification.lendermarket_diversification "${{ github.event.inputs.start_month }}" "${{ github.event.inputs.end_month }}"
+        run: xvfb-run -a --server-args="-screen 0 1280x960x24" bash scripts/run_diversification_for_month_range.sh diversification.lendermarket_diversification "${{ github.event.inputs.start_month }}" "${{ github.event.inputs.end_month }}"
+
+      - name: Upload login screenshot
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lendermarket-challenge
+          path: diversification/lendermarket_challenge.png
+          if-no-files-found: ignore
 
       - name: Save persisted state (session + XIRR cashflow cache) for the next run
         if: always()

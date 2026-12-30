@@ -4,6 +4,7 @@ __pycache__/
 *.pyc
 .env
 error_screenshot.png
+*_challenge.png
 swaper_storage_state.json
 swaper_state.json
 lendermarket_state.json

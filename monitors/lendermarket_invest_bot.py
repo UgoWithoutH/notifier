@@ -1,28 +1,22 @@
 """Lendermarket investment bot.
 
-Since 2026-12-30 the login form requires a Cloudflare Turnstile token, so the
-password login below is refused (422 "credentials do not match"). Log in by
-hand with `python -m diversification.lendermarket_get_session --push-secret`:
-the session is then reused (LENDERMARKET_SESSION in GitHub Actions) and stays
-alive as long as it is used at least every 2 h.
-
-Balance lookup is pure HTTP (no browser needed). Login flow, as verified
-2026-07-18 via a real browser network capture, before Turnstile:
-  1. GET  /users/v1/auth/getCsrfToken   -> sets XSRF-TOKEN + users_session
-     cookies (Laravel/Sanctum-style CSRF).
-  2. POST /users/v1/auth/login          json={"email","password"}, header
-     `x-xsrf-token: unquote(cookies["XSRF-TOKEN"])`. Response may require a
-     TOTP_CHALLENGE step. The XSRF-TOKEN cookie is refreshed on every
-     response - always re-read it from the session right before the next
-     call, never reuse a stale value.
-  3. POST /users/v1/auth/submitTotpChallenge  json={"code": <TOTP>}, same
-     xsrf header pattern. Response contains `data.currentInvestor.investorId`
-     - required as an `X-INVESTOR-ID` header on every authenticated call
-     below (without it: 401 "Unauthenticated" even with valid cookies/xsrf -
-     this was the non-obvious missing piece, found via the response's
-     `access-control-allow-headers` listing `X-INVESTOR-ID`).
-  4. Authenticated GETs (e.g. the account summary balance) need
+Login: email/password in a real Chrome (lendermarket_browser_login.py), since
+the login form requires a Cloudflare Turnstile token (seen 2026-12-30).
+Everything else is pure HTTP:
+  1. POST /users/v1/auth/login (sent by the site's own form). Response may
+     require a TOTP_CHALLENGE step. The XSRF-TOKEN cookie is refreshed on
+     every response - always re-read it from the session right before the
+     next call, never reuse a stale value.
+  2. POST /users/v1/auth/submitTotpChallenge  json={"code": <TOTP>}, header
+     `x-xsrf-token: unquote(cookies["XSRF-TOKEN"])`. Response contains
+     `data.currentInvestor.investorId` - required as an `X-INVESTOR-ID` header
+     on every authenticated call below (without it: 401 "Unauthenticated" even
+     with valid cookies/xsrf - this was the non-obvious missing piece, found
+     via the response's `access-control-allow-headers` listing
+     `X-INVESTOR-ID`).
+  3. Authenticated GETs (e.g. the account summary balance) need
      x-xsrf-token (refreshed again) + X-INVESTOR-ID.
+The session expires after 2 h without a call, so a run usually reuses it.
 
 Checking loan availability itself only needs the public, unauthenticated
 `claims/v1/public/getActiveLoans` endpoint - verified on 2026-07-08 by
@@ -39,8 +33,6 @@ Optional:
     LENDERMARKET_TOTP_SECRET                   -> base32 secret used to set up
                                                    Google Authenticator, needed
                                                    if 2FA is enabled on the account
-    LENDERMARKET_SESSION                       -> session captured by
-                                                   lendermarket_get_session.py
 
 NOTE: this module used to also have a one-time "invest-structure
 exploration" capture (added 2026-07-23, Playwright-based, emailed the raw
@@ -50,9 +42,8 @@ working (see the "Lendermarket real auto-invest" section further below/in
 repo memory) - the exploration email is now obsolete and was REMOVED
 2026-07-26 per explicit user request ("j'ai plus besoin de recevoir la
 structure html, je voulais juste notifier des loans qui ont des prêts et du
-solde dispo"). This module is now pure HTTP end-to-end again (no
-Playwright/browser dependency at all) - only the loan-availability
-notification email and the real auto-invest step remain.
+solde dispo"). Only the loan-availability notification email and the real
+auto-invest step remain.
 """
 
 import json
@@ -98,13 +89,9 @@ log = logging.getLogger("lendermarket_monitor")
 LENDERMARKET_EMAIL = os.environ.get("LENDERMARKET_EMAIL")
 LENDERMARKET_PASSWORD = os.environ.get("LENDERMARKET_PASSWORD")
 LENDERMARKET_TOTP_SECRET = os.environ.get("LENDERMARKET_TOTP_SECRET")
-LENDERMARKET_SESSION = os.environ.get("LENDERMARKET_SESSION")
 LENDERMARKET_CRON_JOB_ID = os.environ.get("LENDERMARKET_CRON_JOB_ID")
 
 API_BASE = "https://api.lendermarket.com"
-CSRF_URL = f"{API_BASE}/users/v1/auth/getCsrfToken"
-LOGIN_URL = f"{API_BASE}/users/v1/auth/login"
-_LOGIN_MAX_ATTEMPTS = 3
 TOTP_URL = f"{API_BASE}/users/v1/auth/submitTotpChallenge"
 LOANS_API_URL = f"{API_BASE}/claims/v1/public/getActiveLoans"
 BALANCE_API_URL = f"{API_BASE}/ledger/v1/investor/getInvestorAccountSummary"
@@ -339,47 +326,23 @@ def _xsrf_headers(session: requests.Session, investor_id: str | None = None) -> 
 
 
 def login(session: requests.Session) -> str:
-    """Log into Lendermarket via pure HTTP (email/password + TOTP 2FA if
-    enabled) and return the authenticated `investorId`, needed as an
-    `X-INVESTOR-ID` header on every subsequent authenticated call.
+    """Log into Lendermarket (email/password in a real Chrome, then TOTP 2FA
+    over pure HTTP if enabled) and return the authenticated `investorId`,
+    needed as an `X-INVESTOR-ID` header on every subsequent authenticated call.
 
-    See the module docstring for the full CSRF/XSRF + TOTP flow, verified
-    2026-07-18 via a real browser network capture.
+    See the module docstring for the full flow.
     """
     if not LENDERMARKET_EMAIL or not LENDERMARKET_PASSWORD:
         raise RuntimeError("LENDERMARKET_EMAIL/LENDERMARKET_PASSWORD environment variables are required.")
 
-    # Lendermarket intermittently answers the login POST with a 2xx and a
-    # non-JSON (empty/HTML) body, seen on GitHub Actions - retry with a fresh
-    # CSRF token and log what came back instead of crashing on r.json().
-    payload = None
-    for attempt in range(1, _LOGIN_MAX_ATTEMPTS + 1):
-        r = session.get(CSRF_URL, headers=_HEADERS, timeout=20)
-        r.raise_for_status()
+    # Imported here: pulls Playwright, only needed for a real login.
+    from monitors.lendermarket_browser_login import browser_password_login
 
-        r = session.post(
-            LOGIN_URL,
-            json={"email": LENDERMARKET_EMAIL, "password": LENDERMARKET_PASSWORD},
-            headers=_xsrf_headers(session),
-            timeout=20,
-        )
-        r.raise_for_status()
-        try:
-            payload = r.json()
-            break
-        except ValueError:
-            log.warning(
-                "Lendermarket login returned a non-JSON body (attempt %d/%d, status=%s, content-type=%s, "
-                "length=%d): %r",
-                attempt, _LOGIN_MAX_ATTEMPTS, r.status_code, r.headers.get("Content-Type"),
-                len(r.content), r.text[:200],
-            )
-            if attempt < _LOGIN_MAX_ATTEMPTS:
-                time.sleep(2 * attempt)
-    if payload is None:
-        raise RuntimeError(
-            f"Lendermarket login returned a non-JSON response {_LOGIN_MAX_ATTEMPTS} times in a row "
-            f"(last status={r.status_code})."
+    payload, server_date_header, cookies = browser_password_login(LENDERMARKET_EMAIL, LENDERMARKET_PASSWORD, API_BASE)
+    session.cookies.clear()
+    for cookie in cookies:
+        session.cookies.set(
+            cookie["name"], cookie["value"], domain=cookie["domain"], path=cookie["path"], secure=cookie["secure"],
         )
     data = payload.get("data") or {}
     mandatory_steps = (data.get("person") or {}).get("mandatorySteps") or []
@@ -398,7 +361,6 @@ def login(session: requests.Session) -> str:
         # Lendermarket's server-reported clock (Date response header) to
         # our local clock - helps distinguish a genuine clock-skew issue
         # from a wrong LENDERMARKET_TOTP_SECRET if this still fails below.
-        server_date_header = r.headers.get("Date")
         if server_date_header:
             try:
                 server_time = parsedate_to_datetime(server_date_header)
@@ -441,31 +403,6 @@ def login(session: requests.Session) -> str:
         raise RuntimeError("Lendermarket login succeeded but no investorId was returned.")
     log.info("Logged in successfully, investorId=%s", investor_id)
     return investor_id
-
-
-def _reuse_browser_session(session: requests.Session) -> str | None:
-    """Load the LENDERMARKET_SESSION cookies into `session`; return their investorId if the API accepts them."""
-    if not LENDERMARKET_SESSION:
-        return None
-    try:
-        data = json.loads(LENDERMARKET_SESSION)
-        session.cookies.clear()
-        for cookie in data["cookies"]:
-            session.cookies.set(
-                cookie["name"], cookie["value"], domain=cookie["domain"], path=cookie["path"], secure=cookie["secure"],
-            )
-        investor_id = data["extra"]["investor_id"]
-        _fetch_balance_payload(session, investor_id)
-    except Exception as exc:
-        log.warning("LENDERMARKET_SESSION is not usable (%s).", type(exc).__name__)
-        session.cookies.clear()
-        return None
-    return investor_id
-
-
-def authenticate(session: requests.Session) -> str:
-    """investorId of an authenticated `session`: the browser session if it is still alive, else a password login."""
-    return _reuse_browser_session(session) or login(session)
 
 
 def save_lendermarket_session(session: requests.Session, path: Path, investor_id: str) -> None:
@@ -541,14 +478,11 @@ def login_and_fetch_balance() -> tuple:
         payload, extra = get_or_refresh_session(
             session, SESSION_STATE_FILE,
             fetch_fn=lambda extra: _fetch_balance_payload(session, extra["investor_id"]),
-            login_fn=lambda: (None, {"investor_id": authenticate(session)}),
+            login_fn=lambda: (None, {"investor_id": login(session)}),
             platform_name="Lendermarket",
         )
     except Exception:
-        log.exception(
-            "Failed to log into Lendermarket to fetch the account balance. Renew the session with "
-            "`python -m diversification.lendermarket_get_session --push-secret`."
-        )
+        log.exception("Failed to log into Lendermarket to fetch the account balance.")
         return None, None, None
 
     save_lendermarket_session(session, SESSION_STATE_FILE, extra["investor_id"])
