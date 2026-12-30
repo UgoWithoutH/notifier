@@ -39,7 +39,7 @@ jobs:
       # Proton VPN (see monitors/lendermarket_browser_login.py).
       - name: Install Xvfb and WireGuard (login of an expired session)
         run: |
-          command -v xvfb-run xdotool wg-quick || (sudo apt-get update || true; sudo apt-get install -y xvfb xdotool wireguard-tools)
+          dpkg -s xvfb xdotool wireguard-tools >/dev/null 2>&1 || (sudo apt-get update || true; sudo apt-get install -y xvfb xdotool wireguard-tools)
 
       - name: Restore persisted state (already-notified loan IDs + cron schedule + session)
         uses: actions/cache/restore@v6
