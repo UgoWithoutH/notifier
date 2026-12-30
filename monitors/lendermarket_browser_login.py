@@ -62,6 +62,16 @@ def _proton_vpn():
         subprocess.run(["sudo", "wg-quick", "down", "wg0"], check=False)
 
 
+def _block_without_token(route) -> None:
+    """The site submits the form even when the security check gave no token, and such a login is refused as wrong
+    credentials: it is not sent at all."""
+    if (route.request.post_data_json or {}).get("turnstileToken"):
+        route.continue_()
+    else:
+        log.warning("No security token: login request blocked.")
+        route.abort()
+
+
 def browser_password_login(email: str, password: str, api_base: str) -> tuple:
     """`(login response body, its Date header, Chrome's cookies for `api_base`)`."""
     with _proton_vpn():
@@ -93,6 +103,7 @@ def _chrome_login(email: str, password: str, api_base: str) -> tuple:
             with sync_playwright() as playwright:
                 browser, page = _attach(playwright)
                 page.evaluate("document.querySelector('#usercentrics-cmp-ui')?.remove()")
+                page.route("**/users/v1/auth/login", _block_without_token)
                 try:
                     with page.expect_response(
                         lambda r: "/users/v1/auth/login" in r.url and r.request.method == "POST", timeout=20000,
@@ -104,15 +115,14 @@ def _chrome_login(email: str, password: str, api_base: str) -> tuple:
                         # Emptied first: the screenshot is uploaded by the workflow.
                         page.fill("#email", "")
                         page.fill("#password", "")
+                        log.warning("Login form shows: %r", page.locator("form").inner_text())
                         capture_evidence("lendermarket_challenge.png", page=page)
                     browser.close()
                     continue
                 response = submitted.value
                 if not response.ok:
-                    token_sent = bool((response.request.post_data_json or {}).get("turnstileToken"))
                     raise RuntimeError(
-                        f"Lendermarket refused the login (status={response.status}, security token sent: {token_sent}): "
-                        f"{response.text()[:300]}"
+                        f"Lendermarket refused the login (status={response.status}): {response.text()[:300]}"
                     )
                 result = response.json(), response.headers.get("date"), browser.contexts[0].cookies(api_base)
                 close_real_chrome(browser)
