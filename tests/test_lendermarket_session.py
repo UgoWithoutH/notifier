@@ -9,7 +9,7 @@ from unittest import mock
 import requests
 
 from monitors import lendermarket_invest_bot as bot
-from monitors.lendermarket_browser_login import _block_without_token
+from monitors.lendermarket_browser_login import _block_without_token, _checkbox_screen_position
 from shared.session_cache import load_session_state
 
 
@@ -31,6 +31,21 @@ class LendermarketSessionTest(unittest.TestCase):
             route.request.post_data_json = body
             _block_without_token(route)
             self.assertEqual((route.continue_.called, route.abort.called), (sent, not sent))
+
+    def test_the_checkbox_is_located_in_the_widget_frame_not_in_the_hidden_one(self):
+        def frame(url, **box):
+            result = mock.Mock(url=url)
+            result.frame_element.return_value.bounding_box.return_value = box
+            return result
+
+        cloudflare = "https://challenges.cloudflare.com/turnstile"
+        hidden = frame(cloudflare, x=0, y=0, width=1, height=1)
+        widget = frame(cloudflare, x=500, y=400, width=300, height=65)
+        page = mock.Mock(frames=[frame("https://app.lendermarket.com/fr/connexion"), hidden, widget])
+        page.evaluate.return_value = [10, 90]
+        self.assertEqual(_checkbox_screen_position(page), (531, 522))
+        page.frames = [hidden]
+        self.assertIsNone(_checkbox_screen_position(page))
 
 
 if __name__ == "__main__":

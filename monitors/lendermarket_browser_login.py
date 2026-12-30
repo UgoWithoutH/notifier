@@ -2,8 +2,9 @@
 2026-12-30), which a pure HTTP login cannot provide.
 
 Chrome is a plain process (on a runner: under xvfb-run, see the workflows) and the script detaches from it while the
-security check runs, as it does not pass while Playwright is attached. Nothing is clicked in the check itself. The
-2FA step and everything after stay pure HTTP (see lendermarket_invest_bot.login()).
+security check runs, as it does not pass while Playwright is attached. On a runner, the check's checkbox is clicked
+with real X events (xdotool), as for Lande (harmless if it already passed); locally it is left to the user. The 2FA
+step and everything after stay pure HTTP (see lendermarket_invest_bot.login()).
 
 Like Swaper's: the profile is kept between runs (encrypted in the Actions cache, emptied after a failed login, see
 scripts/chrome_profile_cache.sh), so the site sees the same browser again.
@@ -11,6 +12,8 @@ scripts/chrome_profile_cache.sh), so the site sees the same browser again.
 
 import logging
 import os
+import random
+import shutil
 import subprocess
 import time
 
@@ -18,7 +21,8 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, sync_pla
 
 from shared.browser_stealth import close_real_chrome, human_mouse_wander, human_pause, human_type
 from shared.ci_chrome import (
-    _wait_for_debug_port, capture_evidence, chrome_ci_flags, find_chrome, set_login_output, wait_for_site_page,
+    IN_CI, _wait_for_debug_port, capture_evidence, chrome_ci_flags, click_screen, find_chrome, set_login_output,
+    wait_for_site_page,
 )
 
 log = logging.getLogger("lendermarket_browser_login")
@@ -27,6 +31,12 @@ LOGIN_PAGE = "https://app.lendermarket.com/fr/connexion"
 DEBUG_PORT = 9336
 SECURITY_CHECK_SECONDS = 25
 SUBMIT_ATTEMPTS = 3
+# From the left edge of the Turnstile widget to the centre of its checkbox.
+CHECKBOX_OFFSET_X = 21
+# Screen position of the page's top left corner; the window's side border, if any, is also below the page.
+_VIEWPORT_ORIGIN_JS = (
+    "(border => [screenX + border, screenY + outerHeight - innerHeight - border])((outerWidth - innerWidth) / 2)"
+)
 # Name expected by scripts/chrome_profile_cache.sh.
 PROFILE_DIR = os.path.join(os.path.expanduser("~"), ".lendermarket_get_session_chrome_profile")
 
@@ -45,6 +55,39 @@ def _block_without_token(route) -> None:
     else:
         log.warning("No security token: login request blocked.")
         route.abort()
+
+
+def _checkbox_screen_position(page) -> tuple | None:
+    """Screen position of the security check's checkbox, None if the page shows no widget."""
+    # Found through the frames: the widget's iframe sits in a closed shadow root, out of reach of CSS selectors.
+    for frame in page.frames:
+        if not frame.url.startswith("https://challenges.cloudflare.com/"):
+            continue
+        widget = frame.frame_element()
+        box = widget.bounding_box()
+        # Cloudflare also adds 1x1 frames.
+        if box and box["height"] > 50:
+            widget.scroll_into_view_if_needed()
+            box = widget.bounding_box()
+            left, top = page.evaluate(_VIEWPORT_ORIGIN_JS)
+            return round(left + box["x"] + CHECKBOX_OFFSET_X), round(top + box["y"] + box["height"] / 2)
+    log.warning("No security check widget found on the login page.")
+    return None
+
+
+def _tick_security_checkbox() -> None:
+    if not shutil.which("xdotool"):
+        log.warning("xdotool not installed - cannot click the Cloudflare checkbox.")
+        return
+    with sync_playwright() as playwright:
+        browser, page = _attach(playwright)
+        page.evaluate("document.querySelector('#usercentrics-cmp-ui')?.remove()")
+        position = _checkbox_screen_position(page)
+        browser.close()  # detaches before the click
+    if position:
+        click_screen(position[0] + random.randint(-4, 4), position[1] + random.randint(-4, 4))
+        log.info("Clicked the Cloudflare checkbox.")
+        time.sleep(SECURITY_CHECK_SECONDS)
 
 
 def browser_password_login(email: str, password: str, api_base: str) -> tuple:
@@ -80,6 +123,8 @@ def browser_password_login(email: str, password: str, api_base: str) -> tuple:
 
         for attempt in range(1, SUBMIT_ATTEMPTS + 1):
             time.sleep(SECURITY_CHECK_SECONDS)
+            if IN_CI:
+                _tick_security_checkbox()
             with sync_playwright() as playwright:
                 browser, page = _attach(playwright)
                 page.evaluate("document.querySelector('#usercentrics-cmp-ui')?.remove()")

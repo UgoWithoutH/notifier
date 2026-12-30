@@ -175,6 +175,15 @@ def _glide_mouse(x: int, y: int) -> None:
         time.sleep(random.uniform(0.005, 0.02))
 
 
+def click_screen(x: int, y: int) -> None:
+    """Clicks at a screen position with real X events."""
+    _glide_mouse(x, y)
+    human_pause(0.15, 0.5)
+    subprocess.run(["xdotool", "mousedown", "1"], check=False)
+    human_pause(0.06, 0.14)
+    subprocess.run(["xdotool", "mouseup", "1"], check=False)
+
+
 def click_checkbox_candidates(is_displayed) -> None:
     """Chrome runs on a virtual display without window manager, so the height of its toolbar (the offset between the
     screen and the page's viewport) is unknown: a click is tried on a few candidate offsets. On the blank challenge page
@@ -187,11 +196,7 @@ def click_checkbox_candidates(is_displayed) -> None:
             return
         x = CHECKBOX_VIEWPORT_POS[0] + random.randint(-6, 6)
         y = CHECKBOX_VIEWPORT_POS[1] + toolbar_offset + random.randint(-4, 4)
-        _glide_mouse(x, y)
-        human_pause(0.15, 0.5)
-        subprocess.run(["xdotool", "mousedown", "1"], check=False)
-        human_pause(0.06, 0.14)
-        subprocess.run(["xdotool", "mouseup", "1"], check=False)
+        click_screen(x, y)
         human_pause(1.5, 2.2)
     log.info("Clicked the Cloudflare checkbox candidates.")
 
