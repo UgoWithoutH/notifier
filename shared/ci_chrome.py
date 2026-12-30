@@ -154,7 +154,7 @@ def _mouse_position() -> tuple:
     return int(values.get("X", 0)), int(values.get("Y", 0))
 
 
-def _glide_mouse(x: int, y: int) -> None:
+def glide_mouse(x: int, y: int) -> None:
     """Moves the pointer to (x, y) as a hand would: along a slightly curved path, accelerating then slowing down."""
     start_x, start_y = _mouse_position()
     dx, dy = x - start_x, y - start_y
@@ -177,7 +177,7 @@ def _glide_mouse(x: int, y: int) -> None:
 
 def click_screen(x: int, y: int) -> None:
     """Clicks at a screen position with real X events."""
-    _glide_mouse(x, y)
+    glide_mouse(x, y)
     human_pause(0.15, 0.5)
     subprocess.run(["xdotool", "mousedown", "1"], check=False)
     human_pause(0.06, 0.14)

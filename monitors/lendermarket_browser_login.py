@@ -21,8 +21,8 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, sync_pla
 
 from shared.browser_stealth import close_real_chrome, human_mouse_wander, human_pause, human_type
 from shared.ci_chrome import (
-    IN_CI, _wait_for_debug_port, capture_evidence, chrome_ci_flags, click_screen, find_chrome, set_login_output,
-    wait_for_site_page,
+    IN_CI, _wait_for_debug_port, capture_evidence, chrome_ci_flags, click_screen, find_chrome, glide_mouse,
+    set_login_output, wait_for_site_page,
 )
 
 log = logging.getLogger("lendermarket_browser_login")
@@ -33,10 +33,8 @@ SECURITY_CHECK_SECONDS = 25
 SUBMIT_ATTEMPTS = 3
 # From the left edge of the Turnstile widget to the centre of its checkbox.
 CHECKBOX_OFFSET_X = 21
-# Screen position of the page's top left corner; the window's side border, if any, is also below the page.
-_VIEWPORT_ORIGIN_JS = (
-    "(border => [screenX + border, screenY + outerHeight - innerHeight - border])((outerWidth - innerWidth) / 2)"
-)
+# Where the pointer is put to measure the page's position on the screen: inside the window, away from the widget.
+CALIBRATION_POINT = (600, 600)
 # Name expected by scripts/chrome_profile_cache.sh.
 PROFILE_DIR = os.path.join(os.path.expanduser("~"), ".lendermarket_get_session_chrome_profile")
 
@@ -57,6 +55,20 @@ def _block_without_token(route) -> None:
         route.abort()
 
 
+def _viewport_origin(page) -> tuple | None:
+    """Screen position of the page's top left corner: the real pointer is moved and the page tells where it sees it,
+    instead of relying on the window dimensions Chrome reports."""
+    page.evaluate("addEventListener('mousemove', e => window.pointer = [e.clientX, e.clientY], true)")
+    x, y = CALIBRATION_POINT
+    glide_mouse(x, y)
+    page.wait_for_timeout(500)
+    seen = page.evaluate("window.pointer ?? null")
+    if not seen:
+        log.warning("The page did not see the pointer: cannot locate it on the screen.")
+        return None
+    return x - seen[0], y - seen[1]
+
+
 def _checkbox_screen_position(page) -> tuple | None:
     """Screen position of the security check's checkbox, None if the page shows no widget."""
     # Found through the frames: the widget's iframe sits in a closed shadow root, out of reach of CSS selectors.
@@ -69,8 +81,16 @@ def _checkbox_screen_position(page) -> tuple | None:
         if box and box["height"] > 50:
             widget.scroll_into_view_if_needed()
             box = widget.bounding_box()
-            left, top = page.evaluate(_VIEWPORT_ORIGIN_JS)
-            return round(left + box["x"] + CHECKBOX_OFFSET_X), round(top + box["y"] + box["height"] / 2)
+            origin = _viewport_origin(page)
+            if not origin:
+                return None
+            log.info(
+                "Widget at %s, page at %s on the screen, window %s.", box, origin,
+                page.evaluate("[screenX, screenY, outerWidth, outerHeight, innerWidth, innerHeight]"),
+            )
+            return (
+                round(origin[0] + box["x"] + CHECKBOX_OFFSET_X), round(origin[1] + box["y"] + box["height"] / 2),
+            )
     log.warning("No security check widget found on the login page.")
     return None
 
@@ -83,10 +103,12 @@ def _tick_security_checkbox() -> None:
         browser, page = _attach(playwright)
         page.evaluate("document.querySelector('#usercentrics-cmp-ui')?.remove()")
         position = _checkbox_screen_position(page)
+        # A click that misses the widget is seen by the page, one inside it is not.
+        page.evaluate("addEventListener('mousedown', e => window.missed = [e.clientX, e.clientY], true)")
         browser.close()  # detaches before the click
     if position:
         click_screen(position[0] + random.randint(-4, 4), position[1] + random.randint(-4, 4))
-        log.info("Clicked the Cloudflare checkbox.")
+        log.info("Clicked the Cloudflare checkbox at %s.", position)
         time.sleep(SECURITY_CHECK_SECONDS)
 
 
@@ -135,7 +157,10 @@ def browser_password_login(email: str, password: str, api_base: str) -> tuple:
                     ) as submitted:
                         page.click("button#submit")
                 except PlaywrightTimeoutError:
-                    log.warning("Security check not passed yet (attempt %d/%d).", attempt, SUBMIT_ATTEMPTS)
+                    log.warning(
+                        "Security check not passed yet (attempt %d/%d), click seen by the page at %s.",
+                        attempt, SUBMIT_ATTEMPTS, page.evaluate("window.missed ?? null"),
+                    )
                     if attempt == SUBMIT_ATTEMPTS:
                         # Emptied first: the screenshot is uploaded by the workflow.
                         page.fill("#email", "")

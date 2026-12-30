@@ -42,8 +42,11 @@ class LendermarketSessionTest(unittest.TestCase):
         hidden = frame(cloudflare, x=0, y=0, width=1, height=1)
         widget = frame(cloudflare, x=500, y=400, width=300, height=65)
         page = mock.Mock(frames=[frame("https://app.lendermarket.com/fr/connexion"), hidden, widget])
-        page.evaluate.return_value = [10, 90]
-        self.assertEqual(_checkbox_screen_position(page), (531, 522))
+        # The pointer put at (600, 600) is seen at (590, 510): the page starts at (10, 90) on the screen.
+        page.evaluate.side_effect = [None, [590, 510], []]
+        with mock.patch("monitors.lendermarket_browser_login.glide_mouse") as glide:
+            self.assertEqual(_checkbox_screen_position(page), (531, 522))
+        glide.assert_called_once_with(600, 600)
         page.frames = [hidden]
         self.assertIsNone(_checkbox_screen_position(page))
 
