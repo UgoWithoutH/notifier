@@ -429,9 +429,10 @@ def login(session: requests.Session) -> str:
         except Exception:
             log.info("No cookie banner to close.")
         human_mouse_wander(page)
+        # Read before submitting: the accepted login redirects, and evaluating a navigating page fails.
+        session.headers["User-Agent"] = page.evaluate("navigator.userAgent")
         session_token = _submit_login_form(page, context)
         set_login_output("success")
-        session.headers["User-Agent"] = page.evaluate("navigator.userAgent")
 
     log.info("Logged in successfully.")
     session.iuvo_token = session_token

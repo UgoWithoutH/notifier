@@ -56,5 +56,23 @@ class IuvoSessionTest(unittest.TestCase):
         self.assertEqual(button.click.call_count, 2)
 
 
+    def test_nothing_is_read_from_the_page_once_the_accepted_login_redirects_it(self):
+        page = mock.Mock()
+        context = mock.MagicMock()
+        context.__enter__.return_value.new_page.return_value = page
+        page.evaluate.return_value = "agent"
+
+        def submit(_page, _context):
+            page.evaluate.side_effect = RuntimeError("Execution context was destroyed")
+            return "abc"
+
+        session = mock.Mock(headers={})
+        with mock.patch.object(iuvo, "sync_playwright"), mock.patch.object(iuvo, "real_chrome", return_value=context), \
+                mock.patch.object(iuvo, "goto"), mock.patch.object(iuvo, "human_mouse_wander"), \
+                mock.patch.object(iuvo, "set_login_output"), mock.patch.object(iuvo, "_submit_login_form", submit):
+            self.assertEqual(iuvo.login(session), "abc")
+        self.assertEqual(session.headers["User-Agent"], "agent")
+
+
 if __name__ == "__main__":
     unittest.main()
