@@ -121,13 +121,16 @@ class MarketLog:
             _months_days(months),
         ])
 
-    def day_rows(self, state: dict, now: datetime, watched=(), complete: bool = True, repeat: bool = False) -> list:
+    def day_rows(self, state: dict, now: datetime, watched=(), complete: bool = True, repeat: bool = False,
+                 unread=(), steady=()) -> list:
         """Fusionne les prêts enregistrés, vus à `now`, dans `state` (conservé
         d'un run à l'autre, remis à zéro chaque jour sauf les montants du run
         précédent) et retourne les lignes du jour. `watched` : les (marché,
         société) lus, même sans prêt ; `complete` : False si la lecture a échoué ;
         `repeat` : passage d'une boucle après le premier, noté dans "Heures
-        vues" seulement pour ce qui est arrivé."""
+        vues" seulement pour ce qui est arrivé ; `unread` : marchés pas lus à ce
+        passage, dont les montants précédents sont gardés ; `steady` : marchés
+        lus à leur fréquence pendant la boucle, notés à chaque lecture."""
         today, time = now.date().isoformat(), now.strftime("%H:%M")
         previous = state.get("previous", {})
         if state.get("date") != today or state.get("tranches") != "mois":
@@ -168,7 +171,10 @@ class MarketLog:
         current = {key: {offer_id: offer[0] for offer_id, offer in offers.items()} for key, offers in self._seen.items()}
         if complete:
             keys = {*current, *(f"{market}|{loan}" for market, loan in watched)}
-            previous = {key: current.get(key, {}) for key in keys}
+            previous = {
+                **{key: amounts for key, amounts in previous.items() if key.split("|", 1)[0] in unread},
+                **{key: current.get(key, {}) for key in keys},
+            }
         else:
             # Lecture partielle : les prêts non relus ne doivent pas passer pour nouveaux au run suivant.
             for key in previous:
@@ -184,8 +190,9 @@ class MarketLog:
             times = seen.setdefault(json.dumps(row_key), {})
             terms = durations.setdefault(json.dumps(row_key), {})
             stocks = available.setdefault(json.dumps(row_key), {})
-            if row_key in added and (added[row_key] or not repeat):
-                entry = _grouped_entry(times, time) if repeat else time
+            looped = repeat and row_key[1] not in steady
+            if row_key in added and (added[row_key] or not looped):
+                entry = _grouped_entry(times, time) if looped else time
                 if complete:
                     stocks[entry] = present[row_key]
                 amount = added[row_key]
@@ -289,11 +296,12 @@ def _write(platform: str, rows: list) -> None:
     )
 
 
-def record_market(platform: str, state: dict, probe, watched=(), repeat: bool = False, write: bool = True) -> bool:
+def record_market(platform: str, state: dict, probe, watched=(), repeat: bool = False, write: bool = True,
+                  unread=(), steady=()) -> bool:
     """Sonde le marché (`probe()`, qui retourne False s'il n'a pas pu être lu)
     puis écrit les volumes du jour si quelque chose a changé, même après une
-    lecture interrompue par une erreur. `watched`, `repeat` : voir
-    `MarketLog.day_rows`. `write` : False = écriture laissée à un passage
+    lecture interrompue par une erreur. `watched`, `repeat`, `unread`, `steady` :
+    voir `MarketLog.day_rows`. `write` : False = écriture laissée à un passage
     suivant ou à `flush_market`. Retourne False si le marché n'a pas pu être lu."""
     seen_at = _now()
     if state.get("date") != seen_at.date().isoformat():
@@ -302,7 +310,7 @@ def record_market(platform: str, state: dict, probe, watched=(), repeat: bool = 
     try:
         complete = probe() is not False
     finally:
-        state["pending"] = market_log.day_rows(state, seen_at, watched, complete, repeat)
+        state["pending"] = market_log.day_rows(state, seen_at, watched, complete, repeat, unread, steady)
         if write:
             flush_market(platform, state)
     return complete

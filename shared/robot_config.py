@@ -69,6 +69,11 @@ suivante) :
   PLATEFORME, mêmes formats que "Boucle" / "Pause de boucle") : la sonde relit
   le marché en boucle tant que sa plage horaire est ouverte ; la fréquence de la
   sonde n'est alors pas nécessaire. Vide = une seule lecture.
+- Sonde boucle secondaire / Sonde plage horaire secondaire début / fin
+  (colonnes facultatives, Afranga et Mintos uniquement) : comme pour le robot,
+  "Sonde boucle" et "Sonde plage horaire" ne concernent alors que le marché
+  primaire. Seuls les marchés cochés comptent. Si un seul est en boucle,
+  l'autre est lu à la fréquence de la sonde (vide = il n'est pas lu).
 - Temps attente avant démarrage borne inférieure / supérieure (colonnes
   facultatives, ligne de la PLATEFORME, même format) : le robot attend une
   durée aléatoire (jitter) entre ces deux bornes avant de démarrer (0min =
@@ -203,6 +208,9 @@ _OPTIONAL_COLUMN_PREFIXES = {
     "probe_end": "sonde plage horaire fin",
     "probe_loop": "sonde boucle",
     "probe_loop_pause": "sonde pause de boucle",
+    "probe_loop_secondary": "sonde boucle secondaire",
+    "probe_secondary_start": "sonde plage horaire secondaire debut",
+    "probe_secondary_end": "sonde plage horaire secondaire fin",
     "robot_off": "robot desactive",
     "probe_off": "sonde desactivee",
 }
@@ -403,6 +411,11 @@ class LoanConfig:
         return None
 
 
+def _cron_window(windows: list) -> tuple | None:
+    windows = list(dict.fromkeys(windows))
+    return windows[0] if len(windows) == 1 else tuple(windows)
+
+
 @dataclass
 class PlatformConfig:
     platform: str
@@ -431,6 +444,8 @@ class PlatformConfig:
     # "loop" and "run_window" are the primary market's
     loop_secondary: bool = False
     secondary_window: tuple | None = None
+    probe_loop_secondary: bool = False
+    probe_secondary_window: tuple | None = None
 
     def served_markets(self) -> list:
         """Marchés qui comptent pour la boucle, les plages et le cron : ceux qui ont un loan actif."""
@@ -460,13 +475,44 @@ class PlatformConfig:
     @property
     def cron_window(self) -> tuple | None:
         """Plage(s) du cron, au format attendu par ensure_schedule_interval()."""
-        windows = list(dict.fromkeys(self.market_window(market) for market in self.served_markets()))
-        return windows[0] if len(windows) == 1 else tuple(windows)
+        return _cron_window([self.market_window(market) for market in self.served_markets()])
+
+    def probe_served_markets(self) -> list:
+        """Comme served_markets() pour la sonde : les marchés cochés, qui ont une boucle ou une fréquence."""
+        markets = ["primary"] if self.probe_primary else []
+        if self.probe_secondary and _norm(self.platform) in SECONDARY_MARKET_PLATFORMS:
+            markets.append("secondary")
+        return [market for market in markets or ["primary"] if self.probe_market_loop(market) or self.probe_minutes]
+
+    def probe_market_loop(self, market: str) -> bool:
+        return self.probe_loop_secondary if market == "secondary" else self.probe_loop
+
+    def probe_market_window(self, market: str) -> tuple | None:
+        return self.probe_secondary_window if market == "secondary" else self.probe_window
+
+    def probe_open_markets(self) -> set:
+        return {market for market in self.probe_served_markets() if in_run_window(self.probe_market_window(market))}
+
+    @property
+    def probe_cron_loop(self) -> bool:
+        markets = self.probe_served_markets()
+        return bool(markets) and all(self.probe_market_loop(market) for market in markets)
+
+    @property
+    def probe_any_loop(self) -> bool:
+        return any(self.probe_market_loop(market) for market in self.probe_served_markets())
+
+    @property
+    def probe_cron_window(self) -> tuple | None:
+        return _cron_window([self.probe_market_window(market) for market in self.probe_served_markets()] or [self.probe_window])
 
     @property
     def probe_schedule_minutes(self) -> int | None:
-        """Intervalle du cron de la sonde : sa fréquence, ou un lancement par jour en boucle (None = pas de sonde)."""
-        return LOOP_CRON_MINUTES if self.probe_loop else self.probe_minutes
+        """Intervalle du cron de la sonde : sa fréquence, ou un lancement par jour si tous ses marchés sont
+        en boucle (None = pas de sonde)."""
+        if not self.probe_served_markets():
+            return None
+        return LOOP_CRON_MINUTES if self.probe_cron_loop else self.probe_minutes
 
     def country_cap_label(self) -> str | None:
         return format_cap(self.country_max_pct, self.country_max_amount)
@@ -611,7 +657,7 @@ def get_platform_config(platform: str) -> PlatformConfig:
     for key in ("probe_primary", "probe_secondary"):
         setattr(config, key, key not in columns or cell(grid[platform_idx], key).lower() == "x")
     config.probe_companies = _split_names(cell(grid[platform_idx], "probe_companies"))
-    for key in ("loop", "loop_secondary", "probe_loop", "robot_off", "probe_off"):
+    for key in ("loop", "loop_secondary", "probe_loop", "probe_loop_secondary", "robot_off", "probe_off"):
         setattr(config, key, cell(grid[platform_idx], key).lower() == "x")
 
     keep_raw = cell(grid[platform_idx], "keep_uninvested")
@@ -644,6 +690,11 @@ def get_platform_config(platform: str) -> PlatformConfig:
         config.probe_window = parse_run_window(cell(grid[platform_idx], "probe_start"), cell(grid[platform_idx], "probe_end"))
     except ValueError as exc:
         log.warning("Config robot %s : sonde, %s, elle tourne toute la journée.", platform, exc)
+    try:
+        config.probe_secondary_window = parse_run_window(
+            cell(grid[platform_idx], "probe_secondary_start"), cell(grid[platform_idx], "probe_secondary_end"))
+    except ValueError as exc:
+        log.warning("Config robot %s : sonde, marché secondaire, %s, il est lu toute la journée.", platform, exc)
     for row in grid[platform_idx + 1:]:
         name = cell(row, "name")
         if not name:
@@ -758,20 +809,30 @@ def loop_passes(config: "PlatformConfig | None", sleep=time.sleep, clock=time.mo
         _signal_time_limit()
 
 
-def market_passes(config: PlatformConfig, sleep=time.sleep, clock=time.monotonic, skipped=frozenset()):
-    """loop_passes() des robots à deux marchés : chaque passage est (numéro, marchés à lire). Le premier lit
-    les marchés dont la plage est ouverte ; les suivants durent tant qu'un marché en boucle est ouvert, et
-    relisent un marché sans boucle à la fréquence "solde suffisant". `skipped` : marchés que le robot
-    abandonne en cours de run (ensemble lu à chaque passage)."""
+def market_passes(config: PlatformConfig, sleep=time.sleep, clock=time.monotonic, skipped=frozenset(),
+                  probe: bool = False):
+    """loop_passes() des robots et sondes à deux marchés : chaque passage est (numéro, marchés à lire). Le
+    premier lit les marchés dont la plage est ouverte ; les suivants durent tant qu'un marché en boucle est
+    ouvert, et relisent un marché sans boucle à sa fréquence (robot : "solde suffisant"). `skipped` :
+    marchés que le robot abandonne en cours de run (ensemble lu à chaque passage)."""
     deadline = _loop_deadline(clock)
+    if probe:
+        served, open_markets = config.probe_served_markets, config.probe_open_markets
+        market_loop, pause = config.probe_market_loop, config.probe_loop_pause_seconds
+        frequency = lambda: config.probe_minutes
+    else:
+        served, open_markets = config.served_markets, config.open_markets
+        market_loop, pause = config.market_loop, config.loop_pause_seconds
+        frequency = lambda: config.schedule_minutes(True)
 
     def looping() -> bool:
-        return any(config.market_loop(market) for market in config.open_markets() - skipped)
+        return any(market_loop(market) for market in open_markets() - skipped)
 
-    markets = config.open_markets() - skipped
+    # the caller has checked the windows: a run they closed on meanwhile (startup wait, login) still reads once
+    markets = (open_markets() or set(served())) - skipped
     read_at = dict.fromkeys(markets, clock())
     yield 1, markets
-    pause = DEFAULT_LOOP_PAUSE_SECONDS if config.loop_pause_seconds is None else config.loop_pause_seconds
+    pause = DEFAULT_LOOP_PAUSE_SECONDS if pause is None else pause
     number = 1
     while looping() and clock() + pause < deadline:
         sleep(pause)
@@ -779,8 +840,8 @@ def market_passes(config: PlatformConfig, sleep=time.sleep, clock=time.monotonic
             return
         now = clock()
         due = {
-            market for market in config.open_markets() - skipped
-            if config.market_loop(market) or now - read_at.get(market, -inf) >= config.schedule_minutes(True) * 60
+            market for market in open_markets() - skipped
+            if market_loop(market) or now - read_at.get(market, -inf) >= frequency() * 60
         }
         read_at.update(dict.fromkeys(due, now))
         number += 1

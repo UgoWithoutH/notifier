@@ -18,6 +18,7 @@ from monitors import mintos_invest_bot as mintos
 from monitors import swaper_invest_bot as swaper
 from shared import missing_loans, robot_config
 from shared.market_log import MarketLog, duration_tranche
+from shared.robot_config import PlatformConfig
 
 
 class IncomePagesTest(unittest.TestCase):
@@ -230,8 +231,8 @@ class UnknownCompanyTest(unittest.TestCase):
             found["Typo"] = False
             raise probe.IncompleteListing("partial")
 
-        config = mock.Mock(probe_minutes=60, probe_primary=True, probe_window=None, probe_companies=["Typo"],
-                           probe_wait_min_minutes=None, probe_wait_max_minutes=None, probe_loop=False)
+        config = PlatformConfig(platform="Mintos", country_max_pct=None, probe_minutes=60, probe_secondary=False,
+                                probe_companies=["Typo"])
         with mock.patch.dict(probe.PROBES, {"mintos": ("Mintos", failing_probe)}), \
                 mock.patch.object(probe, "get_platform_config", return_value=config), \
                 mock.patch.object(probe, "ensure_schedule_interval"), \
@@ -259,7 +260,7 @@ class ProbeLoopTest(unittest.TestCase):
 
         with mock.patch.object(probe, "loop_passes", return_value=[1, 2, 3, 4]), \
                 mock.patch.object(probe, "record_market", lambda _platform, _state, run, _watched, **_kwargs: run()):
-            probe._probe_loop("Mintos", fake_probe, None, {}, {}, [], found, set())
+            probe._probe_loop("Lendermarket", fake_probe, None, {}, {}, [], found, set())
         self.assertEqual(answers, [])  # False (maintenance) ends the loop before the 4th pass
         self.assertEqual(found, {"Evergreen": True})
 
@@ -283,16 +284,49 @@ class ProbeLoopTest(unittest.TestCase):
         self.assertEqual(re.findall(r"\d\d:\d\d \+\d+|\d\d:\d\d", rows[0][7]), ["09:00 +100", "09:16 +100"])
 
 
+    def test_in_a_two_market_loop_each_pass_reads_and_records_only_the_due_markets(self):
+        config = PlatformConfig(platform="Mintos", country_max_pct=None, probe_loop=True, probe_minutes=30)
+        passes = [(1, {"primary", "secondary"}), (2, {"primary"}), (3, {"secondary"})]
+        read, recorded = [], []
+
+        def record(_platform, _state, run, watched, **options):
+            run()
+            recorded.append((watched, options["unread"], options["steady"]))
+            return True
+
+        with mock.patch.object(probe, "market_passes", return_value=iter(passes)), \
+                mock.patch.object(probe, "record_market", record):
+            probe._probe_loop(
+                "Mintos", lambda cfg, *_args: read.append((cfg.probe_primary, cfg.probe_secondary)), config, {}, {},
+                [("primaire", "a"), ("secondaire", "a")], {}, set())
+        self.assertEqual(read, [(True, True), (True, False), (False, True)])
+        self.assertEqual(recorded[1], ([("primaire", "a")], {"secondaire"}, set()))
+        self.assertEqual(recorded[2], ([("secondaire", "a")], {"primaire"}, {"secondaire"}))
+
+    def test_a_market_left_out_of_a_pass_keeps_its_amounts_to_compare_with(self):
+        log, state = MarketLog(), {}
+        now = datetime(2027, 1, 1, 9, 0)
+        log.record("secondaire", "Lendivo", "s", 10, 1, 100)
+        log.day_rows(state, now, [("secondaire", "Lendivo")])
+        log.record("primaire", "Lendivo", "p", 10, 1, 50)
+        log.day_rows(state, now + timedelta(minutes=1), [("primaire", "Lendivo")], repeat=True, unread={"secondaire"})
+        log.record("secondaire", "Lendivo", "s", 10, 1, 100)
+        rows = log.day_rows(state, now + timedelta(minutes=30), [("secondaire", "Lendivo")], repeat=True,
+                            unread={"primaire"}, steady={"secondaire"})
+        # noted at its own reading, with nothing new since the previous one
+        self.assertIn("09:30 +0", next(row[7] for row in rows if row[2] == "secondaire"))
+
+
 class WindowAndWaitTest(unittest.TestCase):
     def _run(self, in_window=True, env=None, low=5, high=10):
-        config = mock.Mock(
-            probe_schedule_minutes=60, probe_primary=True, probe_window=(540, 600), probe_companies=["a"],
-            probe_wait_min_minutes=low, probe_wait_max_minutes=high, probe_loop=False,
+        config = PlatformConfig(
+            platform="Mintos", country_max_pct=None, probe_minutes=60, probe_window=(540, 600), probe_companies=["a"],
+            probe_secondary=False, probe_wait_min_minutes=low, probe_wait_max_minutes=high,
         )
         with mock.patch.dict(os.environ, {"MINTOS_LOGIN_PASS": "", "MINTOS_PROBE_CRON_JOB_ID": "42", **(env or {})}), \
                 mock.patch.object(probe, "get_platform_config", return_value=config), \
                 mock.patch.object(probe, "ensure_schedule_interval") as self.schedule, \
-                mock.patch.object(probe, "in_run_window", return_value=in_window), \
+                mock.patch.object(robot_config, "in_run_window", return_value=in_window), \
                 mock.patch.object(probe, "apply_startup_jitter") as wait, \
                 mock.patch.object(probe, "load_state", return_value={}), \
                 mock.patch.object(probe, "save_state"), \

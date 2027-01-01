@@ -41,6 +41,11 @@ minute ; la fréquence n'est alors pas nécessaire (voir probe_schedule_minutes)
 "Heures vues" ne note alors, après le premier passage, que les arrivées,
 groupées par tranches de 10 min. Swaper et Income Marketplace gardent le même
 navigateur d'une lecture à l'autre.
+Afranga et Mintos : "Sonde boucle" et "Sonde plage horaire" sont ceux du
+primaire, "Sonde boucle secondaire" et "Sonde plage horaire secondaire" ceux du
+secondaire. Chaque marché n'est lu que dans sa plage ; si un seul est en
+boucle, l'autre est lu à la fréquence de la sonde et "Heures vues" note chacune
+de ses lectures.
 Mintos : sans session valide, sort avec le code 75 et le workflow relance la sonde
 avec un vrai Chrome (MINTOS_LOGIN_PASS=1), comme le bot.
 """
@@ -53,6 +58,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import date, datetime
 from functools import partial
 from pathlib import Path
@@ -67,12 +73,14 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 from scripts.name_matching import GEO_SHEET_NAME, geo_platform_names, invested_lines, key as name_key
-from shared.cron_schedule import apply_startup_jitter, ensure_schedule_interval, format_run_window, in_run_window
+from shared.cron_schedule import apply_startup_jitter, ensure_schedule_interval, format_run_window
 from shared.google_sheet import _call_with_retry, get_worksheet_by_name
 from shared.market_log import flush_market, market_log, record_market
 from shared.missing_loans import TRANSIENT_GRACE_SECONDS, report_missing_loans
 from shared.notifier import send_unknown_probe_companies_email
-from shared.robot_config import CONFIG_SHEET_NAME, get_platform_config, loop_passes, match_name, months_from_days
+from shared.robot_config import (
+    CONFIG_SHEET_NAME, get_platform_config, loop_passes, market_passes, match_name, months_from_days,
+)
 from shared.session_cache import get_or_refresh_session, load_session_state, save_session_state
 from shared.state import load_state, save_state
 
@@ -811,7 +819,7 @@ def run(key: str) -> None:
         # Like the bot: the cron job is updated when the sheet differs from the last schedule kept in the state.
         ensure_schedule_interval(
             config.probe_schedule_minutes, os.environ.get(f"{platform.upper().replace(' ', '_')}_PROBE_CRON_JOB_ID"),
-            state_file, window=config.probe_window,
+            state_file, window=config.probe_cron_window,
         )
     if not (config.probe_primary or (config.probe_secondary and platform in SECONDARY_PLATFORMS)):
         log.info("%s: no market selected for the probe in 'config robots', nothing read.", platform)
@@ -821,8 +829,9 @@ def run(key: str) -> None:
         return
     # Like the bot: the Mintos login pass skips what the first pass already did.
     if first_pass:
-        if not in_run_window(config.probe_window):
-            log.info("%s: outside the probe time window (%s), market not read.", platform, format_run_window(config.probe_window))
+        if not config.probe_open_markets():
+            log.info("%s: outside the probe time window (%s), market not read.", platform,
+                     format_run_window(config.probe_cron_window))
             return
         low, high = config.probe_wait_min_minutes, config.probe_wait_max_minutes
         if low is not None and high is not None:
@@ -855,13 +864,28 @@ def _probe_loop(platform: str, probe, config, state: dict, market_state: dict, w
     """Reads the market once, or again and again with "Sonde boucle". A failed reading fails the
     run on the first pass; later ones only after MAX_LOOP_ERRORS in a row."""
     errors, written_at = 0, None
-    for loop_pass in loop_passes(config, probe=True):
+    if platform in SECONDARY_PLATFORMS:
+        passes = market_passes(config, probe=True)
+    else:
+        passes = ((number, None) for number in loop_passes(config, probe=True))
+    for loop_pass, markets in passes:
+        pass_config, pass_watched, options = config, watched, {}
+        if markets is not None:
+            # each market has its own window and loop: this pass only reads the ones that are due
+            pass_config = replace(config, probe_primary="primary" in markets, probe_secondary="secondary" in markets)
+            names = {"primary": "primaire", "secondary": "secondaire"}
+            read_names = {names[market] for market in markets}
+            pass_watched = [item for item in watched if item[0] in read_names]
+            options = {
+                "unread": {market for market, _name in watched} - read_names,
+                "steady": {names[market] for market in markets if not config.probe_market_loop(market)},
+            }
         seen: dict = {}
         write = written_at is None or time.monotonic() - written_at >= LOOP_WRITE_SECONDS
         try:
             read = record_market(
-                platform, market_state, lambda: probe(config, state, seen, known), watched,
-                repeat=loop_pass > 1, write=write,
+                platform, market_state, lambda: probe(pass_config, state, seen, known), pass_watched,
+                repeat=loop_pass > 1, write=write, **options,
             )
         except Exception:
             errors += 1
@@ -877,7 +901,7 @@ def _probe_loop(platform: str, probe, config, state: dict, market_state: dict, w
             written_at = time.monotonic()
         if not read:
             # maintenance: a loop is only launched once, so it waits for the site instead of ending
-            if config is None or not config.probe_loop:
+            if config is None or not config.probe_any_loop:
                 break
             time.sleep(MAINTENANCE_WAIT_SECONDS)
 

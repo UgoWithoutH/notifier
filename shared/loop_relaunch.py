@@ -3,8 +3,8 @@
 Dernière étape des jobs de robots et de sondes : si le job a échoué (LOOP_FAILED=true), ou si la boucle s'est
 arrêtée à la limite de temps du job (LOOP_TIME_LIMIT=1), et que la plage est encore ouverte, le workflow est
 relancé sur GitHub. Après MAX_FAILURES échecs de suite depuis le début de la plage, plus rien jusqu'au
-prochain lancement du cron. Un robot dont un seul des deux marchés est en boucle n'est pas relancé : son cron
-garde sa fréquence.
+prochain lancement du cron. Un robot ou une sonde dont un seul des deux marchés est en boucle n'est pas
+relancé : son cron garde sa fréquence.
 
 Usage : python -m shared.loop_relaunch <Plateforme> [--probe]
 """
@@ -50,7 +50,8 @@ def previous_failures(runs: list, since: datetime, current_run_id: str) -> int:
 def relaunch(platform: str, probe: bool, failed: bool) -> None:
     config = get_platform_config(platform)
     if probe:
-        loop, windows, off = config.probe_loop, [config.probe_window], config.probe_off
+        loop, off = config.probe_cron_loop, config.probe_off
+        windows = [config.probe_market_window(market) for market in config.probe_served_markets()]
     else:
         # With one market looping and not the other, the cron keeps its frequency and launches the loop again.
         loop, off = config.cron_loop, config.robot_off
