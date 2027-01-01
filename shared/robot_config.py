@@ -65,6 +65,10 @@ suivante) :
   PLATEFORME, même format que la plage horaire du robot) : la sonde ne lit le
   marché que dans cette plage. La web app restreint aussi son cron aux heures
   de la plage.
+- Sonde durée de boucle / Sonde pause de boucle (colonnes facultatives, ligne
+  de la PLATEFORME, mêmes formats que "Durée de boucle" / "Pause de boucle") :
+  la sonde relit le marché en boucle, dans sa plage horaire. Vide = une seule
+  lecture.
 - Temps attente avant démarrage borne inférieure / supérieure (colonnes
   facultatives, ligne de la PLATEFORME, même format) : le robot attend une
   durée aléatoire (jitter) entre ces deux bornes avant de démarrer (0min =
@@ -173,6 +177,8 @@ _OPTIONAL_COLUMN_PREFIXES = {
     "probe_wait_max": "sonde attente borne sup",
     "probe_start": "sonde plage horaire debut",
     "probe_end": "sonde plage horaire fin",
+    "probe_loop_duration": "sonde duree de boucle",
+    "probe_loop_pause": "sonde pause de boucle",
 }
 
 
@@ -392,6 +398,8 @@ class PlatformConfig:
     probe_wait_min_minutes: int | None = None
     probe_wait_max_minutes: int | None = None
     probe_window: tuple | None = None
+    probe_loop_minutes: int | None = None
+    probe_loop_pause_seconds: float | None = None
 
     def country_cap_label(self) -> str | None:
         return format_cap(self.country_max_pct, self.country_max_amount)
@@ -522,9 +530,10 @@ def get_platform_config(platform: str) -> PlatformConfig:
         ("probe_wait_min", "probe_wait_min_minutes"),
         ("probe_wait_max", "probe_wait_max_minutes"),
         ("loop_duration", "loop_minutes"),
+        ("probe_loop_duration", "probe_loop_minutes"),
     ):
         raw = cell(grid[platform_idx], key)
-        minutes = parse_duration_minutes(raw, allow_zero="_wait_" in key or key == "loop_duration")
+        minutes = parse_duration_minutes(raw, allow_zero="_wait_" in key or key.endswith("loop_duration"))
         if raw and minutes is None:
             log.warning(
                 "Config robot %s : durée '%s' invalide (ex. '5min', '1h 5min', '2j'), valeur par défaut utilisée.",
@@ -542,12 +551,16 @@ def get_platform_config(platform: str) -> PlatformConfig:
         log.warning("Config robot %s : 'Garder non investi' = '%s' invalide (ex. '200'), aucune somme gardée.", platform, keep_raw)
     config.keep_uninvested = max(0.0, keep or 0.0)
 
-    pause_raw = cell(grid[platform_idx], "loop_pause")
-    pause = _parse_number(pause_raw)
-    if pause_raw and (pause is None or pause < 0):
-        log.warning("Config robot %s : 'Pause de boucle' = '%s' invalide (secondes, ex. '0,2'), valeur par défaut utilisée.", platform, pause_raw)
-        pause = None
-    config.loop_pause_seconds = pause
+    for key, attr, label in (
+        ("loop_pause", "loop_pause_seconds", "Pause de boucle"),
+        ("probe_loop_pause", "probe_loop_pause_seconds", "Sonde pause de boucle"),
+    ):
+        pause_raw = cell(grid[platform_idx], key)
+        pause = _parse_number(pause_raw)
+        if pause_raw and (pause is None or pause < 0):
+            log.warning("Config robot %s : '%s' = '%s' invalide (secondes, ex. '0,2'), valeur par défaut utilisée.", platform, label, pause_raw)
+            pause = None
+        setattr(config, attr, pause)
 
     try:
         config.run_window = parse_run_window(cell(grid[platform_idx], "run_start"), cell(grid[platform_idx], "run_end"))
@@ -644,17 +657,24 @@ def begin_run(platform: str, cron_job_id, state_file: Path) -> tuple:
     return False, wait_range
 
 
-def loop_passes(config: "PlatformConfig | None", sleep=time.sleep, clock=time.monotonic):
+def loop_passes(config: "PlatformConfig | None", sleep=time.sleep, clock=time.monotonic, probe: bool = False):
     """Numéros des passages d'un run : 1, puis 2, 3... tant que dure "Durée de boucle" et que l'heure reste dans
-    la plage du robot, avec "Pause de boucle" entre deux. L'appelant sort dès qu'il n'y a plus rien à faire."""
+    la plage horaire, avec "Pause de boucle" entre deux. `probe` : réglages "Sonde ..." au lieu de ceux du robot.
+    L'appelant sort dès qu'il n'y a plus rien à faire."""
     start = clock()
     yield 1
-    if config is None or not config.loop_minutes:
+    if config is None:
         return
-    deadline = start + min(config.loop_minutes, MAX_LOOP_MINUTES) * 60
-    pause = DEFAULT_LOOP_PAUSE_SECONDS if config.loop_pause_seconds is None else config.loop_pause_seconds
+    if probe:
+        duration, pause, window = config.probe_loop_minutes, config.probe_loop_pause_seconds, config.probe_window
+    else:
+        duration, pause, window = config.loop_minutes, config.loop_pause_seconds, config.run_window
+    if not duration:
+        return
+    deadline = start + min(duration, MAX_LOOP_MINUTES) * 60
+    pause = DEFAULT_LOOP_PAUSE_SECONDS if pause is None else pause
     number = 1
-    while clock() + pause < deadline and in_run_window(config.run_window):
+    while clock() + pause < deadline and in_run_window(window):
         sleep(pause)
         number += 1
         yield number

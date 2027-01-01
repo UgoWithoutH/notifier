@@ -35,6 +35,11 @@ Plage horaire et attente avant démarrage : colonnes "Sonde plage horaire début
 fin" et "Sonde attente borne inférieure / supérieure", indépendantes de celles
 du robot. Comme pour le bot, la 2e passe de connexion Mintos ne les réapplique
 pas.
+Boucle : colonnes "Sonde durée de boucle / pause de boucle". La sonde relit le
+marché pendant cette durée et écrit la feuille au plus une fois par minute ;
+"Heures vues" ne note alors, après le premier passage, que les arrivées,
+groupées par tranches de 10 min. Swaper et Income Marketplace gardent le même
+navigateur d'une lecture à l'autre.
 Mintos : sans session valide, sort avec le code 75 et le workflow relance la sonde
 avec un vrai Chrome (MINTOS_LOGIN_PASS=1), comme le bot.
 """
@@ -46,7 +51,9 @@ import os
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import date, datetime
+from functools import partial
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -61,10 +68,10 @@ from urllib3.util.retry import Retry
 from scripts.name_matching import GEO_SHEET_NAME, geo_platform_names, invested_lines, key as name_key
 from shared.cron_schedule import apply_startup_jitter, ensure_schedule_interval, format_run_window, in_run_window
 from shared.google_sheet import _call_with_retry, get_worksheet_by_name
-from shared.market_log import market_log, record_market
+from shared.market_log import flush_market, market_log, record_market
 from shared.missing_loans import TRANSIENT_GRACE_SECONDS, report_missing_loans
 from shared.notifier import send_unknown_probe_companies_email
-from shared.robot_config import CONFIG_SHEET_NAME, get_platform_config, match_name, months_from_days
+from shared.robot_config import CONFIG_SHEET_NAME, get_platform_config, loop_passes, match_name, months_from_days
 from shared.session_cache import get_or_refresh_session, load_session_state, save_session_state
 from shared.state import load_state, save_state
 
@@ -101,6 +108,10 @@ NECTARO_SESSION_FILE = FOLDER / "nectaro_probe_session_state.json"
 PEERBERRY_PAGE_SIZE = 40
 # Loans are bought while the listing is read, so a few may be missed.
 COMPLETE_RATIO = 0.98
+# Loop of a probe: the sheet is written at most this often (Google quota), and the run fails after this many
+# failed readings in a row.
+LOOP_WRITE_SECONDS = 60
+MAX_LOOP_ERRORS = 5
 
 _POST_PAGES_JS = """
 async ({url, numbers, token, body, timeout}) => Promise.all(numbers.map(async number => {
@@ -257,14 +268,44 @@ def iter_income_pages(post_pages, relogin, name: str):
             pending = list(failed)
 
 
-def probe_income(config, state: dict, found: dict, known: set) -> None:
+@contextmanager
+def _browser(kept: dict | None, opener):
+    """What `opener()` gives. In a probe loop (`kept`), its browser stays open for the next readings, until
+    `_close_browser(kept)`; a failed reading closes it, so the next one starts with a fresh browser."""
+    if kept is None:
+        with opener() as value:
+            yield value
+        return
+    if "context" not in kept:
+        context = opener()
+        kept["value"] = context.__enter__()
+        kept["context"] = context
+    try:
+        yield kept["value"]
+    except Exception:
+        _close_browser(kept)
+        raise
+
+
+def _close_browser(kept: dict) -> None:
+    context = kept.pop("context", None)
+    if context is None:
+        return
+    try:
+        context.__exit__(None, None, None)
+    except Exception:
+        log.warning("Could not close the browser cleanly.", exc_info=True)
+
+
+@contextmanager
+def _income_browser():
+    """Logged in browser on Income Marketplace: yields `(post_pages, relogin)`."""
     from playwright.sync_api import sync_playwright
 
     from diversification.income_marketplace_diversification import _goto_login_page, _reuse_persisted_session, login
     from monitors import income_marketplace_invest_bot as bot
     from shared.browser_stealth import apply_stealth, get_context_options, get_launch_options
 
-    today = _today()
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True, **get_launch_options())
         context = browser.new_context(
@@ -290,7 +331,15 @@ def probe_income(config, state: dict, found: dict, known: set) -> None:
             token = login(page)
             context.storage_state(path=str(bot.STORAGE_STATE_FILE))
 
-        problems = []
+        yield post_pages, relogin
+
+
+def probe_income(config, state: dict, found: dict, known: set, kept: dict | None = None) -> None:
+    from monitors import income_marketplace_invest_bot as bot
+
+    today = _today()
+    problems = []
+    with _browser(kept, _income_browser) as (post_pages, relogin):
         for name in config.probe_companies:
             # "Early buyback" of the robot config, if the company is in it, so the durations match the bot's.
             robot_loan = config.find_loan(name)
@@ -316,7 +365,7 @@ def probe_income(config, state: dict, found: dict, known: set) -> None:
             found.setdefault(name, False)
             log.info("%s: %d of %d loans read.", name, len(read), total)
             _check_complete(problems, name, len(read), total)
-        _raise_if_incomplete(problems)
+    _raise_if_incomplete(problems)  # outside: the browser is fine, it stays open
 
 
 def iter_mintos_notes(session, headers: dict, market: str, company_ids: list):
@@ -426,19 +475,28 @@ def iter_swaper_loans(page, group: str):
             return
 
 
-def probe_swaper(config, state: dict, found: dict, known: set) -> None:
+@contextmanager
+def _swaper_browser():
+    """Logged in Swaper page, on the loans screen."""
     from playwright.sync_api import sync_playwright
 
     from monitors import swaper_invest_bot as bot
     from shared.ci_chrome import goto
 
-    problems = []
     with sync_playwright() as p, bot.open_swaper_page(p, bot.STORAGE_STATE_FILE) as page:
-        try:
-            goto(page, bot.LOANS_PAGE_URL)
-            page.wait_for_timeout(5000)
-            if "/login" in page.url:
-                bot.login_and_report(page)
+        goto(page, bot.LOANS_PAGE_URL)
+        page.wait_for_timeout(5000)
+        if "/login" in page.url:
+            bot.login_and_report(page)
+        yield page
+
+
+def probe_swaper(config, state: dict, found: dict, known: set, kept: dict | None = None) -> None:
+    from monitors import swaper_invest_bot as bot
+
+    problems = []
+    try:
+        with _browser(kept, _swaper_browser) as page:
             try:
                 payload = bot.fetch_loans(page, [], page_size=SWAPER_PAGE_SIZE)
             except bot.SwaperSessionExpired:
@@ -462,10 +520,10 @@ def probe_swaper(config, state: dict, found: dict, known: set) -> None:
                 found[name] = total > 0
                 log.info("%s: %d of %d loans read.", name, read, total)
                 _check_complete(problems, name, read, total)
-        except bot.SwaperMaintenanceMode:
-            log.warning("Swaper is in maintenance, market not read.")
-            return False
-        page.context.storage_state(path=str(bot.STORAGE_STATE_FILE))
+            page.context.storage_state(path=str(bot.STORAGE_STATE_FILE))
+    except bot.SwaperMaintenanceMode:
+        log.warning("Swaper is in maintenance, market not read.")
+        return False
     _raise_if_incomplete(problems)
 
 
@@ -698,6 +756,8 @@ PROBES = {
     "peerberry": ("Peerberry", probe_peerberry),
     "swaper": ("Swaper", probe_swaper),
 }
+# Probes reading through a Playwright browser, which a loop keeps open.
+BROWSER_PROBES = {"income", "swaper"}
 # Platforms where a company without loans can look unknown: one invested in is known, and the value is the wait
 # before reporting the others.
 AMBIGUOUS_PLATFORMS = {"Income Marketplace": TRANSIENT_GRACE_SECONDS, "Lendermarket": 0, "Swaper": TRANSIENT_GRACE_SECONDS}
@@ -774,13 +834,47 @@ def run(key: str) -> None:
         ["secondaire"] if config.probe_secondary and platform in SECONDARY_PLATFORMS else []
     )
     watched = [(market, name) for market in markets for name in config.probe_companies]
+    market_state = state.setdefault("market_log", {})
+    kept: dict = {}  # browser kept from one reading to the next
+    if key in BROWSER_PROBES:
+        probe = partial(probe, kept=kept)
     try:
-        record_market(
-            platform, state.setdefault("market_log", {}), lambda: probe(config, state, found, known), watched,
-        )
+        _probe_loop(platform, probe, config, state, market_state, watched, found, known)
     finally:
-        _report_unknown(platform, config.probe_companies, found, known, state.setdefault("unknown_companies", {}))
-        save_state(state_file, state)
+        _close_browser(kept)
+        try:
+            flush_market(platform, market_state)
+        finally:
+            _report_unknown(platform, config.probe_companies, found, known, state.setdefault("unknown_companies", {}))
+            save_state(state_file, state)
+
+
+def _probe_loop(platform: str, probe, config, state: dict, market_state: dict, watched: list, found: dict, known: set) -> None:
+    """Reads the market once, or again and again while "Sonde durée de boucle" lasts. A failed reading fails the
+    run on the first pass; later ones only after MAX_LOOP_ERRORS in a row."""
+    errors, written_at = 0, None
+    for loop_pass in loop_passes(config, probe=True):
+        seen: dict = {}
+        write = written_at is None or time.monotonic() - written_at >= LOOP_WRITE_SECONDS
+        try:
+            read = record_market(
+                platform, market_state, lambda: probe(config, state, seen, known), watched,
+                repeat=loop_pass > 1, write=write,
+            )
+        except Exception:
+            errors += 1
+            if loop_pass == 1 or errors >= MAX_LOOP_ERRORS:
+                raise
+            log.exception("%s: pass %d failed (%d/%d).", platform, loop_pass, errors, MAX_LOOP_ERRORS)
+            continue
+        finally:
+            for name, exists in seen.items():
+                found[name] = found.get(name) or exists  # seen once during the run = it exists
+        errors = 0
+        if write:
+            written_at = time.monotonic()
+        if not read:
+            break  # maintenance
 
 
 if __name__ == "__main__":

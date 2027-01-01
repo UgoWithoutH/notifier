@@ -41,6 +41,7 @@ BLOCK_STRIDE = len(HEADERS)
 FIRST_DATA_ROW = 4
 DEFAULT_HISTORY_DAYS = 90
 UNKNOWN_DURATION = "inconnue"
+LOOP_ENTRY_MINUTES = 10
 # Tranches d'avant celles d'un mois : leurs lignes sont retirées à la prochaine écriture.
 OBSOLETE_TRANCHES = {"0-30 j", "31-60 j", "61-90 j", "3-6 mois", "6-12 mois", "+12 mois"}
 
@@ -93,6 +94,16 @@ def _time_entry(time: str, amount: float | None, terms: list | None = None, avai
     return f"{entry} [{low}]" if low == high else f"{entry} [{low}-{high}]"
 
 
+def _grouped_entry(times: dict, time: str) -> str:
+    """Heure sous laquelle noter une arrivée vue en boucle : la dernière notée si elle a moins de
+    LOOP_ENTRY_MINUTES, pour qu'une boucle ne remplisse pas la cellule "Heures vues"."""
+    def minutes(value: str) -> int:
+        return int(value[:2]) * 60 + int(value[3:])
+
+    last = max(times, default=None)
+    return last if last and minutes(time) - minutes(last) < LOOP_ENTRY_MINUTES else time
+
+
 class MarketLog:
     def __init__(self):
         self._seen: dict = {}
@@ -110,11 +121,13 @@ class MarketLog:
             _months_days(months),
         ])
 
-    def day_rows(self, state: dict, now: datetime, watched=(), complete: bool = True) -> list:
+    def day_rows(self, state: dict, now: datetime, watched=(), complete: bool = True, repeat: bool = False) -> list:
         """Fusionne les prêts enregistrés, vus à `now`, dans `state` (conservé
         d'un run à l'autre, remis à zéro chaque jour sauf les montants du run
         précédent) et retourne les lignes du jour. `watched` : les (marché,
-        société) lus, même sans prêt ; `complete` : False si la lecture a échoué."""
+        société) lus, même sans prêt ; `complete` : False si la lecture a échoué ;
+        `repeat` : passage d'une boucle après le premier, noté dans "Heures
+        vues" seulement pour ce qui est arrivé."""
         today, time = now.date().isoformat(), now.strftime("%H:%M")
         previous = state.get("previous", {})
         if state.get("date") != today or state.get("tranches") != "mois":
@@ -171,15 +184,16 @@ class MarketLog:
             times = seen.setdefault(json.dumps(row_key), {})
             terms = durations.setdefault(json.dumps(row_key), {})
             stocks = available.setdefault(json.dumps(row_key), {})
-            if row_key in added:
+            if row_key in added and (added[row_key] or not repeat):
+                entry = _grouped_entry(times, time) if repeat else time
                 if complete:
-                    stocks[time] = present[row_key]
+                    stocks[entry] = present[row_key]
                 amount = added[row_key]
-                times[time] = times.get(time) if amount is None else (times.get(time) or 0.0) + amount
+                times[entry] = times.get(entry) if amount is None else (times.get(entry) or 0.0) + amount
                 noted = new_terms.get(row_key) or ([] if terms else seen_terms.get(row_key, []))
                 if noted:
-                    noted = [*terms.get(time, []), *noted]
-                    terms[time] = [min(noted), max(noted)]
+                    noted = [*terms.get(entry, []), *noted]
+                    terms[entry] = [min(noted), max(noted)]
             loan, market, tranche, rate, premium = row_key
             hours = ", ".join(
                 _time_entry(t, amount, terms.get(t), stocks.get(t)) for t, amount in sorted(times.items()))
@@ -275,16 +289,28 @@ def _write(platform: str, rows: list) -> None:
     )
 
 
-def record_market(platform: str, state: dict, probe, watched=()) -> None:
+def record_market(platform: str, state: dict, probe, watched=(), repeat: bool = False, write: bool = True) -> bool:
     """Sonde le marché (`probe()`, qui retourne False s'il n'a pas pu être lu)
     puis écrit les volumes du jour si quelque chose a changé, même après une
-    lecture interrompue par une erreur. `watched` : voir `MarketLog.day_rows`."""
+    lecture interrompue par une erreur. `watched`, `repeat` : voir
+    `MarketLog.day_rows`. `write` : False = écriture laissée à un passage
+    suivant ou à `flush_market`. Retourne False si le marché n'a pas pu être lu."""
     seen_at = _now()
+    if state.get("date") != seen_at.date().isoformat():
+        flush_market(platform, state)  # une boucle qui passe minuit : les lignes de la veille d'abord
     complete = False
     try:
         complete = probe() is not False
     finally:
-        rows = market_log.day_rows(state, seen_at, watched, complete)
-        if rows and rows != state.get("written"):
-            _write(platform, rows)
-            state["written"] = rows
+        state["pending"] = market_log.day_rows(state, seen_at, watched, complete, repeat)
+        if write:
+            flush_market(platform, state)
+    return complete
+
+
+def flush_market(platform: str, state: dict) -> None:
+    """Écrit les lignes du jour pas encore écrites."""
+    rows = state.get("pending")
+    if rows and rows != state.get("written"):
+        _write(platform, rows)
+        state["written"] = rows

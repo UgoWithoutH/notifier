@@ -1,6 +1,8 @@
 import json
 import os
+import re
 import unittest
+from datetime import datetime, timedelta
 from unittest import mock
 
 import requests
@@ -15,7 +17,7 @@ from monitors import market_probe as probe
 from monitors import mintos_invest_bot as mintos
 from monitors import swaper_invest_bot as swaper
 from shared import missing_loans, robot_config
-from shared.market_log import duration_tranche
+from shared.market_log import MarketLog, duration_tranche
 
 
 class IncomePagesTest(unittest.TestCase):
@@ -102,6 +104,22 @@ class SwaperSessionTest(unittest.TestCase):
             probe.probe_swaper(mock.Mock(probe_companies=[]), {}, {}, set())
         self.assertEqual([call[0] for call in calls.mock_calls], ["fetch", "forget", "login", "fetch"])
         page.context.storage_state.assert_called_once()
+
+    def test_a_loop_keeps_the_browser_until_a_reading_fails(self):
+        empty = {"totalRecords": 0, "results": []}
+        config, kept = mock.Mock(probe_companies=[]), {}
+        with mock.patch("playwright.sync_api.sync_playwright"), mock.patch("shared.ci_chrome.goto"), \
+                mock.patch.object(swaper, "open_swaper_page") as open_page, \
+                mock.patch.object(swaper, "fetch_loans", side_effect=[empty, empty, RuntimeError("HTTP 500"), empty]):
+            open_page.return_value.__enter__.return_value = mock.MagicMock(url="https://swaper.com/en/loans")
+            for _reading in range(2):
+                probe.probe_swaper(config, {}, {}, set(), kept)
+            self.assertEqual((open_page.call_count, open_page.return_value.__exit__.call_count), (1, 0))
+            with self.assertRaises(RuntimeError):
+                probe.probe_swaper(config, {}, {}, set(), kept)
+            probe.probe_swaper(config, {}, {}, set(), kept)
+            probe._close_browser(kept)
+        self.assertEqual((open_page.call_count, open_page.return_value.__exit__.call_count), (2, 2))
 
 
 class CompletenessTest(unittest.TestCase):
@@ -213,24 +231,54 @@ class UnknownCompanyTest(unittest.TestCase):
             raise probe.IncompleteListing("partial")
 
         config = mock.Mock(probe_minutes=60, probe_primary=True, probe_window=None, probe_companies=["Typo"],
-                           probe_wait_min_minutes=None, probe_wait_max_minutes=None)
+                           probe_wait_min_minutes=None, probe_wait_max_minutes=None, probe_loop_minutes=None)
         with mock.patch.dict(probe.PROBES, {"mintos": ("Mintos", failing_probe)}), \
                 mock.patch.object(probe, "get_platform_config", return_value=config), \
                 mock.patch.object(probe, "ensure_schedule_interval"), \
                 mock.patch.object(probe, "load_state", return_value={}), \
                 mock.patch.object(probe, "save_state"), \
-                mock.patch.object(probe, "record_market", lambda _platform, _state, run, _watched: run()), \
+                mock.patch.object(probe, "record_market", lambda _platform, _state, run, _watched, **_kwargs: run()), \
                 mock.patch.object(probe, "send_unknown_probe_companies_email") as send, \
                 self.assertRaises(probe.IncompleteListing):
             probe.run("mintos")
         send.assert_called_once()
 
 
+class ProbeLoopTest(unittest.TestCase):
+    def test_passes_are_repeated_and_a_later_failure_does_not_fail_the_run(self):
+        answers = [True, probe.IncompleteListing("partial"), False]
+        found = {}
+
+        def fake_probe(_config, _state, seen, _known):
+            answer = answers.pop(0)
+            # A company without loan on a later pass stays known from the first one.
+            seen["Evergreen"] = len(answers) == 2
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        with mock.patch.object(probe, "loop_passes", return_value=[1, 2, 3, 4]), \
+                mock.patch.object(probe, "record_market", lambda _platform, _state, run, _watched, **_kwargs: run()):
+            probe._probe_loop("Mintos", fake_probe, None, {}, {}, [], found, set())
+        self.assertEqual(answers, [])  # False (maintenance) ends the loop before the 4th pass
+        self.assertEqual(found, {"Evergreen": True})
+
+    def test_in_a_loop_the_hours_only_note_arrivals_grouped_by_ten_minutes(self):
+        log, state = MarketLog(), {}
+        now = datetime(2027, 1, 1, 9, 0)
+        for minute, offers, repeat in ((0, ["a"], False), (1, ["a"], True), (3, ["a", "b"], True),
+                                       (15, ["a", "b"], True), (16, ["a", "b", "c"], True)):
+            for offer in offers:
+                log.record("primaire", "Lendivo", offer, 10, 1, 100)
+            rows = log.day_rows(state, now + timedelta(minutes=minute), [("primaire", "Lendivo")], repeat=repeat)
+        self.assertEqual(re.findall(r"\d\d:\d\d \+\d+|\d\d:\d\d", rows[0][7]), ["09:00 +100", "09:16 +100"])
+
+
 class WindowAndWaitTest(unittest.TestCase):
     def _run(self, in_window=True, env=None, low=5, high=10):
         config = mock.Mock(
             probe_minutes=60, probe_primary=True, probe_window=(540, 600), probe_companies=["a"],
-            probe_wait_min_minutes=low, probe_wait_max_minutes=high,
+            probe_wait_min_minutes=low, probe_wait_max_minutes=high, probe_loop_minutes=None,
         )
         with mock.patch.dict(os.environ, {"MINTOS_LOGIN_PASS": "", "MINTOS_PROBE_CRON_JOB_ID": "42", **(env or {})}), \
                 mock.patch.object(probe, "get_platform_config", return_value=config), \
