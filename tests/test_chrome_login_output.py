@@ -43,8 +43,8 @@ class LoginOutputTest(unittest.TestCase):
     def test_error_after_the_login_keeps_the_profile(self):
         self.assertEqual(self._run(page_displayed=True), "login=success")
 
-    def test_blocked_login_empties_the_profile(self):
-        self.assertEqual(self._run(page_displayed=False), "login=failure")
+    def test_blocked_by_cloudflare_keeps_the_saved_profile(self):
+        self.assertEqual(self._run(page_displayed=False), "login=unreachable")
 
 
 class SwaperLoginOutputTest(unittest.TestCase):

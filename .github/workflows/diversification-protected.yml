@@ -316,7 +316,7 @@ jobs:
             twino-diversification-state-
 
       # Same Chrome profile from one run to the next (encrypted, see
-      # scripts/chrome_profile_cache.sh). Emptied after a failed login run.
+      # scripts/chrome_profile_cache.sh). Emptied after a failed login, kept if Cloudflare blocked the page.
       - name: Restore encrypted Chrome profile
         uses: actions/cache/restore@v6
         with:

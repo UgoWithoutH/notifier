@@ -184,6 +184,8 @@ def main() -> None:
 
     if not _wait_for_page(CLOUDFLARE_WAIT_TIMEOUT):
         log.error("Timed out waiting for the Cloudflare check to be passed / the Twino page to appear.")
+        # Blocked before the login page: keep the saved profile, an empty one passes no better.
+        set_login_output("unreachable")
         if IN_CI:
             capture_evidence("twino_challenge.png", port=DEBUG_PORT)
         sys.exit(1)

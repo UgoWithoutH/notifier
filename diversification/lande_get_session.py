@@ -177,6 +177,8 @@ def main() -> None:
 
     if not _wait_for_login_page():
         log.error("Timed out waiting for the Cloudflare check to be passed / the login page to appear.")
+        # Blocked before the login page: keep the saved profile, an empty one passes no better.
+        set_login_output("unreachable")
         if IN_CI:
             capture_evidence("lande_challenge.png", port=DEBUG_PORT)
         sys.exit(1)

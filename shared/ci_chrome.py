@@ -44,7 +44,7 @@ EVIDENCE_DIR = Path(__file__).resolve().parent.parent / "diversification"
 
 def set_login_output(outcome: str) -> None:
     """Tells the workflow that Chrome was used and how the login ended: it then saves the Chrome profile ("success"),
-    empties it ("failure") or keeps the saved one ("unreachable": the site was never loaded)."""
+    empties it ("failure") or keeps the saved one ("unreachable": the login page was never reached)."""
     path = os.environ.get("GITHUB_OUTPUT")
     if path:
         with open(path, "a", encoding="utf-8") as output:

@@ -250,12 +250,13 @@ jobs:
 
       # Cloudflare's check does not pass from plain runner IPs. The tunnel is only installed here:
       # monitors/lendermarket_browser_login.py brings it up for the login alone (Proton Free: one connection at a time).
+      # Its own server, not Twino and Lande's: its repeated logins must not affect that IP's reputation.
       - name: Install the Proton VPN tunnel (login of an expired session)
         env:
-          WG_CONFIG: ${{ secrets.PROTON_WG_CONFIG }}
+          WG_CONFIG: ${{ secrets.LENDERMARKET_PROTON_WG_CONFIG }}
         run: |
           if [[ -z "$WG_CONFIG" ]]; then
-            echo "::warning::The PROTON_WG_CONFIG secret is missing, the login will use the runner's IP."
+            echo "::warning::The LENDERMARKET_PROTON_WG_CONFIG secret is missing, the login will use the runner's IP."
             exit 0
           fi
           dpkg -s wireguard-tools >/dev/null 2>&1 || (sudo apt-get update || true; sudo apt-get install -y wireguard-tools)

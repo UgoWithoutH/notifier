@@ -34,7 +34,7 @@ case "$action" in
     ;;
   save)
     if [[ "${LOGIN_OUTCOME:-}" == "unreachable" ]]; then
-      echo "The site could not be reached: the saved Chrome profile is kept as it is."
+      echo "The login page was never reached: the saved Chrome profile is kept as it is."
       exit 0
     fi
     if [[ "${LOGIN_OUTCOME:-}" != "success" ]]; then
