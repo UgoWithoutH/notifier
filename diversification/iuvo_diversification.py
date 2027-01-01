@@ -4,9 +4,11 @@ fetcher.
 The data is read with plain `requests`; only the login goes through the real
 Chrome (persistent profile), because since 2027-01-01 the server asks for a
 reCAPTCHA v2 ("FO303 Invalid captcha!" on a plain HTTP login, also from a
-residential IP). On a GitHub runner the script ticks its box (xdotool, under
+residential IP). On a GitHub runner (the "iuvo" job of
+diversification-protected.yml: Cloudflare WARP IP and Chrome profile kept
+between runs, as for Mintos) the script ticks its box (xdotool, under
 xvfb-run), locally the user does. An image puzzle is never solved by the
-script: such a run has to be done locally (run_manual_platform.ps1).
+script: the run fails.
 
 Underlying architecture: legacy "TeleBid/TB p2p" white-label engine (the
 same backend engine also runs Swaper - see swaper_diversification.py -
@@ -206,8 +208,10 @@ from shared.login_guard import exit_if_login_failed, tracked_login
 from playwright.sync_api import Error as PlaywrightError
 
 from monitors.lendermarket_browser_login import _viewport_origin
-from shared.browser_stealth import human_pause, human_type
-from shared.ci_chrome import IN_CI, capture_evidence, click_screen, goto, real_chrome, sync_playwright
+from shared.browser_stealth import human_mouse_wander, human_pause, human_type
+from shared.ci_chrome import (
+    IN_CI, capture_evidence, click_screen, goto, is_network_error, real_chrome, set_login_output, sync_playwright,
+)
 from shared.session_cache import save_session_state
 
 ORIGINATORS_PAGE_URL = "https://iuvo-group.com/en/originators/"
@@ -305,7 +309,8 @@ XIRR_CASHFLOWS_STATE_FILE = Path(__file__).parent / "iuvo_xirr_cashflows_state.j
 XIRR_CASHFLOWS_STATE_DEFAULT = {"monthly_summaries": {}, "last_fetched_month": None}
 # One statement query per calendar day (real deposit dates, true daily balances) - see shared/daily_balances.py.
 DAILY_STATE_FILE = Path(__file__).parent / "iuvo_daily_state.json"
-CHROME_PROFILE_DIR = os.path.join(os.path.expanduser("~"), ".iuvo_chrome_profile")
+# Name expected by scripts/chrome_profile_cache.sh.
+CHROME_PROFILE_DIR = os.path.join(os.path.expanduser("~"), ".iuvo_get_session_chrome_profile")
 CHROME_DEBUG_PORT = 9337
 LOGIN_WAIT_SECONDS = 30
 CAPTCHA_WAIT_SECONDS = 300  # time left to the user to tick the reCAPTCHA
@@ -390,6 +395,9 @@ def _submit_login_form(page, context) -> str:
             clicked = _tick_captcha_box(page, origin)
         page.wait_for_timeout(500)
     if not token:
+        # Emptied first: the screenshot is uploaded by the workflow.
+        page.fill("#p2p_login_form_login", "")
+        page.fill("#p2p_login_form_password", "")
         capture_evidence("iuvo_login_challenge.png", page=page)
         raise RuntimeError(f"Iuvo login failed: {page.locator('#p2p_login_form_err').inner_text().strip() or 'no session token'}")
     return token
@@ -401,9 +409,15 @@ def login(session: requests.Session) -> str:
     login), ticked by the script on a runner and by the user locally. Returns the `session_token` ("p2") that must be passed on every subsequent
     API call."""
     log.info("Logging in to Iuvo as %s...", IUVO_EMAIL)
+    set_login_output("failure")
     with sync_playwright() as p, real_chrome(p, CHROME_PROFILE_DIR, CHROME_DEBUG_PORT) as context:
         page = context.new_page()
-        goto(page, LOGIN_PAGE_URL)
+        try:
+            goto(page, LOGIN_PAGE_URL)
+        except PlaywrightError as exc:
+            if is_network_error(exc):
+                set_login_output("unreachable")
+            raise
         # Forget the previous login kept by the profile. The page's own failure counter must be reset too: from 3 on,
         # its script silently ignores "Login" until the reCAPTCHA, which it does not show on load, is ticked.
         page.evaluate("() => { localStorage.removeItem('session'); localStorage.setItem('invalid_login_attempts', 0); }")
@@ -414,7 +428,9 @@ def login(session: requests.Session) -> str:
             page.get_by_role("button", name="Use necessary cookies only").click(timeout=5_000)
         except Exception:
             log.info("No cookie banner to close.")
+        human_mouse_wander(page)
         session_token = _submit_login_form(page, context)
+        set_login_output("success")
         session.headers["User-Agent"] = page.evaluate("navigator.userAgent")
 
     log.info("Logged in successfully.")

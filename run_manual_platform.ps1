@@ -1,8 +1,8 @@
 <#
 Runs the manual-login helpers for Mintos, Lande, Twino and Iuvo, one
-after the other. The first three also run in the "Diversification Reports (anti-bot)"
+after the other. They also run in the "Diversification Reports (anti-bot)"
 workflow; use this script for a local run or if a platform fails there.
-Iuvo's reCAPTCHA has to be ticked by hand here (its own GitHub job ticks it).
+Iuvo's reCAPTCHA has to be ticked by hand here (the workflow ticks it).
 They open a real browser window and may need you to solve a
 CAPTCHA/Turnstile challenge by hand - just follow the on-screen prompts.
 Each platform still runs even if another one fails.

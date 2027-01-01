@@ -15,12 +15,7 @@ on:
       # (which never sets inputs, only relying on defaults) keeps running every
       # platform. Set a platform's default to false to disable it for both
       # manual and cron runs (its job and its *_retry job are then skipped).
-      # Swaper, Twino, Lande and Mintos are in diversification-protected.yml.
-      run_iuvo:
-        description: "Iuvo"
-        type: boolean
-        required: false
-        default: false
+      # Swaper, Twino, Lande, Mintos and Iuvo are in diversification-protected.yml.
       run_afranga:
         description: "Afranga"
         type: boolean
@@ -87,88 +82,8 @@ permissions:
 # fails if every attempt failed. *_retry2 reuses the steps of *_retry through a
 # YAML anchor (the github.job context keeps their cache keys and artifacts apart).
 jobs:
-  iuvo:
-    if: ${{ inputs.run_iuvo }}
-    runs-on: ubuntu-22.04
-    concurrency:
-      group: iuvo-diversification
-      cancel-in-progress: false
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: requirements.txt
-
-      - name: Install Python dependencies
-        run: pip install -r requirements.txt
-
-      # The data is read in pure HTTP, but the login goes through the runner's
-      # preinstalled Chrome and asks for a reCAPTCHA, whose box the script
-      # ticks with xdotool (see diversification/iuvo_diversification.py). An
-      # image puzzle is not solved: the run then fails with a screenshot, run
-      # Iuvo locally (run_manual_platform.ps1). Session state
-      # (cookies + the "p2" session_token) is persisted across runs
-      # alongside the XIRR cashflow cache below - avoids a real login for
-      # every month of a backfill, only logging in again once the
-      # persisted session stops working.
-      - name: Install Xvfb (virtual display for a non-headless Chrome) and xdotool
-        run: dpkg -s xvfb xdotool >/dev/null 2>&1 || (sudo apt-get update || true; sudo apt-get install -y xvfb xdotool)
-
-      - name: Restore persisted state (session + XIRR cashflow cache)
-        uses: actions/cache/restore@v6
-        with:
-          path: |
-            diversification/iuvo_diversification_session_state.json
-            diversification/iuvo_xirr_cashflows_state.json
-            diversification/iuvo_daily_state.json
-            diversification/iuvo_duration_status_state.json
-            diversification/iuvo_rate_history_state.json
-          key: iuvo-diversification-state-${{ github.run_id }}
-          restore-keys: |
-            iuvo-diversification-state-
-
-      - name: Run Iuvo diversification report
-        env:
-          IUVO_EMAIL: ${{ secrets.IUVO_EMAIL }}
-          IUVO_PASSWORD: ${{ secrets.IUVO_PASSWORD }}
-          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
-          GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
-          SMTP_HOST: ${{ secrets.SMTP_HOST }}
-          SMTP_PORT: ${{ secrets.SMTP_PORT }}
-          SMTP_USER: ${{ secrets.SMTP_USER }}
-          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
-          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
-          EMAIL_TO: ${{ secrets.EMAIL_TO }}
-        run: xvfb-run -a --server-args="-screen 0 1920x1080x24" bash scripts/run_diversification_for_month_range.sh diversification.iuvo_diversification "${{ github.event.inputs.start_month }}" "${{ github.event.inputs.end_month }}"
-
-      - name: Upload login screenshot
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: iuvo-challenge
-          path: diversification/iuvo_login_challenge.png
-          if-no-files-found: ignore
-
-      - name: Save persisted state (session + XIRR cashflow cache) for the next run
-        if: always()
-        uses: actions/cache/save@v6
-        with:
-          path: |
-            diversification/iuvo_diversification_session_state.json
-            diversification/iuvo_xirr_cashflows_state.json
-            diversification/iuvo_daily_state.json
-            diversification/iuvo_duration_status_state.json
-            diversification/iuvo_rate_history_state.json
-          key: iuvo-diversification-state-${{ github.run_id }}
-
   afranga:
-    needs: iuvo
-    if: ${{ always() && inputs.run_afranga }}
+    if: ${{ inputs.run_afranga }}
     runs-on: ubuntu-22.04
     concurrency:
       group: afranga-diversification
