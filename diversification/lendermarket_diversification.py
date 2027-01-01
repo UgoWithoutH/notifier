@@ -532,13 +532,19 @@ def fetch_statement_summary(session: requests.Session, investor_id: str, start_d
             return 0.0
 
     interest_received = _amount("investorReceivedInterestsAmount") + _amount("investorReceivedDelayedInterestsAmount")
-    unknown_amounts = {}
-    for key in data:
-        if key.endswith("Amount") and key not in _HANDLED_SUMMARY_KEYS and abs(_amount(key)) >= 0.005:
-            unknown_amounts[key] = f"{data.get(key)} EUR sur {start_str} -> {end_str} - ignoré dans XIRR/rendement"
-    report_unknown_flow_types("Lendermarket", unknown_amounts)
     bonuses = _amount("investorBonusesAmount")
     fees = _amount("investorFeeAmount")
+    # "investorProfitsReceivedAmount" is a subtotal of the above (2026-12: 61.09 = 51.86 + 9.23 delayed), not a flow of
+    # its own: only reported if it stops adding up. Whether it counts the bonuses has not been seen yet.
+    profits = _amount("investorProfitsReceivedAmount")
+    handled_keys = set(_HANDLED_SUMMARY_KEYS)
+    if any(abs(profits - total) < 0.005 for total in (interest_received, interest_received + bonuses)):
+        handled_keys.add("investorProfitsReceivedAmount")
+    unknown_amounts = {}
+    for key in data:
+        if key.endswith("Amount") and key not in handled_keys and abs(_amount(key)) >= 0.005:
+            unknown_amounts[key] = f"{data.get(key)} EUR sur {start_str} -> {end_str} - ignoré dans XIRR/rendement"
+    report_unknown_flow_types("Lendermarket", unknown_amounts)
     opening_balance = _amount("openingBalance")
     closing_balance = _amount("closingBalance")
     deposits = _amount("investorDepositsAmount")
