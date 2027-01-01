@@ -4,11 +4,11 @@ fetcher.
 The data is read with plain `requests`; only the login goes through the real
 Chrome (persistent profile), because since 2027-01-01 the server asks for a
 reCAPTCHA v2 ("FO303 Invalid captcha!" on a plain HTTP login, also from a
-residential IP). On a GitHub runner (the "iuvo" job of
+residential IP). On a GitHub runner (the "iuvo" jobs of
 diversification-protected.yml: Cloudflare WARP IP and Chrome profile kept
 between runs, as for Mintos) the script ticks its box (xdotool, under
 xvfb-run), locally the user does. An image puzzle is never solved by the
-script: the run fails.
+script: the attempt fails and another one is made on a fresh runner.
 
 Underlying architecture: legacy "TeleBid/TB p2p" white-label engine (the
 same backend engine also runs Swaper - see swaper_diversification.py -

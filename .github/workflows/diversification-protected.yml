@@ -799,15 +799,19 @@ jobs:
     steps: *mintos_retry_steps
 
   # Iuvo: reCAPTCHA v2 on the login form. The script ticks its box (xdotool); an
-  # image puzzle is never solved: the run fails with a screenshot.
+  # image puzzle is never solved: the attempt fails with a screenshot and
+  # iuvo_retry then iuvo_retry2 try again on a fresh runner/WARP IP.
   iuvo:
     needs: mintos_retry2
     if: ${{ always() && inputs.run_iuvo }}
     runs-on: ubuntu-22.04
+    continue-on-error: true
     concurrency:
       group: iuvo-diversification
       cancel-in-progress: false
-    steps:
+    outputs:
+      ok: ${{ steps.report.outcome == 'success' }}
+    steps: &iuvo_steps
       - name: Checkout repository
         uses: actions/checkout@v7
 
@@ -834,7 +838,7 @@ jobs:
             diversification/iuvo_daily_state.json
             diversification/iuvo_duration_status_state.json
             diversification/iuvo_rate_history_state.json
-          key: iuvo-diversification-state-${{ github.run_id }}
+          key: iuvo-diversification-state-${{ github.job }}-${{ github.run_id }}
           restore-keys: |
             iuvo-diversification-state-
 
@@ -843,7 +847,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: chrome-profile-iuvo.tar.gz.gpg
-          key: chrome-profile-iuvo-${{ github.run_id }}-${{ github.run_attempt }}
+          key: chrome-profile-iuvo-${{ github.run_id }}-${{ github.job }}-${{ github.run_attempt }}
           restore-keys: |
             chrome-profile-iuvo-
 
@@ -871,7 +875,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: iuvo-challenge
+          name: iuvo-challenge-${{ github.job }}
           path: diversification/iuvo_login_challenge.png
           if-no-files-found: ignore
 
@@ -888,7 +892,7 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: chrome-profile-iuvo.tar.gz.gpg
-          key: chrome-profile-iuvo-${{ github.run_id }}-${{ github.run_attempt }}
+          key: chrome-profile-iuvo-${{ github.run_id }}-${{ github.job }}-${{ github.run_attempt }}
 
       - name: Save persisted state (session + XIRR cashflow cache) for the next run
         if: always()
@@ -900,5 +904,26 @@ jobs:
             diversification/iuvo_daily_state.json
             diversification/iuvo_duration_status_state.json
             diversification/iuvo_rate_history_state.json
-          key: iuvo-diversification-state-${{ github.run_id }}
+          key: iuvo-diversification-state-${{ github.job }}-${{ github.run_id }}
+
+  iuvo_retry:
+    needs: iuvo
+    if: ${{ !cancelled() && inputs.run_iuvo && needs.iuvo.outputs.ok != 'true' }}
+    runs-on: ubuntu-22.04
+    continue-on-error: true
+    concurrency:
+      group: iuvo-diversification
+      cancel-in-progress: false
+    outputs:
+      ok: ${{ steps.report.outcome == 'success' }}
+    steps: *iuvo_steps
+
+  iuvo_retry2:
+    needs: [iuvo, iuvo_retry]
+    if: ${{ !cancelled() && inputs.run_iuvo && needs.iuvo.outputs.ok != 'true' && needs.iuvo_retry.outputs.ok != 'true' }}
+    runs-on: ubuntu-22.04
+    concurrency:
+      group: iuvo-diversification
+      cancel-in-progress: false
+    steps: *iuvo_steps
 
