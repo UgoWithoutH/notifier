@@ -149,6 +149,8 @@ MAX_PASSES = 3
 LISTING_PAGE_SIZE = 300
 MAX_LISTING_PAGES = 30
 SECONDARY_MAX_PAGES = 100
+LISTING_RETRY_STATUSES = (502, 503, 504)
+LISTING_RETRY_DELAYS = (2, 5)
 # Minimum per note series on the secondary market (GET currencies, 2026-12-27): no smaller rest is left on a share.
 SECONDARY_MIN_LEFT = 1.0
 MAX_SITE_CODE_CHARS = 300_000
@@ -410,16 +412,30 @@ def listing_body(company_ids: list, page: int) -> dict:
     }
 
 
+def _post_listing(session: requests.Session, url: str, headers: dict, company_ids: list, page: int,
+                  timeout: int) -> requests.Response:
+    """One listing page. It only reads, so a passing gateway error is retried."""
+    body = listing_body(company_ids, page)
+    for delay in LISTING_RETRY_DELAYS:
+        r = session.post(url, json=body, headers=headers, timeout=timeout)
+        if r.status_code not in LISTING_RETRY_STATUSES:
+            return r
+        log.warning("Mintos listing returned HTTP %s (page %d), retrying in %ds.", r.status_code, page, delay)
+        time.sleep(delay)
+    return session.post(url, json=body, headers=headers, timeout=timeout)
+
+
 def fetch_primary_notes(session: requests.Session, headers: dict, company_ids: list,
                         max_pages: int = MAX_LISTING_PAGES) -> list | None:
     """Primary-market loan Notes of the given lending companies (all pages,
     best rate first). None if the listing could not be read completely."""
     notes: dict = {}
     for page in range(1, max_pages + 1):
-        r = session.post(PRIMARY_URL, json=listing_body(company_ids, page), headers=headers, timeout=30)
+        r = _post_listing(session, PRIMARY_URL, headers, company_ids, page, timeout=30)
         _check_authenticated(r)
         if not r.ok:
             log.error("Mintos primary listing returned HTTP %s (page %d).", r.status_code, page)
+            _log_http("listing_http_error", r, url=PRIMARY_URL, page=page)
             return None
         data = r.json() or {}
         # By ISIN: a note listed while reading shifts the pages, and a note counted twice takes budget twice.
@@ -436,10 +452,11 @@ def fetch_secondary_shares(session: requests.Session, headers: dict, company_ids
     listing could not be read."""
     shares: dict = {}
     for page in range(1, SECONDARY_MAX_PAGES + 1):
-        r = session.post(SECONDARY_URL, json=listing_body(company_ids, page), headers=headers, timeout=60)
+        r = _post_listing(session, SECONDARY_URL, headers, company_ids, page, timeout=60)
         _check_authenticated(r)
         if not r.ok:
             log.error("Mintos secondary listing returned HTTP %s (page %d).", r.status_code, page)
+            _log_http("listing_http_error", r, url=SECONDARY_URL, page=page)
             return None
         data = r.json() or {}
         for share in data.get("items") or []:

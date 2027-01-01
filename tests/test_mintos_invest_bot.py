@@ -188,6 +188,30 @@ class PrimaryListingTest(unittest.TestCase):
         self.assertEqual([n["isin"] for n in notes], ["C", "A", "B"])
 
 
+class ListingRetryTest(unittest.TestCase):
+    def _fetch(self, *statuses):
+        responses = []
+        for status in statuses:
+            response = FakeResponse({"items": [share()]}, ok=status == 200)
+            response.status_code = status
+            responses.append(response)
+        session = mock.Mock(post=mock.Mock(side_effect=responses))
+        with mock.patch.object(bot, "_check_authenticated"), mock.patch.object(bot.time, "sleep"), \
+                mock.patch.object(bot, "_log_invest_diagnostics") as log:
+            shares = bot.fetch_secondary_shares(session, {}, [130])
+        return shares, session.post.call_count, log
+
+    def test_a_passing_gateway_error_is_retried(self):
+        shares, calls, log = self._fetch(502, 200)
+        self.assertEqual(([s["shareId"] for s in shares], calls), (["s1"], 2))
+        log.assert_not_called()
+
+    def test_a_lasting_error_gives_up_and_records_its_status(self):
+        shares, calls, log = self._fetch(502, 503, 504)
+        self.assertEqual((shares, calls), (None, 3))
+        self.assertEqual(log.call_args.kwargs["status"], 504)
+
+
 class ShareRulesTest(unittest.TestCase):
     RULES = dict(secondary_active=True, min_rate=12, max_months=3, max_premium=1)
 
