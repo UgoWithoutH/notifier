@@ -379,7 +379,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: twino-challenge
-          path: diversification/twino_challenge.png
+          path: |
+            diversification/twino_challenge.png
+            diversification/twino_click_*.png
           if-no-files-found: ignore
 
       - name: Encrypt Chrome profile
@@ -506,7 +508,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: lande-challenge
-          path: diversification/lande_challenge.png
+          path: |
+            diversification/lande_challenge.png
+            diversification/lande_click_*.png
           if-no-files-found: ignore
 
       - name: Encrypt Chrome profile

@@ -47,6 +47,23 @@ class LoginOutputTest(unittest.TestCase):
         self.assertEqual(self._run(page_displayed=False), "login=unreachable")
 
 
+class ChallengeScreenTest(unittest.TestCase):
+    """The click screenshots are uploaded to a public repository: none may show a page past the challenge."""
+
+    def _kept(self, on_challenge: list) -> bool:
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.object(ci_chrome, "EVIDENCE_DIR", Path(folder)), \
+                mock.patch.object(ci_chrome.shutil, "which", return_value="import"), \
+                mock.patch.object(ci_chrome.subprocess, "run", side_effect=lambda cmd, **_: Path(cmd[-1]).touch()):
+            ci_chrome.capture_challenge_screen("x.png", mock.Mock(side_effect=on_challenge))
+            return (Path(folder) / "x.png").exists()
+
+    def test_kept_only_while_the_challenge_stays_on_screen(self):
+        self.assertTrue(self._kept([True, True]))
+        self.assertFalse(self._kept([True, False]))
+        self.assertFalse(self._kept([False]))
+
+
 class SwaperLoginOutputTest(unittest.TestCase):
     def _written(self, login_error=None) -> str:
         with tempfile.TemporaryDirectory() as folder:

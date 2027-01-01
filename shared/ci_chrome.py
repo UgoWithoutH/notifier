@@ -184,10 +184,27 @@ def click_screen(x: int, y: int) -> None:
     subprocess.run(["xdotool", "mouseup", "1"], check=False)
 
 
-def click_checkbox_candidates(is_displayed) -> None:
+def on_challenge_page(port: int, domain: str) -> bool:
+    tabs = site_tabs(port, domain)
+    return bool(tabs) and tabs[0].get("title", "").lower().startswith(CHALLENGE_TITLES)
+
+
+def capture_challenge_screen(name: str, on_challenge) -> None:
+    """Screenshot of the virtual display (diversification/<name>), without attaching to Chrome. Kept only if the
+    challenge is shown both before and after it: the artifacts are public and later pages show account data."""
+    if not shutil.which("import") or not on_challenge():
+        return
+    path = EVIDENCE_DIR / name
+    subprocess.run(["import", "-window", "root", str(path)], check=False)
+    if not on_challenge():
+        path.unlink(missing_ok=True)
+
+
+def click_checkbox_candidates(is_displayed, after_click=None) -> None:
     """Chrome runs on a virtual display without window manager, so the height of its toolbar (the offset between the
     screen and the page's viewport) is unknown: a click is tried on a few candidate offsets. On the blank challenge page
-    the wrong ones are harmless. Stops as soon as `is_displayed()` is true."""
+    the wrong ones are harmless. Stops as soon as `is_displayed()` is true. `after_click(x, y)` is called while the
+    widget is still reacting to the click."""
     if not shutil.which("xdotool"):
         log.warning("xdotool not installed - cannot click the Cloudflare checkbox.")
         return
@@ -197,6 +214,9 @@ def click_checkbox_candidates(is_displayed) -> None:
         x = CHECKBOX_VIEWPORT_POS[0] + random.randint(-6, 6)
         y = CHECKBOX_VIEWPORT_POS[1] + toolbar_offset + random.randint(-4, 4)
         click_screen(x, y)
+        if after_click:
+            time.sleep(0.7)
+            after_click(x, y)
         human_pause(1.5, 2.2)
     log.info("Clicked the Cloudflare checkbox candidates.")
 
@@ -219,7 +239,10 @@ def wait_for_site_page(port: int, domain: str, timeout: float, label: str, extra
                 return True
         if IN_CI and clicks < 3 and time.time() - start > 15 + 25 * clicks:
             clicks += 1
-            click_checkbox_candidates(displayed)
+            # The clicked position is in the file name: the screenshot does not show the pointer.
+            click_checkbox_candidates(displayed, lambda x, y: capture_challenge_screen(
+                f"{label.lower()}_click_{clicks}_x{x}_y{y}.png", lambda: on_challenge_page(port, domain),
+            ))
         time.sleep(0.5)
     log.error("Tabs seen when giving up: %r", [(t.get("title"), t.get("url")) for t in site_tabs(port, domain)])
     return False
