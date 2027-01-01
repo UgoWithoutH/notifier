@@ -263,6 +263,15 @@ class ProbeLoopTest(unittest.TestCase):
         self.assertEqual(answers, [])  # False (maintenance) ends the loop before the 4th pass
         self.assertEqual(found, {"Evergreen": True})
 
+    def test_a_loop_waits_for_the_end_of_a_maintenance(self):
+        answers = [False, True]
+        with mock.patch.object(probe, "loop_passes", return_value=[1, 2]), \
+                mock.patch.object(probe.time, "sleep") as sleep, \
+                mock.patch.object(probe, "record_market", lambda _platform, _state, run, _watched, **_kwargs: run()):
+            probe._probe_loop("Swaper", lambda *_args: answers.pop(0), mock.Mock(probe_loop=True), {}, {}, [], {}, set())
+        self.assertEqual(answers, [])
+        sleep.assert_called_once_with(probe.MAINTENANCE_WAIT_SECONDS)
+
     def test_in_a_loop_the_hours_only_note_arrivals_grouped_by_ten_minutes(self):
         log, state = MarketLog(), {}
         now = datetime(2027, 1, 1, 9, 0)
@@ -277,7 +286,7 @@ class ProbeLoopTest(unittest.TestCase):
 class WindowAndWaitTest(unittest.TestCase):
     def _run(self, in_window=True, env=None, low=5, high=10):
         config = mock.Mock(
-            probe_minutes=60, probe_primary=True, probe_window=(540, 600), probe_companies=["a"],
+            probe_schedule_minutes=60, probe_primary=True, probe_window=(540, 600), probe_companies=["a"],
             probe_wait_min_minutes=low, probe_wait_max_minutes=high, probe_loop=False,
         )
         with mock.patch.dict(os.environ, {"MINTOS_LOGIN_PASS": "", "MINTOS_PROBE_CRON_JOB_ID": "42", **(env or {})}), \

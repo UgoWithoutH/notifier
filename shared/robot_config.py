@@ -67,8 +67,8 @@ suivante) :
   de la plage.
 - Sonde boucle / Sonde pause de boucle (colonnes facultatives, ligne de la
   PLATEFORME, mêmes formats que "Boucle" / "Pause de boucle") : la sonde relit
-  le marché en boucle tant que sa plage horaire est ouverte. Vide = une seule
-  lecture.
+  le marché en boucle tant que sa plage horaire est ouverte ; la fréquence de la
+  sonde n'est alors pas nécessaire. Vide = une seule lecture.
 - Temps attente avant démarrage borne inférieure / supérieure (colonnes
   facultatives, ligne de la PLATEFORME, même format) : le robot attend une
   durée aléatoire (jitter) entre ces deux bornes avant de démarrer (0min =
@@ -77,9 +77,10 @@ suivante) :
 - Boucle (colonne facultative, ligne de la PLATEFORME) : "x" = pendant un run,
   le robot relit le marché et achète en boucle, tant que le solde le permet et
   que sa plage horaire est ouverte (sans plage : toute la journée). La plage
-  donne la durée ; un run s'arrête seulement avant la limite de 6h d'un job
-  GitHub, et le déclenchement suivant du cron prend le relais. Vide = un seul
-  passage.
+  donne la durée et les temps de planification ne servent pas : le cron lance
+  la boucle une fois au début de la plage (8h sans plage), et
+  shared/loop_relaunch.py la relance si le run échoue ou atteint la limite de
+  temps d'un job GitHub. Vide = un seul passage.
 - Pause de boucle (colonne facultative, ligne de la PLATEFORME, en secondes,
   ex. "0,2" ou "10") : attente entre deux passages de la boucle. Vide = 5 s.
 - Garder non investi (colonne facultative, ligne de la PLATEFORME, en €) :
@@ -104,6 +105,7 @@ suivante) :
 """
 
 import logging
+import os
 import re
 import time
 import unicodedata
@@ -134,6 +136,9 @@ DAYS_PER_MONTH = 30.4375
 # wait included), which leaves time for the job's setup and for saving the state.
 RUN_LIMIT_MINUTES = 345
 DEFAULT_LOOP_PAUSE_SECONDS = 5.0
+# With "Boucle" the sheet's frequency is not used: the cron job launches the loop once a day, at the start of the
+# time window (8:00 without one), and shared/loop_relaunch.py relaunches it if it stops early.
+LOOP_CRON_MINUTES = 1440
 _RUN_STARTED = time.monotonic()
 
 # Lignes qui ouvrent un nouveau bloc (autres plateformes/sections) et donc
@@ -183,6 +188,8 @@ _OPTIONAL_COLUMN_PREFIXES = {
     "probe_end": "sonde plage horaire fin",
     "probe_loop": "sonde boucle",
     "probe_loop_pause": "sonde pause de boucle",
+    "robot_off": "robot desactive",
+    "probe_off": "sonde desactivee",
 }
 
 
@@ -404,6 +411,13 @@ class PlatformConfig:
     probe_window: tuple | None = None
     probe_loop: bool = False
     probe_loop_pause_seconds: float | None = None
+    robot_off: bool = False
+    probe_off: bool = False
+
+    @property
+    def probe_schedule_minutes(self) -> int | None:
+        """Intervalle du cron de la sonde : sa fréquence, ou un lancement par jour en boucle (None = pas de sonde)."""
+        return LOOP_CRON_MINUTES if self.probe_loop else self.probe_minutes
 
     def country_cap_label(self) -> str | None:
         return format_cap(self.country_max_pct, self.country_max_amount)
@@ -437,7 +451,9 @@ class PlatformConfig:
     def schedule_minutes(self, sufficient: bool) -> int:
         """Intervalle (minutes) entre deux exécutions du robot selon que le
         solde est suffisant ou non ; la cellule doit être renseignée
-        (RuntimeError sinon)."""
+        (RuntimeError sinon). Avec "Boucle" : un lancement par jour."""
+        if self.loop:
+            return LOOP_CRON_MINUTES
         value = self.schedule_sufficient_minutes if sufficient else self.schedule_insufficient_minutes
         if value is None:
             raise RuntimeError(
@@ -546,7 +562,7 @@ def get_platform_config(platform: str) -> PlatformConfig:
     for key in ("probe_primary", "probe_secondary"):
         setattr(config, key, key not in columns or cell(grid[platform_idx], key).lower() == "x")
     config.probe_companies = _split_names(cell(grid[platform_idx], "probe_companies"))
-    for key in ("loop", "probe_loop"):
+    for key in ("loop", "probe_loop", "robot_off", "probe_off"):
         setattr(config, key, cell(grid[platform_idx], key).lower() == "x")
 
     keep_raw = cell(grid[platform_idx], "keep_uninvested")
@@ -664,7 +680,8 @@ def begin_run(platform: str, cron_job_id, state_file: Path) -> tuple:
 def loop_passes(config: "PlatformConfig | None", sleep=time.sleep, clock=time.monotonic, probe: bool = False):
     """Numéros des passages d'un run : 1, puis, avec "Boucle", 2, 3... tant que la plage horaire est ouverte
     (sans plage : jusqu'à la limite du job GitHub), avec "Pause de boucle" entre deux. `probe` : réglages
-    "Sonde ..." au lieu de ceux du robot. L'appelant sort dès qu'il n'y a plus rien à faire."""
+    "Sonde ..." au lieu de ceux du robot. L'appelant sort dès qu'il n'y a plus rien à faire. Arrêtée par la
+    limite du job, la boucle pose LOOP_TIME_LIMIT pour l'étape de relance (shared/loop_relaunch.py)."""
     deadline = clock() + RUN_LIMIT_MINUTES * 60 - (time.monotonic() - _RUN_STARTED)
     yield 1
     if config is None:
@@ -683,6 +700,9 @@ def loop_passes(config: "PlatformConfig | None", sleep=time.sleep, clock=time.mo
             return
         number += 1
         yield number
+    if in_run_window(window) and os.environ.get("GITHUB_ENV"):
+        with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+            env_file.write("LOOP_TIME_LIMIT=1\n")
 
 
 def is_platform_disabled(platform: str) -> bool:

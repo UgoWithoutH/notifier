@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  actions: write  # relaunch of a loop
 
 concurrency:
   group: mintos-market-probe
@@ -176,6 +177,17 @@ jobs:
         with:
           path: monitors/mintos_probe_state.json
           key: mintos-market-probe-${{ github.run_id }}-${{ github.job }}-${{ github.run_attempt }}
+
+      # The loop is launched once at the start of its time window: relaunched here if this run stopped early.
+      # A failed first attempt is already retried by the next job.
+      - name: Relaunch the loop
+        if: ${{ !cancelled() }}
+        run: python -m shared.loop_relaunch Mintos --probe
+        env:
+          LOOP_FAILED: ${{ job.status == 'failure' && github.job == 'probe_retry2' }}
+          GH_TOKEN: ${{ github.token }}
+          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+          GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
 
   probe_retry:
     needs: probe

@@ -721,6 +721,7 @@ def invest_notes(session: requests.Session, balance: float, config: PlatformConf
                 raise
             # Returned, not raised: the purchases of the earlier passes must still be reported.
             stats["problems"].append(str(exc))
+            stats["loop_failed"] = True
             _log_invest_diagnostics("run_error", error=str(exc), traceback=traceback.format_exc())
             log.exception("Unexpected error during the Mintos auto-invest loop.")
             break
@@ -995,6 +996,7 @@ def run() -> None:
         if not MORE_ATTEMPTS:
             _alert_once(state, str(exc), run_started_at=run_started_at)
 
+    invest_failed = False
     if session is None or balance is None:
         log.info("Skipping auto-invest: no authenticated session/balance available this run.")
     elif balance < MIN_INVESTMENT_AMOUNT:
@@ -1025,9 +1027,11 @@ def run() -> None:
                 stats = invest_notes(session, balance, config, geo_snapshot, state)
             except Exception as exc:
                 invest_error = str(exc)
+                invest_failed = True
                 stats = {"balance_after": balance, "invest_attempts": 0, "invested": [], "failures": 0}
                 _log_invest_diagnostics("run_error", error=invest_error, traceback=traceback.format_exc())
                 log.exception("Unexpected error during the Mintos auto-invest step.")
+            invest_failed = invest_failed or stats.get("loop_failed", False)
             invest_history.flush("Mintos")
             balance = stats.get("balance_after", balance)
 
@@ -1060,8 +1064,9 @@ def run() -> None:
 
     save_state(STATE_FILE, state)
 
-    if session is None:
-        # No session: fail the run (on the first pass, the workflow tries again on a new runner).
+    if session is None or (invest_failed and config.loop):
+        # No session, or a loop cut short: fail the run (the workflow tries again on a new runner, then the
+        # loop is relaunched).
         sys.exit(1)
 
 

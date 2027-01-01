@@ -24,7 +24,7 @@ Une lecture incomplète (moins de COMPLETE_RATIO des prêts annoncés par le sit
 est écrite quand même, mais le run finit en erreur.
 
 Fréquence : colonne "Temps planification sonde marché" de "config robots" (vide =
-sonde désactivée). La web app (Apps Script) l'applique au job cron-job.org de la
+sonde désactivée, sauf en boucle). La web app (Apps Script) l'applique au job cron-job.org de la
 sonde dès l'enregistrement ; comme le bot, ce module le remet aussi à jour quand
 la feuille diffère du dernier planning gardé dans son state (CRON_JOB_API_KEY et
 <PLATEFORME>_PROBE_CRON_JOB_ID). Une sonde désactivée ne se lançant plus, seule
@@ -37,7 +37,7 @@ du robot. Comme pour le bot, la 2e passe de connexion Mintos ne les réapplique
 pas.
 Boucle : colonnes "Sonde boucle / pause de boucle". La sonde relit le marché
 tant que sa plage horaire est ouverte et écrit la feuille au plus une fois par
-minute ;
+minute ; la fréquence n'est alors pas nécessaire (voir probe_schedule_minutes).
 "Heures vues" ne note alors, après le premier passage, que les arrivées,
 groupées par tranches de 10 min. Swaper et Income Marketplace gardent le même
 navigateur d'une lecture à l'autre.
@@ -113,6 +113,7 @@ COMPLETE_RATIO = 0.98
 # failed readings in a row.
 LOOP_WRITE_SECONDS = 60
 MAX_LOOP_ERRORS = 5
+MAINTENANCE_WAIT_SECONDS = 300
 
 _POST_PAGES_JS = """
 async ({url, numbers, token, body, timeout}) => Promise.all(numbers.map(async number => {
@@ -801,15 +802,15 @@ def _report_unknown(platform: str, names: list, found: dict, known: set, gates: 
 def run(key: str) -> None:
     platform, probe = PROBES[key]
     config = get_platform_config(platform)
-    if config.probe_minutes is None:
-        log.info("%s: no probe frequency in 'config robots', market not read.", platform)
+    if config.probe_schedule_minutes is None:
+        log.info("%s: no probe frequency or loop in 'config robots', market not read.", platform)
         return
     state_file = FOLDER / f"{key}_probe_state.json"
     first_pass = os.environ.get("MINTOS_LOGIN_PASS") != "1"
     if first_pass:
         # Like the bot: the cron job is updated when the sheet differs from the last schedule kept in the state.
         ensure_schedule_interval(
-            config.probe_minutes, os.environ.get(f"{platform.upper().replace(' ', '_')}_PROBE_CRON_JOB_ID"),
+            config.probe_schedule_minutes, os.environ.get(f"{platform.upper().replace(' ', '_')}_PROBE_CRON_JOB_ID"),
             state_file, window=config.probe_window,
         )
     if not (config.probe_primary or (config.probe_secondary and platform in SECONDARY_PLATFORMS)):
@@ -875,7 +876,10 @@ def _probe_loop(platform: str, probe, config, state: dict, market_state: dict, w
         if write:
             written_at = time.monotonic()
         if not read:
-            break  # maintenance
+            # maintenance: a loop is only launched once, so it waits for the site instead of ending
+            if config is None or not config.probe_loop:
+                break
+            time.sleep(MAINTENANCE_WAIT_SECONDS)
 
 
 if __name__ == "__main__":

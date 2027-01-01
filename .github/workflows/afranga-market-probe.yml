@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  actions: write  # relaunch of a loop
 
 concurrency:
   group: afranga-market-probe
@@ -90,3 +91,13 @@ jobs:
         with:
           path: monitors/afranga_probe_state.json
           key: afranga-market-probe-${{ github.run_id }}
+
+      # The loop is launched once at the start of its time window: relaunched here if this run stopped early.
+      - name: Relaunch the loop
+        if: ${{ !cancelled() }}
+        run: python -m shared.loop_relaunch Afranga --probe
+        env:
+          LOOP_FAILED: ${{ job.status == 'failure' }}
+          GH_TOKEN: ${{ github.token }}
+          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+          GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}

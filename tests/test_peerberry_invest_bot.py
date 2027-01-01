@@ -24,6 +24,12 @@ def _loan(loan_id, available=20):
 
 
 class LoopPassesTest(unittest.TestCase):
+    def test_with_a_loop_the_cron_launches_it_once_a_day_whatever_the_frequencies(self):
+        config = _config(loop=True)
+        config.probe_loop = True
+        self.assertEqual((config.schedule_minutes(True), config.schedule_minutes(False), config.probe_schedule_minutes),
+                         (1440, 1440, 1440))
+
     def _passes(self, pause, window_open):
         now = [0.0]
 

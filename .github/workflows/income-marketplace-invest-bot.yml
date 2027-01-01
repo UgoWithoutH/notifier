@@ -12,6 +12,7 @@ on:
 
 permissions:
   contents: read
+  actions: write  # relaunch of a loop
 
 concurrency:
   group: income-marketplace-invest-bot
@@ -120,3 +121,13 @@ jobs:
             monitors/income_marketplace_cron_schedule_state.json
             monitors/income_marketplace_invest_storage_state.json
           key: income-marketplace-invest-state-${{ github.run_id }}
+
+      # The loop is launched once at the start of its time window: relaunched here if this run stopped early.
+      - name: Relaunch the loop
+        if: ${{ !cancelled() && github.event.inputs.mode != 'dry' }}
+        run: python -m shared.loop_relaunch "Income Marketplace"
+        env:
+          LOOP_FAILED: ${{ job.status == 'failure' }}
+          GH_TOKEN: ${{ github.token }}
+          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+          GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}

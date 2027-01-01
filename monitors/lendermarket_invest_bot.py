@@ -940,6 +940,7 @@ def run() -> None:
     # happened this run (an investment was attempted, or an unexpected
     # error occurred) - NOT on every run - so this frequent scheduled
     # monitor doesn't spam an email every cycle.
+    invest_error = None
     if session is None or balance is None:
         log.info("Skipping auto-invest: no authenticated session/balance available this run.")
     elif balance < MIN_INVESTMENT_AMOUNT:
@@ -974,7 +975,6 @@ def run() -> None:
             except Exception:
                 log.exception("Could not read the Lendermarket geographic snapshot from the Google Sheet, country/loan caps are computed from the balance only this run.")
 
-            invest_error = None
             try:
                 invest_stats = invest_selected_lenders(
                     session, balance, config, geo_snapshot, search_state=state.setdefault("lender_search", {}),
@@ -1040,6 +1040,9 @@ def run() -> None:
 
     if session is None:
         # Login failed: the run goes on to monitor the public listings, then fails.
+        sys.exit(1)
+    if invest_error and config.loop:
+        # A loop cut short fails the run, so that it is relaunched.
         sys.exit(1)
 
 
