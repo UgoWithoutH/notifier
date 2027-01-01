@@ -20,6 +20,7 @@ log = logging.getLogger(__name__)
 DEFAULT_BASE_URL = "https://eea.okx.com"
 RATE_LIMIT_CODE = "50011"
 PAGE_SIZE = 100
+FUNDING_BILLS_PATH = "/api/v5/asset/bills-history"
 MIN_INTERVAL_SECONDS = 0.6  # les endpoints "bills" sont limités à quelques requêtes par seconde
 MAX_ATTEMPTS = 6
 REQUEST_TIMEOUT_SECONDS = 30
@@ -86,14 +87,21 @@ class OkxClient:
         raise OkxError(f"OKX {path} : échec après {MAX_ATTEMPTS} tentatives")
 
     def get_all(self, path: str, params: dict | None = None, cursor: str = "billId") -> list:
-        """Parcourt toutes les pages (du plus récent au plus ancien) via le paramètre `after`."""
+        """Parcourt toutes les pages (du plus récent au plus ancien) via le paramètre `after`.
+
+        `begin` (ms) est appliqué ici et non envoyé à OKX : avec lui, bills-archive renvoie les 100 mouvements les plus
+        proches de cette date et la page suivante est vide, ce qui fait perdre les plus récents.
+        """
         params = {**(params or {}), "limit": str(PAGE_SIZE)}
+        begin = int(params.pop("begin", 0))
+        if path == FUNDING_BILLS_PATH:
+            params["pagingType"] = "2"  # sinon `after` est lu comme un horodatage, pas comme un billId
         rows: list = []
 
         while True:
             page = self.get(path, params)
-            rows.extend(page)
-            if len(page) < PAGE_SIZE:
+            rows.extend(row for row in page if not begin or int(row["ts"]) >= begin)
+            if len(page) < PAGE_SIZE or (begin and int(page[-1]["ts"]) < begin):
                 return rows
             params["after"] = page[-1][cursor]
 
