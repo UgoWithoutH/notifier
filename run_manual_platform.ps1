@@ -1,6 +1,6 @@
 <#
-Runs the manual-login helpers for Mintos, Lande, Twino and Iuvo, one
-after the other. They also run in the "Diversification Reports (anti-bot)"
+Runs the manual-login helpers listed in $platforms below (Mintos, Lande,
+Twino and Iuvo), one after the other. They also run in the "Diversification Reports (anti-bot)"
 workflow; use this script for a local run or if a platform fails there.
 Iuvo's reCAPTCHA has to be ticked by hand here (the workflow ticks it).
 They open a real browser window and may need you to solve a
@@ -25,6 +25,7 @@ Usage: .\run_manual_platform.ps1
 # FALLBACK: the other platforms, if one of them breaks in the GitHub workflow.
 # Not run by this script - copy ONE line into the terminal (from this folder).
 # Credentials are read from .env. To target a past month, first set
+# Without a .venv folder, type `python` instead of .\.venv\Scripts\python.exe.
 # $env:REPORT_DATE = "30/06/2026" (last day of the month, dd/MM/yyyy), then
 # clear it with: Remove-Item Env:\REPORT_DATE
 #
@@ -50,7 +51,21 @@ param(
     [string]$EndMonth = ""
 )
 
+# ===========================================================================
+# PLATEFORMES LANCÉES, dans cet ordre : ajoutez # devant une ligne pour la
+# désactiver, retirez-le pour la réactiver.
+# ===========================================================================
+$platforms = [ordered]@{
+#    Mintos = "diversification.mintos_get_session"
+    Lande  = "diversification.lande_get_session"
+    Twino  = "diversification.twino_get_session"
+#    Iuvo   = "diversification.iuvo_diversification"
+}
+
 Set-Location $PSScriptRoot
+
+$python = ".\.venv\Scripts\python.exe"
+if (-not (Test-Path $python)) { $python = "python" }
 
 if (-not $StartMonth -and -not $EndMonth) {
     $StartMonth = Read-Host "Mois de début (MM/AAAA), ou laissez vide pour le mois en cours"
@@ -63,39 +78,39 @@ if (-not $StartMonth -and -not $EndMonth) {
 if ($StartMonth -and -not $EndMonth) { $EndMonth = $StartMonth }
 if ($EndMonth -and -not $StartMonth) { $StartMonth = $EndMonth }
 
+$exitCodes = @{}
+
 function Invoke-Platforms {
-    Write-Host "=== Mintos ===" -ForegroundColor Cyan
-    .\.venv\Scripts\python.exe -m diversification.mintos_get_session
-    $script:mintosExit = $LASTEXITCODE
+    foreach ($name in $platforms.Keys) {
+        Write-Host "`n=== $name ===" -ForegroundColor Cyan
+        if ($name -ne "Iuvo") {
+            & $python -m $platforms[$name]
+            $exitCodes[$name] = $LASTEXITCODE
+            continue
+        }
+        # No REPORT_DATE_MONTHS handling: one run per month (the session is reused while still valid).
+        $exitCodes[$name] = 0
+        $months = if ($reportDates) { $reportDates } else { @($null) }
+        foreach ($date in $months) {
+            if ($date) { $env:REPORT_DATE = $date }
+            & $python -m $platforms[$name]
+            if ($LASTEXITCODE -ne 0) { $exitCodes[$name] = $LASTEXITCODE }
+        }
+    }
+}
 
-    Write-Host "`n=== Lande ===" -ForegroundColor Cyan
-    .\.venv\Scripts\python.exe -m diversification.lande_get_session
-    $script:landeExit = $LASTEXITCODE
-
-    Write-Host "`n=== Twino ===" -ForegroundColor Cyan
-    .\.venv\Scripts\python.exe -m diversification.twino_get_session
-    $script:twinoExit = $LASTEXITCODE
-
-    Write-Host "`n=== Iuvo ===" -ForegroundColor Cyan
-    # No REPORT_DATE_MONTHS handling: one run per month (the session is reused while still valid).
-    $script:iuvoExit = 0
-    $months = if ($reportDates) { $reportDates } else { @($null) }
-    foreach ($date in $months) {
-        if ($date) { $env:REPORT_DATE = $date }
-        .\.venv\Scripts\python.exe -m diversification.iuvo_diversification
-        if ($LASTEXITCODE -ne 0) { $script:iuvoExit = $LASTEXITCODE }
+function Show-Summary {
+    Write-Host "`n=== Summary ===" -ForegroundColor Cyan
+    foreach ($name in $platforms.Keys) {
+        $code = $exitCodes[$name]
+        Write-Host ("{0,-7} {1}" -f "${name}:", $(if ($code -eq 0) { "OK" } else { "FAILED (exit $code)" }))
     }
 }
 
 if (-not $StartMonth -and -not $EndMonth) {
     Remove-Item Env:\REPORT_DATE -ErrorAction SilentlyContinue
     Invoke-Platforms
-
-    Write-Host "`n=== Summary ===" -ForegroundColor Cyan
-    Write-Host ("Mintos: {0}" -f $(if ($mintosExit -eq 0) { "OK" } else { "FAILED (exit $mintosExit)" }))
-    Write-Host ("Lande:  {0}" -f $(if ($landeExit -eq 0) { "OK" } else { "FAILED (exit $landeExit)" }))
-    Write-Host ("Twino:  {0}" -f $(if ($twinoExit -eq 0) { "OK" } else { "FAILED (exit $twinoExit)" }))
-    Write-Host ("Iuvo:   {0}" -f $(if ($iuvoExit -eq 0) { "OK" } else { "FAILED (exit $iuvoExit)" }))
+    Show-Summary
     exit 0
 }
 
@@ -136,8 +151,4 @@ Invoke-Platforms
 Remove-Item Env:\REPORT_DATE_MONTHS -ErrorAction SilentlyContinue
 Remove-Item Env:\REPORT_DATE -ErrorAction SilentlyContinue
 
-Write-Host "`n=== Summary ===" -ForegroundColor Cyan
-Write-Host ("Mintos: {0}" -f $(if ($mintosExit -eq 0) { "OK" } else { "FAILED (exit $mintosExit)" }))
-Write-Host ("Lande:  {0}" -f $(if ($landeExit -eq 0) { "OK" } else { "FAILED (exit $landeExit)" }))
-Write-Host ("Twino:  {0}" -f $(if ($twinoExit -eq 0) { "OK" } else { "FAILED (exit $twinoExit)" }))
-Write-Host ("Iuvo:   {0}" -f $(if ($iuvoExit -eq 0) { "OK" } else { "FAILED (exit $iuvoExit)" }))
+Show-Summary

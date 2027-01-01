@@ -18,6 +18,9 @@ if ($MinDelayMinutes -lt 0 -or $MaxDelayMinutes -lt $MinDelayMinutes) {
 
 Set-Location $PSScriptRoot
 
+$python = ".\.venv\Scripts\python.exe"
+if (-not (Test-Path $python)) { $python = "python" }
+
 Remove-Item Env:\REPORT_DATE -ErrorAction SilentlyContinue
 Remove-Item Env:\REPORT_DATE_MONTHS -ErrorAction SilentlyContinue
 
@@ -63,15 +66,15 @@ try {
     }
 
     Write-Host "=== Mintos ===" -ForegroundColor Cyan
-    .\.venv\Scripts\python.exe -m diversification.mintos_get_session
+    & $python -m diversification.mintos_get_session
     $mintosExit = $LASTEXITCODE
 
     Write-Host "`n=== Lande ===" -ForegroundColor Cyan
-    .\.venv\Scripts\python.exe -m diversification.lande_get_session
+    & $python -m diversification.lande_get_session
     $landeExit = $LASTEXITCODE
 
     Write-Host "`n=== Twino ===" -ForegroundColor Cyan
-    .\.venv\Scripts\python.exe -m diversification.twino_get_session
+    & $python -m diversification.twino_get_session
     $twinoExit = $LASTEXITCODE
 }
 finally {
