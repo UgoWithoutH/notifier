@@ -231,7 +231,7 @@ class UnknownCompanyTest(unittest.TestCase):
             raise probe.IncompleteListing("partial")
 
         config = mock.Mock(probe_minutes=60, probe_primary=True, probe_window=None, probe_companies=["Typo"],
-                           probe_wait_min_minutes=None, probe_wait_max_minutes=None, probe_loop_minutes=None)
+                           probe_wait_min_minutes=None, probe_wait_max_minutes=None, probe_loop=False)
         with mock.patch.dict(probe.PROBES, {"mintos": ("Mintos", failing_probe)}), \
                 mock.patch.object(probe, "get_platform_config", return_value=config), \
                 mock.patch.object(probe, "ensure_schedule_interval"), \
@@ -278,7 +278,7 @@ class WindowAndWaitTest(unittest.TestCase):
     def _run(self, in_window=True, env=None, low=5, high=10):
         config = mock.Mock(
             probe_minutes=60, probe_primary=True, probe_window=(540, 600), probe_companies=["a"],
-            probe_wait_min_minutes=low, probe_wait_max_minutes=high, probe_loop_minutes=None,
+            probe_wait_min_minutes=low, probe_wait_max_minutes=high, probe_loop=False,
         )
         with mock.patch.dict(os.environ, {"MINTOS_LOGIN_PASS": "", "MINTOS_PROBE_CRON_JOB_ID": "42", **(env or {})}), \
                 mock.patch.object(probe, "get_platform_config", return_value=config), \

@@ -65,19 +65,21 @@ suivante) :
   PLATEFORME, même format que la plage horaire du robot) : la sonde ne lit le
   marché que dans cette plage. La web app restreint aussi son cron aux heures
   de la plage.
-- Sonde durée de boucle / Sonde pause de boucle (colonnes facultatives, ligne
-  de la PLATEFORME, mêmes formats que "Durée de boucle" / "Pause de boucle") :
-  la sonde relit le marché en boucle, dans sa plage horaire. Vide = une seule
+- Sonde boucle / Sonde pause de boucle (colonnes facultatives, ligne de la
+  PLATEFORME, mêmes formats que "Boucle" / "Pause de boucle") : la sonde relit
+  le marché en boucle tant que sa plage horaire est ouverte. Vide = une seule
   lecture.
 - Temps attente avant démarrage borne inférieure / supérieure (colonnes
   facultatives, ligne de la PLATEFORME, même format) : le robot attend une
   durée aléatoire (jitter) entre ces deux bornes avant de démarrer (0min =
   pas d'attente). Les deux bornes sont obligatoires : vide ou invalide = le
   robot s'arrête avec une erreur.
-- Durée de boucle (colonne facultative, ligne de la PLATEFORME, même format que
-  les temps de planification) : pendant un run, le robot relit le marché et
-  achète en boucle pendant cette durée (5h au plus), tant que le solde le permet
-  et dans sa plage horaire. Vide = un seul passage.
+- Boucle (colonne facultative, ligne de la PLATEFORME) : "x" = pendant un run,
+  le robot relit le marché et achète en boucle, tant que le solde le permet et
+  que sa plage horaire est ouverte (sans plage : toute la journée). La plage
+  donne la durée ; un run s'arrête seulement avant la limite de 6h d'un job
+  GitHub, et le déclenchement suivant du cron prend le relais. Vide = un seul
+  passage.
 - Pause de boucle (colonne facultative, ligne de la PLATEFORME, en secondes,
   ex. "0,2" ou "10") : attente entre deux passages de la boucle. Vide = 5 s.
 - Garder non investi (colonne facultative, ligne de la PLATEFORME, en €) :
@@ -128,9 +130,11 @@ log = logging.getLogger(__name__)
 CONFIG_SHEET_NAME = "config robots"
 
 DAYS_PER_MONTH = 30.4375
-# A GitHub job is killed after 6 h, startup wait included.
-MAX_LOOP_MINUTES = 300
+# A GitHub job is killed after 6 h: a loop still running stops this long after the start of the run (startup
+# wait included), which leaves time for the job's setup and for saving the state.
+RUN_LIMIT_MINUTES = 345
 DEFAULT_LOOP_PAUSE_SECONDS = 5.0
+_RUN_STARTED = time.monotonic()
 
 # Lignes qui ouvrent un nouveau bloc (autres plateformes/sections) et donc
 # terminent le bloc de la plateforme courante - un loan ne porte jamais l'un
@@ -166,7 +170,7 @@ _OPTIONAL_COLUMN_PREFIXES = {
     "include_extendable": "inclure prets extensibles",
     "early_buyback": "early buyback",
     "priority": "priorite",
-    "loop_duration": "duree de boucle",
+    "loop": "boucle",
     "loop_pause": "pause de boucle",
     "run_start": "plage horaire debut",
     "run_end": "plage horaire fin",
@@ -177,7 +181,7 @@ _OPTIONAL_COLUMN_PREFIXES = {
     "probe_wait_max": "sonde attente borne sup",
     "probe_start": "sonde plage horaire debut",
     "probe_end": "sonde plage horaire fin",
-    "probe_loop_duration": "sonde duree de boucle",
+    "probe_loop": "sonde boucle",
     "probe_loop_pause": "sonde pause de boucle",
 }
 
@@ -389,7 +393,7 @@ class PlatformConfig:
     keep_uninvested: float = 0.0
     country_max_amount: float | None = None
     run_window: tuple | None = None
-    loop_minutes: int | None = None
+    loop: bool = False
     loop_pause_seconds: float | None = None
     probe_minutes: int | None = None
     probe_companies: list = field(default_factory=list)
@@ -398,7 +402,7 @@ class PlatformConfig:
     probe_wait_min_minutes: int | None = None
     probe_wait_max_minutes: int | None = None
     probe_window: tuple | None = None
-    probe_loop_minutes: int | None = None
+    probe_loop: bool = False
     probe_loop_pause_seconds: float | None = None
 
     def country_cap_label(self) -> str | None:
@@ -529,11 +533,9 @@ def get_platform_config(platform: str) -> PlatformConfig:
         ("schedule_probe", "probe_minutes"),
         ("probe_wait_min", "probe_wait_min_minutes"),
         ("probe_wait_max", "probe_wait_max_minutes"),
-        ("loop_duration", "loop_minutes"),
-        ("probe_loop_duration", "probe_loop_minutes"),
     ):
         raw = cell(grid[platform_idx], key)
-        minutes = parse_duration_minutes(raw, allow_zero="_wait_" in key or key.endswith("loop_duration"))
+        minutes = parse_duration_minutes(raw, allow_zero="_wait_" in key)
         if raw and minutes is None:
             log.warning(
                 "Config robot %s : durée '%s' invalide (ex. '5min', '1h 5min', '2j'), valeur par défaut utilisée.",
@@ -544,6 +546,8 @@ def get_platform_config(platform: str) -> PlatformConfig:
     for key in ("probe_primary", "probe_secondary"):
         setattr(config, key, key not in columns or cell(grid[platform_idx], key).lower() == "x")
     config.probe_companies = _split_names(cell(grid[platform_idx], "probe_companies"))
+    for key in ("loop", "probe_loop"):
+        setattr(config, key, cell(grid[platform_idx], key).lower() == "x")
 
     keep_raw = cell(grid[platform_idx], "keep_uninvested")
     keep = _parse_number(keep_raw)
@@ -658,24 +662,25 @@ def begin_run(platform: str, cron_job_id, state_file: Path) -> tuple:
 
 
 def loop_passes(config: "PlatformConfig | None", sleep=time.sleep, clock=time.monotonic, probe: bool = False):
-    """Numéros des passages d'un run : 1, puis 2, 3... tant que dure "Durée de boucle" et que l'heure reste dans
-    la plage horaire, avec "Pause de boucle" entre deux. `probe` : réglages "Sonde ..." au lieu de ceux du robot.
-    L'appelant sort dès qu'il n'y a plus rien à faire."""
-    start = clock()
+    """Numéros des passages d'un run : 1, puis, avec "Boucle", 2, 3... tant que la plage horaire est ouverte
+    (sans plage : jusqu'à la limite du job GitHub), avec "Pause de boucle" entre deux. `probe` : réglages
+    "Sonde ..." au lieu de ceux du robot. L'appelant sort dès qu'il n'y a plus rien à faire."""
+    deadline = clock() + RUN_LIMIT_MINUTES * 60 - (time.monotonic() - _RUN_STARTED)
     yield 1
     if config is None:
         return
     if probe:
-        duration, pause, window = config.probe_loop_minutes, config.probe_loop_pause_seconds, config.probe_window
+        loop, pause, window = config.probe_loop, config.probe_loop_pause_seconds, config.probe_window
     else:
-        duration, pause, window = config.loop_minutes, config.loop_pause_seconds, config.run_window
-    if not duration:
+        loop, pause, window = config.loop, config.loop_pause_seconds, config.run_window
+    if not loop:
         return
-    deadline = start + min(duration, MAX_LOOP_MINUTES) * 60
     pause = DEFAULT_LOOP_PAUSE_SECONDS if pause is None else pause
     number = 1
-    while clock() + pause < deadline and in_run_window(window):
+    while clock() + pause < deadline:
         sleep(pause)
+        if not in_run_window(window):
+            return
         number += 1
         yield number
 

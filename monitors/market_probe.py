@@ -35,8 +35,9 @@ Plage horaire et attente avant démarrage : colonnes "Sonde plage horaire début
 fin" et "Sonde attente borne inférieure / supérieure", indépendantes de celles
 du robot. Comme pour le bot, la 2e passe de connexion Mintos ne les réapplique
 pas.
-Boucle : colonnes "Sonde durée de boucle / pause de boucle". La sonde relit le
-marché pendant cette durée et écrit la feuille au plus une fois par minute ;
+Boucle : colonnes "Sonde boucle / pause de boucle". La sonde relit le marché
+tant que sa plage horaire est ouverte et écrit la feuille au plus une fois par
+minute ;
 "Heures vues" ne note alors, après le premier passage, que les arrivées,
 groupées par tranches de 10 min. Swaper et Income Marketplace gardent le même
 navigateur d'une lecture à l'autre.
@@ -850,7 +851,7 @@ def run(key: str) -> None:
 
 
 def _probe_loop(platform: str, probe, config, state: dict, market_state: dict, watched: list, found: dict, known: set) -> None:
-    """Reads the market once, or again and again while "Sonde durée de boucle" lasts. A failed reading fails the
+    """Reads the market once, or again and again with "Sonde boucle". A failed reading fails the
     run on the first pass; later ones only after MAX_LOOP_ERRORS in a row."""
     errors, written_at = 0, None
     for loop_pass in loop_passes(config, probe=True):

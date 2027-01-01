@@ -1381,8 +1381,8 @@ def run() -> None:
                 if not selected_originators:
                     log.info("No Swaper loan originator is flagged with 'x' in the Google Sheet - skipping auto-invest.")
                 else:
-                    # One discovery+invest pass, repeated while the sheet's "Durée de boucle" lasts (empty = a single
-                    # pass). A loan whose purchase failed is not tried again during the run.
+                    # One discovery+invest pass, repeated with the sheet's "Boucle" (empty = a single pass). A loan
+                    # whose purchase failed is not tried again during the run.
                     refused: set = set()
                     for loop_pass in loop_passes(config):
                         if loop_pass > 1:

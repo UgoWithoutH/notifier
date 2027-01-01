@@ -443,7 +443,7 @@ def run() -> None:
 
             excluded: set = set()
             state = load_state(STATE_FILE, {"missing_loans": {}})
-            # The whole "read, plan, buy" step is repeated while the sheet's "Durée de boucle" lasts.
+            # The whole "read, plan, buy" step is repeated with the sheet's "Boucle".
             for loop_pass in loop_passes(config):
                 open_names = tracker.investable_names(MIN_INVESTMENT_AMOUNT)
                 if not open_names:

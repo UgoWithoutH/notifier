@@ -7,14 +7,14 @@ from monitors import peerberry_invest_bot as bot
 from shared.robot_config import LoanConfig, PlatformConfig, build_tracker, loop_passes
 
 
-def _config(loop_minutes=None, pause=0, **loan):
+def _config(loop=False, pause=0, **loan):
     company = LoanConfig(
         name="CrediWise", country=None, active=True, min_rate=None, max_rate=None, max_loan_pct=None,
         min_amount=None, max_amount=None, equal_split=False, **loan,
     )
     return PlatformConfig(
         platform="Peerberry", country_max_pct=None, loans={"CrediWise": company},
-        loop_minutes=loop_minutes, loop_pause_seconds=pause,
+        loop=loop, loop_pause_seconds=pause,
     )
 
 
@@ -24,22 +24,29 @@ def _loan(loan_id, available=20):
 
 
 class LoopPassesTest(unittest.TestCase):
-    def test_a_single_pass_without_loop_duration(self):
-        self.assertEqual(list(loop_passes(_config())), [1])
-
-    def test_passes_follow_each_other_until_the_duration_ends(self):
+    def _passes(self, pause, window_open):
         now = [0.0]
 
         def sleep(seconds):
             now[0] += seconds
 
-        passes = list(loop_passes(_config(loop_minutes=1, pause=20), sleep=sleep, clock=lambda: now[0]))
-        self.assertEqual(passes, [1, 2, 3])
+        with mock.patch("shared.robot_config.in_run_window", side_effect=lambda window: window_open(now[0])):
+            return list(loop_passes(_config(loop=True, pause=pause), sleep=sleep, clock=lambda: now[0]))
+
+    def test_a_single_pass_without_loop(self):
+        self.assertEqual(list(loop_passes(_config())), [1])
+
+    def test_passes_follow_each_other_until_the_window_closes(self):
+        self.assertEqual(self._passes(20, lambda seconds: seconds < 60), [1, 2, 3])
+
+    def test_an_open_window_loops_until_the_github_job_limit(self):
+        # more than 5 h, less than the 6 h of a job
+        self.assertEqual(len(self._passes(3600, lambda seconds: True)), 6)
 
 
 class PeerberryInvestTest(unittest.TestCase):
     def _invest(self, balance, listings, outcomes):
-        config = _config(loop_minutes=60)
+        config = _config(loop=True)
         stats = {"attempts": 0, "successes": 0, "failures": 0, "invested": [], "failed_attempts": []}
         with mock.patch.object(bot, "loop_passes", return_value=range(1, len(listings) + 1)), \
                 mock.patch.object(bot, "fetch_loans", side_effect=listings) as fetch, \

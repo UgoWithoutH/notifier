@@ -578,7 +578,7 @@ def add_missing_assets(worksheet, prices: PriceBook, assets: Assets, now_ms: int
                           "de la web app (OKX puis Coinbase), valeurs en € des opérations à vérifier")
         worksheet = ensure_asset(worksheet, asset, price)
         assets.tracked.add(asset)
-        notices.append(f"Actif {asset} ajouté à « {SHEET_NAME} » (colonnes Qté/Coût/Prix moyen et ligne du portefeuille)")
+        notices.append(f"Actif {asset} ajouté à « {SHEET_NAME} » (colonnes Qté/Coût éco/Prix moyen et ligne du portefeuille)")
     assets.reset()
     return worksheet
 
@@ -692,7 +692,7 @@ def main() -> int:
         log.error("Non importé : %s", item)
         issues.append(f"Non importé : {item}")
     if assets.skipped:
-        log.error("Ajoutez ces actifs à '%s' (colonnes 'Qté <actif>' / 'Coût <actif>' et ligne du bloc "
+        log.error("Ajoutez ces actifs à '%s' (colonnes 'Qté <actif>' / 'Coût éco <actif>' / 'Prix moyen <actif>' et ligne du bloc "
                   "'Portefeuille actuel') puis relancez.", SHEET_NAME)
 
     email_ok = True

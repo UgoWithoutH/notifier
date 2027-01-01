@@ -1,5 +1,5 @@
 """PeerBerry invest bot, driven by the "config robots" sheet (shared/robot_config.py) like the other bots: one run
-per cron-job.org trigger, which keeps reading the market while "Durée de boucle" lasts.
+per cron-job.org trigger, which keeps reading the market with "Boucle".
 
 API used (plain HTTP, login in monitors/peerberry_monitor.py):
   - GET /v2/investor/profile -> `publicId`, needed by the listing.
@@ -213,7 +213,7 @@ def _report_unknown(session: requests.Session, config, state: dict) -> None:
 
 
 def invest(session: requests.Session, public_id: str, config, tracker, stats: dict, balance: float, state: dict) -> None:
-    """Reads the market and buys what the plan allows, again and again while "Durée de boucle" lasts."""
+    """Reads the market and buys what the plan allows, again and again with "Boucle" (see loop_passes())."""
     failed: dict = {}
     errors = 0
     refreshed_at = time.monotonic()

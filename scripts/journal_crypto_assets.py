@@ -1,7 +1,8 @@
 """Ajoute un nouvel actif crypto (SOL...) à la feuille "Journal crypto" quand OKX en fait apparaître un.
 
 Un actif suivi, c'est :
-- des colonnes "Qté <actif>" et "Coût <actif>" (cumuls courants, utilisés par la web app) ;
+- des colonnes "Qté <actif>", "Coût éco <actif>" et "Prix moyen <actif>" (utilisées par la web app), plus
+  "Coût <actif>" tant que la feuille porte encore ce bloc ;
 - une ligne dans le bloc "Portefeuille actuel" (quantité, cours, valeur, coût, plus-value latente) ;
 - un terme dans la formule "Valeur totale du portefeuille avant la vente" (colonne L) ;
 - sa présence dans les listes déroulantes "Actif cédé" / "Actif reçu".
@@ -20,6 +21,7 @@ from shared.google_sheet import _call_with_retry
 
 log = logging.getLogger(__name__)
 
+ASSET_COLUMN_NAMES = ("Qté", "Coût", "Coût éco", "Prix moyen")
 ASSET_CODE_RE = re.compile(r"^[A-Z0-9]{2,12}$")
 NUMERIC_CELL_RE = re.compile(r"^[-+\d\s\u202f\u00a0.,%€]+$")
 HEADER_TOTAL_VALUE = "Valeur totale du portefeuille avant la vente"
@@ -38,10 +40,13 @@ def column_letter(index: int) -> str:
 
 
 def read_layout(worksheet) -> dict:
-    """Repère colonnes Qté / Coût et bloc "Portefeuille actuel" ; lève SheetStructureError si la structure diffère."""
+    """Repère les colonnes par actif et le bloc "Portefeuille actuel" ; lève SheetStructureError si la structure diffère."""
     headers = [str(h).strip() for h in _call_with_retry(worksheet.row_values, 1)]
     qty = {h[4:]: i for i, h in enumerate(headers) if h.startswith("Qté ")}
-    cost = {a: headers.index(f"Coût {a}") for a in qty if f"Coût {a}" in headers}
+    found = {name: {a: headers.index(f"{name} {a}") for a in qty if f"{name} {a}" in headers}
+             for name in ASSET_COLUMN_NAMES[1:]}
+    # Dans l'ordre de la feuille ; le bloc "Coût" est facultatif
+    columns = {"Qté": qty, **{name: cols for name, cols in found.items() if cols or name != "Coût"}}
 
     block = None
     for row_number, row in enumerate(_call_with_retry(worksheet.get, "A1:AZ6"), start=1):
@@ -59,14 +64,16 @@ def read_layout(worksheet) -> dict:
             break
 
     problems = []
-    if len(qty) < 2 or set(cost) != set(qty):
-        problems.append('colonnes "Qté <actif>" / "Coût <actif>" absentes ou incomplètes')
+    if len(qty) < 2 or any(set(cols) != set(qty) for cols in columns.values()):
+        problems.append('colonnes %s absentes ou incomplètes' % " / ".join(f'"{name} <actif>"' for name in columns))
     else:
-        for name, cols in (("Qté", sorted(qty.values())), ("Coût", sorted(cost.values()))):
-            if cols != list(range(cols[0], cols[0] + len(cols))):
+        for name, cols in columns.items():
+            indexes = sorted(cols.values())
+            if indexes != list(range(indexes[0], indexes[0] + len(indexes))):
                 problems.append(f'colonnes "{name} <actif>" non contiguës')
-        if max(qty.values()) > min(cost.values()):
-            problems.append('colonnes "Coût" avant les colonnes "Qté"')
+        blocks = list(columns.values())
+        if any(max(left.values()) > min(right.values()) for left, right in zip(blocks, blocks[1:])):
+            problems.append('blocs de colonnes dans un ordre inattendu (%s)' % ", ".join(columns))
     if block is None or block["asset_col"] < 0:
         problems.append('bloc "Portefeuille actuel" introuvable')
     elif qty and block["asset_col"] + block["width"] > min(qty.values()):
@@ -88,7 +95,12 @@ def read_layout(worksheet) -> dict:
         raise SheetStructureError("Bloc 'Portefeuille actuel' de '%s' : au moins deux actifs attendus." % worksheet.title)
 
     block["rows"] = rows
-    return {"qty": qty, "cost": cost, "block": block, "total_col": headers.index(HEADER_TOTAL_VALUE)}
+    return {"columns": columns, "block": block, "total_col": headers.index(HEADER_TOTAL_VALUE)}
+
+
+def insertion_indexes(layout: dict) -> dict:
+    """Position de la nouvelle colonne de chaque bloc, en comptant les colonnes insérées avant elle."""
+    return {name: max(cols.values()) + offset for offset, (name, cols) in enumerate(layout["columns"].items())}
 
 
 def structure_requests(worksheet, layout: dict, missing_columns: bool, missing_row: bool) -> list:
@@ -100,9 +112,9 @@ def structure_requests(worksheet, layout: dict, missing_columns: bool, missing_r
                                        "destination": {"sheetId": sheet_id, **destination}, "pasteType": "PASTE_NORMAL"}})
 
     if missing_columns:
-        # Insertion avant la dernière colonne de chaque bloc (Qté puis Coût) : Google Sheets étend les plages
+        # Insertion avant la dernière colonne de chaque bloc (de gauche à droite) : Google Sheets étend les plages
         # des formules ; les formules de la colonne voisine sont recopiées (références relatives adaptées).
-        for index in (max(layout["qty"].values()), max(layout["cost"].values()) + 1):
+        for index in insertion_indexes(layout).values():
             requests.append({"insertDimension": {"range": {"sheetId": sheet_id, "dimension": "COLUMNS",
                                                            "startIndex": index, "endIndex": index + 1},
                                                  "inheritFromBefore": True}})
@@ -184,10 +196,10 @@ def ensure_asset(worksheet, asset: str, price: float):
     layout = read_layout(worksheet)
     block = layout["block"]
     existing_rows = {label: row for row, label in block["rows"]}
-    missing_columns, missing_row = asset not in layout["qty"], asset not in existing_rows
+    missing_columns, missing_row = asset not in layout["columns"]["Qté"], asset not in existing_rows
 
     if missing_columns or missing_row:
-        qty_index, cost_index = max(layout["qty"].values()), max(layout["cost"].values()) + 1
+        indexes = insertion_indexes(layout)
         new_row = block["rows"][-1][0]
         _call_with_retry(worksheet.spreadsheet.batch_update,
                          {"requests": structure_requests(worksheet, layout, missing_columns, missing_row)})
@@ -195,8 +207,8 @@ def ensure_asset(worksheet, asset: str, price: float):
 
         updates = []
         if missing_columns:
-            updates += [{"range": rowcol_to_a1(1, qty_index + 1), "values": [[f"Qté {asset}"]]},
-                        {"range": rowcol_to_a1(1, cost_index + 1), "values": [[f"Coût {asset}"]]}]
+            updates += [{"range": rowcol_to_a1(1, index + 1), "values": [[f"{name} {asset}"]]}
+                        for name, index in indexes.items()]
         if missing_row:
             existing_rows[asset] = new_row
             updates += [{"range": rowcol_to_a1(new_row, block["asset_col"] + 1), "values": [[asset]]},
