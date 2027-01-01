@@ -1,24 +1,15 @@
 name: PeerBerry Invest Bot
 
-# Manual-only: triggered externally via cron-job.org
-# (POST /repos/{owner}/{repo}/actions/workflows/peerberry-invest-bot.yml/dispatches)
-# rather than a `schedule:` trigger, so the polling window can be started on
-# demand right when the user wants to try to catch a newly-available loan.
+# Triggered by its own cron-job.org job; how often, and whether a run loops, comes from "config robots".
 on:
   workflow_dispatch:
     inputs:
-      duration:
-        description: 'How long the bot polls before stopping on its own (e.g. 1h20, 45m, 90s, 2h)'
+      mode:
+        description: "live = real purchases (default, also for scheduled runs), dry = plan only"
         required: false
-        default: '1h15'
-      poll_interval_seconds:
-        description: 'Delay between polls (seconds)'
-        required: false
-        default: '0.2'
-      min_investment_amount:
-        description: 'Skip investing below this remaining balance/loan amount (EUR)'
-        required: false
-        default: '10'
+        default: live
+        type: choice
+        options: [live, dry]
 
 permissions:
   contents: read
@@ -30,6 +21,8 @@ concurrency:
 jobs:
   invest-bot:
     runs-on: ubuntu-22.04
+    timeout-minutes: 360  # a run can loop for up to 5 h ("Durée de boucle" of "config robots")
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -44,40 +37,41 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements.txt
 
-      # Diagnostics (full request/response detail for every real investment
-      # attempt, plus any error/stuck-page capture - see
-      # monitors/peerberry_invest_bot.py's module docstring) must NOT be
-      # exposed publicly. This repo has no `pull_request`-triggered workflow
-      # anywhere (verified 2026-07-22), so - unlike `actions/upload-artifact`,
-      # which has a public "Download" button visible to any visitor on a
-      # public repo - a plain `actions/cache` entry has no such public
-      # download path, and no fork/outsider-controllable workflow run exists
-      # here that could ever read it back. Restored here (if a previous run
-      # left one) purely so the file keeps accumulating history across runs.
-      - name: Restore diagnostics log (owner-only, not a public artifact)
+      # The diagnostics (request/response of each purchase) stay in the cache: unlike an artifact, a public
+      # repository gives no download link to it.
+      - name: Restore persisted state (cron schedule + missing companies + diagnostics)
         uses: actions/cache/restore@v6
         with:
-          path: monitors/peerberry_invest_bot_diagnostics.log
-          key: peerberry-invest-bot-diagnostics-${{ github.run_id }}
+          path: |
+            monitors/peerberry_cron_schedule_state.json
+            monitors/peerberry_invest_state.json
+            monitors/peerberry_invest_bot_diagnostics.log
+          key: peerberry-invest-bot-state-${{ github.run_id }}
           restore-keys: |
-            peerberry-invest-bot-diagnostics-
+            peerberry-invest-bot-state-
 
-      - name: Restore persisted session
+      # Session shared with the market probe, cached on its own, encrypted (public repository).
+      - name: Restore shared session
         uses: actions/cache/restore@v6
         with:
-          path: monitors/peerberry_invest_session_state.json
-          key: peerberry-invest-session-${{ github.run_id }}
+          path: monitors/peerberry_invest_session_state.json.gpg
+          key: peerberry-shared-session-${{ github.run_id }}-bot
           restore-keys: |
-            peerberry-invest-session-
+            peerberry-shared-session-
+
+      - name: Decrypt session
+        env:
+          CHROME_PROFILE_KEY: ${{ secrets.CHROME_PROFILE_KEY }}
+        run: bash scripts/session_file_cache.sh restore monitors/peerberry_invest_session_state.json
 
       - name: Run PeerBerry invest bot
         env:
+          PEERBERRY_BOT_MODE: ${{ github.event.inputs.mode || 'live' }}
           PEERBERRY_EMAIL: ${{ secrets.PEERBERRY_EMAIL }}
           PEERBERRY_PASSWORD: ${{ secrets.PEERBERRY_PASSWORD }}
           PEERBERRY_TOTP_SECRET: ${{ secrets.PEERBERRY_TOTP_SECRET }}
-          DURATION_SECONDS: ${{ github.event.inputs.duration }}
-          POLL_INTERVAL_SECONDS: ${{ github.event.inputs.poll_interval_seconds }}
-          MIN_INVESTMENT_AMOUNT: ${{ github.event.inputs.min_investment_amount }}
+          CRON_JOB_API_KEY: ${{ secrets.CRON_JOB_API_KEY }}
+          PEERBERRY_CRON_JOB_ID: ${{ secrets.PEERBERRY_CRON_JOB_ID }}
           GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
           GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
@@ -88,16 +82,26 @@ jobs:
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
         run: python -m monitors.peerberry_invest_bot
 
-      - name: Save persisted session for the next run
+      - name: Encrypt session
+        id: session
         if: always()
-        uses: actions/cache/save@v6
-        with:
-          path: monitors/peerberry_invest_session_state.json
-          key: peerberry-invest-session-${{ github.run_id }}
+        env:
+          CHROME_PROFILE_KEY: ${{ secrets.CHROME_PROFILE_KEY }}
+        run: bash scripts/session_file_cache.sh save monitors/peerberry_invest_session_state.json
 
-      - name: Save diagnostics log for next run (owner-only, not a public artifact)
+      - name: Save shared session
+        if: always() && steps.session.outputs.changed == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: monitors/peerberry_invest_session_state.json.gpg
+          key: peerberry-shared-session-${{ github.run_id }}-bot-${{ github.run_attempt }}
+
+      - name: Save persisted state
         if: always()
         uses: actions/cache/save@v6
         with:
-          path: monitors/peerberry_invest_bot_diagnostics.log
-          key: peerberry-invest-bot-diagnostics-${{ github.run_id }}
+          path: |
+            monitors/peerberry_cron_schedule_state.json
+            monitors/peerberry_invest_state.json
+            monitors/peerberry_invest_bot_diagnostics.log
+          key: peerberry-invest-bot-state-${{ github.run_id }}

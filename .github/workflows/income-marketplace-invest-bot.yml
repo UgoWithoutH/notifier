@@ -20,7 +20,7 @@ concurrency:
 jobs:
   income-marketplace:
     runs-on: ubuntu-22.04
-    timeout-minutes: 15
+    timeout-minutes: 360  # a run can loop for up to 5 h ("Durée de boucle" of "config robots")
 
     steps:
       - name: Checkout repository

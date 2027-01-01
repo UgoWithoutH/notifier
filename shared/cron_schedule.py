@@ -13,8 +13,8 @@ patching mechanics are shared here.
 Re-added 2026-09-09 (was previously disabled/commented out for Swaper),
 then REWORKED 2026-09-10 (cron-job.org's account is capped at 100 API
 requests/day, and the earlier design burned through that budget fast):
-`ensure_schedule()` now only PATCHes cron-job.org when `mode` actually
-differs from the last known mode in `state_file` - staying in the same mode
+`ensure_schedule_interval()` only PATCHes cron-job.org when the interval
+actually differs from the last one in `state_file` - an unchanged interval
 across runs costs zero API calls. The cron-job.org schedule itself is now a
 plain, FIXED interval per mode (every 2min / every 30min, no jitter) - the
 anti-robotic-cadence randomness moved to `apply_startup_jitter()` instead,
@@ -71,7 +71,7 @@ DEFAULT_STATE = {
     "cron_schedule_window": None,
 }
 
-# Legacy fixed modes (still used by PeerBerry): name -> interval in minutes.
+# Legacy fixed modes (still found in old state files): name -> interval in minutes.
 BASE_INTERVAL_MINUTES = {"2m": 2, "30m": 30}
 
 # Daily (and multi-day) schedules fire at DAILY_HOUR:00 (cron-job.org timezone).
@@ -79,7 +79,6 @@ DAILY_MODE = "24h"
 DAILY_HOUR = 8
 DAY_MINUTES = 1440
 MAX_INTERVAL_DAYS = 31
-SCHEDULE_MODES = (*BASE_INTERVAL_MINUTES, DAILY_MODE)
 
 # Startup jitter (see apply_startup_jitter()): a random sleep of 0..N whole
 # minutes, N = interval // 2 capped at MAX_JITTER_MINUTES (so a 2 min cadence
@@ -326,13 +325,6 @@ def _patch_schedule(cron_job_id: str, schedule: dict) -> bool:
     return False
 
 
-def ensure_schedule(mode: str, cron_job_id: str, state_file: Path) -> None:
-    """Legacy fixed modes ("2m", "30m", "24h"), see ensure_schedule_interval()."""
-    if mode not in SCHEDULE_MODES:
-        raise ValueError(f"Unknown cron schedule mode: {mode!r}")
-    ensure_schedule_interval(interval_from_mode(mode), cron_job_id, state_file)
-
-
 _KEEP_WINDOW = object()
 
 
@@ -404,7 +396,7 @@ def ensure_schedule_interval(
 
 def set_job_enabled(cron_job_id: str, enabled: bool) -> bool:
     """Enable/disable a cron-job.org job outright (its `job.enabled` flag),
-    as opposed to `ensure_schedule()` which only ever changes HOW OFTEN an
+    as opposed to `ensure_schedule_interval()` which only ever changes HOW OFTEN an
     enabled job fires. Used by monitors that now poll continuously inside
     a single long-running invocation (e.g. swaper_invest_bot.py's invest loop,
     added 2026-08-01) - the external cron-job.org trigger is disabled for

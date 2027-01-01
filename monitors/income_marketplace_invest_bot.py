@@ -77,7 +77,9 @@ from shared.google_sheet import get_geo_platform_snapshot
 from shared.invest_history import invest_history
 from shared.missing_loans import TRANSIENT_GRACE_SECONDS, report_missing_loans
 from shared.notifier import send_income_marketplace_invest_summary_email
-from shared.robot_config import Candidate, add_months, begin_run, build_tracker, get_platform_config, plan_allocations
+from shared.robot_config import (
+    Candidate, add_months, begin_run, build_tracker, get_platform_config, loop_passes, plan_allocations,
+)
 from shared.state import load_state, save_state
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -441,65 +443,73 @@ def run() -> None:
 
             excluded: set = set()
             state = load_state(STATE_FILE, {"missing_loans": {}})
-            for pass_number in range(1, MAX_PASSES + 1):
-                plan, loans = build_plan(page, token, config, tracker, open_names, investable, excluded)
-                log.info("%d loan(s) with status Current.", sum(_is_investable(loan) for loan in loans.values()))
-
-                if pass_number == 1:
-                    # Mail (once) when no listed loan belongs to an originator flagged in the sheet.
-                    seen_names = set()
-                    today = datetime.now(timezone.utc).date()
-                    for loan in loans.values():
-                        config_loan = config.find_loan(loan.get("loan_originator_name"))
-                        if config_loan is not None and _is_investable(loan) and _accepted(loan, config_loan, today):
-                            seen_names.add(config_loan.name)
-                    all_names = sorted(open_names)
-                    report_missing_loans(
-                        PLATFORM, {name: name in seen_names for name in all_names},
-                        state.setdefault("missing_loans", {}),
-                        all_names=all_names, grace_seconds=TRANSIENT_GRACE_SECONDS,
-                    )
-                    save_state(STATE_FILE, state)
-
-                stats["plan"] += [_line_summary(*line) for line in plan]
-                log.info("%d purchase(s) planned (%.2f EUR).", len(plan), sum(amount for *_rest, amount in plan))
-                if MODE != "live" or not plan:
+            # The whole "read, plan, buy" step is repeated while the sheet's "Durée de boucle" lasts.
+            for loop_pass in loop_passes(config):
+                open_names = tracker.investable_names(MIN_INVESTMENT_AMOUNT)
+                if not open_names:
                     break
-                shortfall = False
-                for loan, loan_name, amount in plan:
-                    stats["attempts"] += 1
-                    ok, invested, balance_after, reason = place_investment(page, token, loan, amount, stats["balance_after"])
-                    if ok:
-                        stats["successes"] += 1
-                        stats["total_invested"] += invested
-                        tracker.add(loan_name, invested)
-                        line = _line_summary(loan, loan_name, invested)
-                        stats["invested"].append(line)
-                        invest_history.record(
-                            loan_name, invested, line["rate"], line["term_days"], ref=loan.get("loan_ref"),
+                for pass_number in range(1, MAX_PASSES + 1):
+                    plan, loans = build_plan(page, token, config, tracker, open_names, investable, excluded)
+                    log.info("%d loan(s) with status Current.", sum(_is_investable(loan) for loan in loans.values()))
+
+                    if loop_pass == 1 and pass_number == 1:
+                        # Mail (once) when no listed loan belongs to an originator flagged in the sheet.
+                        seen_names = set()
+                        today = datetime.now(timezone.utc).date()
+                        for loan in loans.values():
+                            config_loan = config.find_loan(loan.get("loan_originator_name"))
+                            if config_loan is not None and _is_investable(loan) and _accepted(loan, config_loan, today):
+                                seen_names.add(config_loan.name)
+                        all_names = sorted(open_names)
+                        report_missing_loans(
+                            PLATFORM, {name: name in seen_names for name in all_names},
+                            state.setdefault("missing_loans", {}),
+                            all_names=all_names, grace_seconds=TRANSIENT_GRACE_SECONDS,
                         )
-                        if invested < amount - 0.01:
+                        save_state(STATE_FILE, state)
+
+                    stats["plan"] += [_line_summary(*line) for line in plan]
+                    log.info("%d purchase(s) planned (%.2f EUR).", len(plan), sum(amount for *_rest, amount in plan))
+                    if MODE != "live" or not plan:
+                        break
+                    shortfall = False
+                    for loan, loan_name, amount in plan:
+                        stats["attempts"] += 1
+                        ok, invested, balance_after, reason = place_investment(page, token, loan, amount, stats["balance_after"])
+                        if ok:
+                            stats["successes"] += 1
+                            stats["total_invested"] += invested
+                            tracker.add(loan_name, invested)
+                            line = _line_summary(loan, loan_name, invested)
+                            stats["invested"].append(line)
+                            invest_history.record(
+                                loan_name, invested, line["rate"], line["term_days"], ref=loan.get("loan_ref"),
+                            )
+                            if invested < amount - 0.01:
+                                shortfall = True
+                                excluded.add(loan["loan_ref"])
+                        else:
+                            if NO_INVESTABLE_AMOUNT_CODE in (reason or ""):
+                                # Loan filled by other investors since the listing was read: not a failure.
+                                log.info("Loan %s already fully funded - skipped.", loan["loan_ref"])
+                                stats["attempts"] -= 1
+                            else:
+                                stats["failures"] += 1
+                                stats["failed_attempts"].append({"label": loan_name, "amount": amount, "reason": reason})
                             shortfall = True
                             excluded.add(loan["loan_ref"])
-                    else:
-                        if NO_INVESTABLE_AMOUNT_CODE in (reason or ""):
-                            # Loan filled by other investors since the listing was read: not a failure.
-                            log.info("Loan %s already fully funded - skipped.", loan["loan_ref"])
-                            stats["attempts"] -= 1
-                        else:
-                            stats["failures"] += 1
-                            stats["failed_attempts"].append({"label": loan_name, "amount": amount, "reason": reason})
-                        shortfall = True
-                        excluded.add(loan["loan_ref"])
-                    stats["balance_after"] = balance_after
+                        stats["balance_after"] = balance_after
 
-                # A loan taken by someone else or whose amount dropped leaves cash unplaced:
-                # read a fresh listing and plan the rest.
-                investable = config.investable_balance(stats["balance_after"])
-                open_names = tracker.investable_names(MIN_INVESTMENT_AMOUNT)
-                if not shortfall or pass_number == MAX_PASSES or investable < MIN_INVESTMENT_AMOUNT or not open_names:
+                    # A loan taken by someone else or whose amount dropped leaves cash unplaced:
+                    # read a fresh listing and plan the rest.
+                    investable = config.investable_balance(stats["balance_after"])
+                    open_names = tracker.investable_names(MIN_INVESTMENT_AMOUNT)
+                    if not shortfall or pass_number == MAX_PASSES or investable < MIN_INVESTMENT_AMOUNT or not open_names:
+                        break
+                    log.info("Part of the plan could not be placed - planning the remaining %.2f EUR (pass %d/%d).", investable, pass_number + 1, MAX_PASSES)
+                invest_history.flush(PLATFORM)
+                if MODE != "live" or investable < MIN_INVESTMENT_AMOUNT:
                     break
-                log.info("Part of the plan could not be placed - planning the remaining %.2f EUR (pass %d/%d).", investable, pass_number + 1, MAX_PASSES)
     except Exception as exc:
         error = str(exc)
         _log_diagnostics("run_error", error=error, traceback=traceback.format_exc())

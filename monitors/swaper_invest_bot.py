@@ -263,8 +263,8 @@ from shared.invest_history import invest_history
 from shared.login_guard import exit_if_login_failed, tracked_login
 from shared.missing_loans import TRANSIENT_GRACE_SECONDS, report_missing_loans
 from shared.robot_config import (
-    Candidate, begin_run, build_tracker, get_platform_config, match_name, months_from_days, plan_allocations,
-    resolve_schedule_minutes,
+    Candidate, begin_run, build_tracker, get_platform_config, loop_passes, match_name, months_from_days,
+    plan_allocations, resolve_schedule_minutes,
 )
 from shared.browser_stealth import human_pause, human_mouse_wander, human_type
 from shared.ci_chrome import goto, is_network_error, real_chrome, set_login_output
@@ -1023,10 +1023,14 @@ def _loan_offer(loan: dict) -> tuple:
     return available, rate
 
 
-def _invest_available_loans(page, loans: list, shares: dict, captured_api_calls: list, groups: list = None) -> list:
+def _invest_available_loans(page, loans: list, shares: dict, captured_api_calls: list, groups: list = None,
+                            reload: bool = False) -> list:
     """See `_invest_loans_via_ui()`. `groups` keeps the originator filter
-    applied to the SPA's list refreshes that follow every buy."""
+    applied to the SPA's list refreshes that follow every buy. `reload`: the
+    page still shows the list of an earlier pass of the run loop."""
     with _originator_filter(page, groups):
+        if reload:
+            goto(page, LOANS_PAGE_URL)
         return _invest_loans_via_ui(page, loans, shares, captured_api_calls)
 
 
@@ -1377,18 +1381,12 @@ def run() -> None:
                 if not selected_originators:
                     log.info("No Swaper loan originator is flagged with 'x' in the Google Sheet - skipping auto-invest.")
                 else:
-                    # Single discovery+invest pass per run (changed 2026-09-10,
-                    # explicit user request: "je ne veux pas de boucle qui check
-                    # en boucle... si rien n'est trouv\u00e9 on s'arr\u00eate et on
-                    # attend le prochain run" - same principle as
-                    # lendermarket_invest_bot.py's invest_selected_lenders()).
-                    # Previously (2026-08-01 through 2026-09-10) this looped
-                    # continuously inside the same Playwright session while the
-                    # balance stayed >= the minimum - that behavior was removed.
-                    # If nothing is available/investable this run, it just
-                    # stops here and the next externally-triggered run
-                    # (cron-job.org) checks again.
-                    try:
+                    # One discovery+invest pass, repeated while the sheet's "Durée de boucle" lasts (empty = a single
+                    # pass). A loan whose purchase failed is not tried again during the run.
+                    refused: set = set()
+                    for loop_pass in loop_passes(config):
+                        if loop_pass > 1:
+                            captured_api_calls.clear()  # the attempts keep their own copies
                         # Availability is checked for every selected originator
                         # REGARDLESS of balance (added 2026-07-26, explicit user
                         # request: "j'ai pas besoin d'attendre d'avoir des sous sur
@@ -1446,13 +1444,14 @@ def run() -> None:
                                 else:
                                     log.info("Originator %r currently has no loans available.", name)
 
-                        report_missing_loans(
-                            "Swaper",
-                            {name: bool(originator_loans.get(name)) for name in selected_originators},
-                            state.setdefault("missing_loans", {}),
-                            all_names=selected_originators,
-                            grace_seconds=TRANSIENT_GRACE_SECONDS,
-                        )
+                        if loop_pass == 1:
+                            report_missing_loans(
+                                "Swaper",
+                                {name: bool(originator_loans.get(name)) for name in selected_originators},
+                                state.setdefault("missing_loans", {}),
+                                all_names=selected_originators,
+                                grace_seconds=TRANSIENT_GRACE_SECONDS,
+                            )
 
                         pass_attempts = []
                         budget_now = config.investable_balance(balance_now)
@@ -1510,7 +1509,7 @@ def run() -> None:
                                 loans_by_name[name] = current_loans
                                 for loan in current_loans:
                                     loan_id = loan.get("id")
-                                    if loan_id is None:
+                                    if loan_id is None or loan_id in refused:
                                         continue
                                     # "amount" is the whole loan (e.g. 1000 EUR); the part
                                     # actually still buyable is "totalSellSharesAmount" -
@@ -1542,7 +1541,8 @@ def run() -> None:
                                 try:
                                     attempts = _with_relogin_retry(
                                         lambda: _invest_available_loans(
-                                            page, loans_by_name[name], shares, captured_api_calls, groups=[group_of[name]]
+                                            page, loans_by_name[name], shares, captured_api_calls, groups=[group_of[name]],
+                                            reload=loop_pass > 1,
                                         )
                                     )
                                 except Exception:
@@ -1557,6 +1557,10 @@ def run() -> None:
                                         tracker.add(name, attempt.get("amount") or 0.0)
                                 _record_history(attempts)
                                 pass_attempts.extend(attempts)
+                                refused.update(
+                                    a.get("loan_id") for a in attempts
+                                    if not a.get("confirmed") or a.get("error") or a.get("not_approved")
+                                )
 
                         investment_attempts.extend(pass_attempts)
 
@@ -1579,16 +1583,10 @@ def run() -> None:
                             # else: nothing confirmed this run - balance/loans are
                             # unchanged, no refresh needed at all.
                         else:
-                            log.info("Nothing to invest this run - stopping, the next scheduled run will check again.")
-                    except Exception as exc:
-                        # Unexpected error during discovery/investing (not one of
-                        # the already-handled per-originator fetch/invest failures
-                        # above, which just `continue` past that one originator) -
-                        # stop the bot immediately rather than keep retrying
-                        # blindly (see run_error's usage below - the summary email
-                        # is still sent regardless).
-                        log.exception("Unexpected error during the invest pass - stopping.")
-                        run_error = str(exc)
+                            log.info("Nothing to invest in this pass.")
+                        invest_history.flush("Swaper")
+                        if DRY_RUN or config.investable_balance(balance_now) < MIN_INVESTMENT_AMOUNT:
+                            break
 
                 # Per-country status snapshot for the summary email (added
                 # 2026-07-31, mirrors send_lendermarket_invest_summary_email()'s

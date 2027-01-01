@@ -1,5 +1,5 @@
 """Configuration des robots d'investissement (Afranga, Income Marketplace, Lendermarket,
-Mintos, Swaper ; PeerBerry pour les colonnes de base)
+Mintos, PeerBerry, Swaper)
 lue depuis l'onglet Google Sheets "config robots".
 
 Structure de l'onglet (une ligne d'en-tête, repérée par la cellule "Nom"
@@ -70,6 +70,12 @@ suivante) :
   durée aléatoire (jitter) entre ces deux bornes avant de démarrer (0min =
   pas d'attente). Les deux bornes sont obligatoires : vide ou invalide = le
   robot s'arrête avec une erreur.
+- Durée de boucle (colonne facultative, ligne de la PLATEFORME, même format que
+  les temps de planification) : pendant un run, le robot relit le marché et
+  achète en boucle pendant cette durée (5h au plus), tant que le solde le permet
+  et dans sa plage horaire. Vide = un seul passage.
+- Pause de boucle (colonne facultative, ligne de la PLATEFORME, en secondes,
+  ex. "0,2" ou "10") : attente entre deux passages de la boucle. Vide = 5 s.
 - Garder non investi (colonne facultative, ligne de la PLATEFORME, en €) :
   somme que le robot laisse non investie. Il n'investit que le solde
   disponible au-delà de cette somme (et seulement si l'excédent atteint le
@@ -93,6 +99,7 @@ suivante) :
 
 import logging
 import re
+import time
 import unicodedata
 from calendar import monthrange
 from dataclasses import dataclass, field
@@ -117,6 +124,9 @@ log = logging.getLogger(__name__)
 CONFIG_SHEET_NAME = "config robots"
 
 DAYS_PER_MONTH = 30.4375
+# A GitHub job is killed after 6 h, startup wait included.
+MAX_LOOP_MINUTES = 300
+DEFAULT_LOOP_PAUSE_SECONDS = 5.0
 
 # Lignes qui ouvrent un nouveau bloc (autres plateformes/sections) et donc
 # terminent le bloc de la plateforme courante - un loan ne porte jamais l'un
@@ -152,6 +162,8 @@ _OPTIONAL_COLUMN_PREFIXES = {
     "include_extendable": "inclure prets extensibles",
     "early_buyback": "early buyback",
     "priority": "priorite",
+    "loop_duration": "duree de boucle",
+    "loop_pause": "pause de boucle",
     "run_start": "plage horaire debut",
     "run_end": "plage horaire fin",
     "probe_companies": "sonde societes de pret",
@@ -371,6 +383,8 @@ class PlatformConfig:
     keep_uninvested: float = 0.0
     country_max_amount: float | None = None
     run_window: tuple | None = None
+    loop_minutes: int | None = None
+    loop_pause_seconds: float | None = None
     probe_minutes: int | None = None
     probe_companies: list = field(default_factory=list)
     probe_primary: bool = True
@@ -507,9 +521,10 @@ def get_platform_config(platform: str) -> PlatformConfig:
         ("schedule_probe", "probe_minutes"),
         ("probe_wait_min", "probe_wait_min_minutes"),
         ("probe_wait_max", "probe_wait_max_minutes"),
+        ("loop_duration", "loop_minutes"),
     ):
         raw = cell(grid[platform_idx], key)
-        minutes = parse_duration_minutes(raw, allow_zero="_wait_" in key)
+        minutes = parse_duration_minutes(raw, allow_zero="_wait_" in key or key == "loop_duration")
         if raw and minutes is None:
             log.warning(
                 "Config robot %s : durée '%s' invalide (ex. '5min', '1h 5min', '2j'), valeur par défaut utilisée.",
@@ -526,6 +541,13 @@ def get_platform_config(platform: str) -> PlatformConfig:
     if keep_raw and keep is None:
         log.warning("Config robot %s : 'Garder non investi' = '%s' invalide (ex. '200'), aucune somme gardée.", platform, keep_raw)
     config.keep_uninvested = max(0.0, keep or 0.0)
+
+    pause_raw = cell(grid[platform_idx], "loop_pause")
+    pause = _parse_number(pause_raw)
+    if pause_raw and (pause is None or pause < 0):
+        log.warning("Config robot %s : 'Pause de boucle' = '%s' invalide (secondes, ex. '0,2'), valeur par défaut utilisée.", platform, pause_raw)
+        pause = None
+    config.loop_pause_seconds = pause
 
     try:
         config.run_window = parse_run_window(cell(grid[platform_idx], "run_start"), cell(grid[platform_idx], "run_end"))
@@ -620,6 +642,22 @@ def begin_run(platform: str, cron_job_id, state_file: Path) -> tuple:
         log.info("%s : hors de la plage horaire du robot (%s), run ignoré.", platform, format_run_window(config.run_window))
         return True, wait_range
     return False, wait_range
+
+
+def loop_passes(config: "PlatformConfig | None", sleep=time.sleep, clock=time.monotonic):
+    """Numéros des passages d'un run : 1, puis 2, 3... tant que dure "Durée de boucle" et que l'heure reste dans
+    la plage du robot, avec "Pause de boucle" entre deux. L'appelant sort dès qu'il n'y a plus rien à faire."""
+    start = clock()
+    yield 1
+    if config is None or not config.loop_minutes:
+        return
+    deadline = start + min(config.loop_minutes, MAX_LOOP_MINUTES) * 60
+    pause = DEFAULT_LOOP_PAUSE_SECONDS if config.loop_pause_seconds is None else config.loop_pause_seconds
+    number = 1
+    while clock() + pause < deadline and in_run_window(config.run_window):
+        sleep(pause)
+        number += 1
+        yield number
 
 
 def is_platform_disabled(platform: str) -> bool:

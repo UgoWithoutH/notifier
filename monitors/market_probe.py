@@ -5,13 +5,13 @@ Un workflow par plateforme (.github/workflows/*-market-probe.yml), séparé des
 bots pour ne pas les ralentir.
 
 Un nom introuvable sur la plateforme est signalé par mail, une seule fois :
-Mintos, Afranga, Loanch et Nectaro dès le premier run (liste complète des
-sociétés), Lendermarket après un scan du marché, Income Marketplace et Swaper
+Mintos, Afranga, Loanch, Nectaro et Peerberry dès le premier run (liste complète
+des sociétés), Lendermarket après un scan du marché, Income Marketplace et Swaper
 après 6 h sans aucun prêt (un nom inconnu ne s'y distingue pas d'une société
 sans prêt). Une société où l'on est investi ("répartition géographique") est
 toujours considérée comme connue sur ces trois plateformes.
 
-Usage : python -m monitors.market_probe <afranga|income|lendermarket|loanch|mintos|nectaro|swaper>
+Usage : python -m monitors.market_probe <afranga|income|lendermarket|loanch|mintos|nectaro|peerberry|swaper>
 
 La session d'une plateforme qui a un bot est partagée avec lui : la sonde la
 réutilise tant qu'elle est valide, sinon elle se connecte et l'enregistre pour
@@ -65,7 +65,7 @@ from shared.market_log import market_log, record_market
 from shared.missing_loans import TRANSIENT_GRACE_SECONDS, report_missing_loans
 from shared.notifier import send_unknown_probe_companies_email
 from shared.robot_config import CONFIG_SHEET_NAME, get_platform_config, match_name, months_from_days
-from shared.session_cache import load_session_state, save_session_state
+from shared.session_cache import get_or_refresh_session, load_session_state, save_session_state
 from shared.state import load_state, save_state
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -97,6 +97,8 @@ LOANCH_500_ATTEMPTS = 3
 NECTARO_LISTING_URL = "https://api.nectaro.eu/api/investment/list"
 NECTARO_PAGE_SIZE = 500
 NECTARO_SESSION_FILE = FOLDER / "nectaro_probe_session_state.json"
+# 100 loans a page and more are refused with HTTP 422 (verified live 2027-01-01).
+PEERBERRY_PAGE_SIZE = 40
 # Loans are bought while the listing is read, so a few may be missed.
 COMPLETE_RATIO = 0.98
 
@@ -631,6 +633,60 @@ def probe_nectaro(config, state: dict, found: dict, known: set) -> None:
     _raise_if_incomplete(problems)
 
 
+def probe_peerberry(config, state: dict, found: dict, known: set) -> None:
+    from monitors import peerberry_invest_bot as bot
+    from monitors import peerberry_monitor as peerberry
+
+    session = requests.Session()
+
+    def get_json(path: str, params: dict | None = None):
+        # The API refuses requests without the browser headers.
+        r = session.get(f"{peerberry.API_BASE}{path}", headers=peerberry._HEADERS, params=params, timeout=30)
+        r.raise_for_status()
+        return r.json()
+
+    # The token lasts 1 h and is shared with the bot.
+    public_id, _ = get_or_refresh_session(
+        session, bot.SESSION_STATE_FILE,
+        fetch_fn=lambda _extra: get_json("/v2/investor/profile")["publicId"],
+        login_fn=lambda: peerberry._login_for_cache(session),
+        platform_name="PeerBerry",
+    )
+    listed = {originator["title"] for originator in get_json("/v1/globals")["originators"]}
+    known.update(listed)
+    for name in config.probe_companies:
+        if listed:
+            found[name] = match_name(name, listed) is not None
+
+    # Not the bot's fetch_loans(): it pre-filters on the lowest rate of the robot's config.
+    today = _today()
+    read, total, offset = set(), 0, 0
+    while True:
+        data = get_json(
+            f"/v1/{public_id}/loans", {"sort": "-loanId", "offset": offset, "pageSize": PEERBERRY_PAGE_SIZE},
+        )
+        loans = data.get("data") or []
+        total = _announced_total(loans, data.get("total"))
+        offset += len(loans)
+        for loan in loans:
+            if loan["loanId"] in read:
+                continue
+            read.add(loan["loanId"])
+            name = match_name(loan.get("loanOriginator"), config.probe_companies)
+            if name is None or loan.get("allowedToInvest") is False:
+                continue
+            market_log.record(
+                "primaire", name, loan["loanId"], loan.get("interestRate"),
+                months_from_days(loan.get("remainingTerm"), today), loan.get("availableToInvest"),
+            )
+        if not loans or offset >= total:
+            break
+    log.info("PeerBerry: %d of %d loans read.", len(read), total)
+    problems = []
+    _check_complete(problems, "PeerBerry", len(read), total)
+    _raise_if_incomplete(problems)
+
+
 # argument : (nom dans "config robots", sonde)
 PROBES = {
     "afranga": ("Afranga", probe_afranga),
@@ -639,6 +695,7 @@ PROBES = {
     "loanch": ("Loanch", probe_loanch),
     "mintos": ("Mintos", probe_mintos),
     "nectaro": ("Nectaro", probe_nectaro),
+    "peerberry": ("Peerberry", probe_peerberry),
     "swaper": ("Swaper", probe_swaper),
 }
 # Platforms where a company without loans can look unknown: one invested in is known, and the value is the wait

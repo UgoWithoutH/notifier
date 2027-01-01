@@ -35,7 +35,7 @@ log = logging.getLogger(__name__)
 
 MARKET_SHEET_NAME = "marché robots"
 # L'ordre donne le bloc de colonnes de chaque plateforme dans l'onglet : ajouter les nouvelles à la fin.
-PLATFORMS = ["Afranga", "Income Marketplace", "Lendermarket", "Mintos", "Swaper", "Loanch", "Nectaro"]
+PLATFORMS = ["Afranga", "Income Marketplace", "Lendermarket", "Mintos", "Swaper", "Loanch", "Nectaro", "Peerberry"]
 HEADERS = ["Date", "Société", "Marché", "Durée", "Taux %", "Volume €", "Décote / prime %", "Heures vues"]
 BLOCK_STRIDE = len(HEADERS)
 FIRST_DATA_ROW = 4

@@ -69,7 +69,7 @@ from shared.invest_history import invest_history
 from shared.missing_loans import TRANSIENT_GRACE_SECONDS, report_missing_loans
 from shared.notifier import send_afranga_invest_summary_email
 from shared.robot_config import (
-    DAYS_PER_MONTH, Candidate, begin_run, build_tracker, get_platform_config, plan_allocations,
+    DAYS_PER_MONTH, Candidate, begin_run, build_tracker, get_platform_config, loop_passes, plan_allocations,
 )
 from shared.session_cache import get_or_refresh_session
 from shared.state import load_state, save_state
@@ -494,13 +494,15 @@ def execute_market(session: requests.Session, market: MarketRows, lines: list, t
     return refused
 
 
-def run_markets(session, tracker, config, stats: dict, budget: float, build, on_listing) -> None:
+def run_markets(session, tracker, config, stats: dict, budget: float, build, on_listing, excluded: set | None = None) -> bool:
     """Plans both markets together (`build(budget, excluded)` -> ({market:
     MarketRows}, lines)) and buys, one cart per market in the order of the dict.
     Lines refused when added to the cart (loan taken, amount changed) leave part
     of the budget unplaced: fresh listings are then read without them and the
-    rest planned, up to MAX_PASSES."""
-    excluded: set = set()
+    rest planned, up to MAX_PASSES. `excluded` keeps the refused lines from one
+    call to the next. False when a confirmation was refused: trying again would
+    only fail again."""
+    excluded = set() if excluded is None else excluded
     for pass_number in range(1, MAX_PASSES + 1):
         markets, lines = build(budget, excluded)
         if pass_number == 1:
@@ -513,8 +515,9 @@ def run_markets(session, tracker, config, stats: dict, budget: float, build, on_
         budget = config.investable_balance(stats["balance_after"]) if MODE == "live" else budget - sum(line.cost for line in lines)
         excluded |= {_row_key(line.market, line.row) for line in refused}
         # A refused confirmation (not only refused lines) is not retried.
-        if MODE != "live" or not refused or pass_number == MAX_PASSES or stats["failures"] - failures_before > len(refused) or budget < MIN_INVESTMENT_AMOUNT:
-            break
+        confirm_refused = stats["failures"] - failures_before > len(refused)
+        if MODE != "live" or not refused or pass_number == MAX_PASSES or confirm_refused or budget < MIN_INVESTMENT_AMOUNT:
+            return not confirm_refused
         log.info("Part of the plan could not be placed - planning the remaining %.2f EUR (pass %d/%d).", budget, pass_number + 1, MAX_PASSES)
 
 
@@ -633,7 +636,16 @@ def run() -> None:
                 )
             return markets, lines
 
-        run_markets(session, tracker, config, stats, investable, build, check_originators)
+        excluded: set = set()
+        for loop_pass in loop_passes(config):
+            keep_going = run_markets(
+                session, tracker, config, stats, investable, build,
+                check_originators if loop_pass == 1 else lambda _markets: None, excluded,
+            )
+            invest_history.flush("Afranga")
+            investable = config.investable_balance(stats["balance_after"])
+            if MODE != "live" or not keep_going or investable < MIN_INVESTMENT_AMOUNT:
+                break
     except Exception as exc:
         error = str(exc)
         _log_diagnostics("run_error", error=error, traceback=traceback.format_exc())

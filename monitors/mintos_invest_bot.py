@@ -105,6 +105,7 @@ from shared.robot_config import (
     LoanConfig,
     PlatformConfig,
     _norm,
+    loop_passes,
     begin_run,
     build_tracker,
     get_platform_config,
@@ -692,8 +693,34 @@ def invest_notes(session: requests.Session, balance: float, config: PlatformConf
         log.warning("Secondary market purchases paused after a failed purchase flow, primary market only.")
         skipped_markets.add("secondary")
 
+    for loop_pass in loop_passes(config):
+        try:
+            keep_going = _invest_pass(
+                session, config, state, stats, tracker, headers, lenders, today, excluded, skipped_markets,
+                loop_pass == 1,
+            )
+        except Exception as exc:
+            if loop_pass == 1:
+                raise
+            # Returned, not raised: the purchases of the earlier passes must still be reported.
+            stats["problems"].append(str(exc))
+            _log_invest_diagnostics("run_error", error=str(exc), traceback=traceback.format_exc())
+            log.exception("Unexpected error during the Mintos auto-invest loop.")
+            break
+        invest_history.flush("Mintos")
+        if not keep_going or config.investable_balance(stats["balance_after"]) < MIN_INVESTMENT_AMOUNT:
+            break
+    return stats
+
+
+def _invest_pass(session: requests.Session, config: PlatformConfig, state: dict, stats: dict, tracker, headers: dict,
+                 lenders: list, today: date, excluded: set, skipped_markets: set, first_reading: bool) -> bool:
+    """Reads the listings and buys what the plan allows. False: no further pass in this run."""
+    # The loop repeats this many times: the full listings are only kept for its first pass.
+    trace = _log_invest_diagnostics if first_reading else (lambda *_args, **_fields: None)
+    fatal = False
     for pass_number in range(1, MAX_PASSES + 1):
-        first_pass = pass_number == 1
+        first_pass = first_reading and pass_number == 1
         open_names = tracker.investable_names(
             MIN_INVESTMENT_AMOUNT, list(dict.fromkeys(config.active_names() + config.secondary_names())),
         )
@@ -737,7 +764,7 @@ def invest_notes(session: requests.Session, balance: float, config: PlatformConf
                     lookup[isin] = (name, rate, "primary", 1.0)
                     raw[isin] = note
                 log.info("%s: %d primary note(s), %d rejected by the sheet rules.", name, len(notes), len(rejections))
-                _log_invest_diagnostics(
+                trace(
                     "listing", pass_number=pass_number, lender=name, lender_ids=ids, notes=len(notes),
                     rejected=len(rejections), rejections=rejections[:MAX_DIAGNOSTICS_ROWS],
                 )
@@ -771,12 +798,12 @@ def invest_notes(session: requests.Session, balance: float, config: PlatformConf
                     raw[share_id] = share
                     share_prices[share_id] = price
                 log.info("%s: %d share(s) on sale, %d rejected by the sheet rules.", name, len(shares), len(rejections))
-                _log_invest_diagnostics(
+                trace(
                     "listing", pass_number=pass_number, secondary=True, lender=name, lender_ids=ids,
                     shares=len(shares), rejected=len(rejections), rejections=rejections[:MAX_DIAGNOSTICS_ROWS],
                 )
 
-        _log_invest_diagnostics(
+        trace(
             "candidates", pass_number=pass_number, count=len(candidates),
             candidates=[
                 {"id": c.id, "lender": c.loan_name, "market": lookup[c.id][2], "available_eur": c.available,
@@ -791,7 +818,8 @@ def invest_notes(session: requests.Session, balance: float, config: PlatformConf
         plan = cents_plan(
             plan_allocations(candidates, tracker, budget, MIN_INVESTMENT_AMOUNT), lookup, config, share_prices,
         )
-        _log_invest_diagnostics("plan", pass_number=pass_number, budget=budget, plan=plan)
+        if plan or first_reading:
+            _log_invest_diagnostics("plan", pass_number=pass_number, budget=budget, plan=plan)
         if not plan:
             log.info("%d candidate note(s), nothing fundable (investable=%.2f EUR).", len(candidates), budget)
             break
@@ -871,7 +899,8 @@ def invest_notes(session: requests.Session, balance: float, config: PlatformConf
             break
         if not failed or config.investable_balance(stats["balance_after"]) < MIN_INVESTMENT_AMOUNT:
             break
-    return stats
+    # An unreadable listing or a broken / paused purchase flow would only repeat itself.
+    return not (DRY_RUN or fatal or stats["problems"] or time.time() < float(state.get("purchase_blocked_until") or 0))
 
 
 # ------------------------------------------------------------------------- run

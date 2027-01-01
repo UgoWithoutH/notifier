@@ -360,6 +360,38 @@ class NectaroProbeTest(unittest.TestCase):
         self.assertEqual(found, {"SIA Abele Finance": True, "Nobody": False})
 
 
+class PeerberryProbeTest(unittest.TestCase):
+    def test_every_page_is_read_without_the_bot_filters(self):
+        def loan(loan_id, originator, allowed=True):
+            return {"loanId": loan_id, "loanOriginator": originator, "interestRate": 8.5, "remainingTerm": 719,
+                    "availableToInvest": 100, "allowedToInvest": allowed}
+
+        loans = [loan(3, "Si Baltic LLC"), loan(2, "CrediWise"), loan(1, "Si Baltic LLC", allowed=False)]
+        listings = []
+
+        def get(url, **kwargs):
+            response = mock.Mock()
+            if url.endswith("/loans"):
+                listings.append(kwargs["params"])
+                offset = kwargs["params"]["offset"]
+                response.json.return_value = {"data": loans[offset:offset + 2], "total": 3}
+            else:
+                response.json.return_value = {"originators": [{"title": "Si Baltic LLC"}, {"title": "CrediWise"}]}
+            return response
+
+        session = mock.Mock()
+        session.get.side_effect = get
+        config = mock.Mock(probe_companies=["Si Baltic LLC", "Nobody"])
+        found = {}
+        with mock.patch.object(probe.requests, "Session", return_value=session), \
+                mock.patch.object(probe, "get_or_refresh_session", return_value=("id", {})), \
+                mock.patch.object(probe.market_log, "record") as record:
+            probe.probe_peerberry(config, {}, found, set())
+        self.assertEqual(listings, [{"sort": "-loanId", "offset": offset, "pageSize": 40} for offset in (0, 2)])
+        self.assertEqual([call.args[:3] for call in record.call_args_list], [("primaire", "Si Baltic LLC", 3)])
+        self.assertEqual(found, {"Si Baltic LLC": True, "Nobody": False})
+
+
 class TermInMonthsTest(unittest.TestCase):
     def test_whole_months_stay_in_their_tranche(self):
         def tranche(months):

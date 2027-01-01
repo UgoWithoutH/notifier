@@ -76,6 +76,7 @@ from shared.robot_config import (
     build_tracker,
     get_platform_config,
     begin_run,
+    loop_passes,
     match_name,
     months_from_days,
     plan_allocations,
@@ -750,14 +751,38 @@ def invest_selected_lenders(
         except Exception:
             log.exception("Could not read the live investments - caps use the (possibly stale) geographic sheet this run.")
 
-    active_names = config.active_names()
     search_state = search_state if search_state is not None else {}
     excluded: set = set()
     relevant_countries = set()
+    for loop_pass in loop_passes(config):
+        try:
+            _invest_pass(session, config, stats, tracker, search_state, excluded, relevant_countries, loop_pass == 1)
+        except Exception as exc:
+            if loop_pass == 1:
+                raise
+            # Returned, not raised: the purchases of the earlier passes must still be reported.
+            stats["error"] = str(exc)
+            _log_invest_diagnostics("run_error", error=str(exc), traceback=traceback.format_exc())
+            log.exception("Unexpected error during the Lendermarket auto-invest loop.")
+            break
+        invest_history.flush("Lendermarket")
+        if DRY_RUN or config.investable_balance(stats["balance_after"]) < MIN_INVESTMENT_AMOUNT:
+            break
+
+    stats["country_status"] = tracker.country_status(relevant_countries)
+    stats["originator_cap_status"] = tracker.loan_cap_status()
+    return stats
+
+
+def _invest_pass(session: requests.Session, config: PlatformConfig, stats: dict, tracker, search_state: dict,
+                 excluded: set, relevant_countries: set, first_reading: bool) -> None:
+    """Reads the listings and buys what the plan allows. `excluded`: loans refused during the run."""
+    active_names = config.active_names()
+    balance = stats["balance_before"]
     # A loan refused (taken by someone else, amount changed) leaves part of the
     # budget unplaced: the listing is read again without it and the rest planned.
     for pass_number in range(1, MAX_PASSES + 1):
-        first_pass = pass_number == 1
+        first_pass = first_reading and pass_number == 1
         # Lenders at their own / country cap cannot be bought from: they are not even fetched.
         open_names = tracker.investable_names(MIN_INVESTMENT_AMOUNT)
         loans_by_name, found, listing_complete = (
@@ -876,10 +901,6 @@ def invest_selected_lenders(
             break
         log.info("Part of the plan could not be placed - planning the remaining %.2f EUR (pass %d/%d).", remaining, pass_number + 1, MAX_PASSES)
 
-    stats["country_status"] = tracker.country_status(relevant_countries)
-    stats["originator_cap_status"] = tracker.loan_cap_status()
-    return stats
-
 
 def run() -> None:
     # Before the startup wait: schedule check against the sheet + stop if no market is active.
@@ -959,6 +980,7 @@ def run() -> None:
                     session, balance, config, geo_snapshot, search_state=state.setdefault("lender_search", {}),
                                         investor_id=investor_id,
                 )
+                invest_error = invest_stats.get("error")
             except Exception as exc:
                 invest_error = str(exc)
                 invest_stats = {"balance_before": balance, "balance_after": balance, "invest_attempts": 0}
