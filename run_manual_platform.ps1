@@ -1,7 +1,8 @@
 <#
-Runs the manual-login helpers for Mintos, Lande and Twino, one
-after the other. All three also run in the "Diversification Reports (anti-bot)"
+Runs the manual-login helpers for Mintos, Lande, Twino and Iuvo, one
+after the other. The first three also run in the "Diversification Reports (anti-bot)"
 workflow; use this script for a local run or if a platform fails there.
+Iuvo's reCAPTCHA has to be ticked by hand here (its own GitHub job ticks it).
 They open a real browser window and may need you to solve a
 CAPTCHA/Turnstile challenge by hand - just follow the on-screen prompts.
 Each platform still runs even if another one fails.
@@ -28,7 +29,6 @@ Usage: .\run_manual_platform.ps1
 # clear it with: Remove-Item Env:\REPORT_DATE
 #
 # .\.venv\Scripts\python.exe -m diversification.swaper_diversification              # Swaper
-# .\.venv\Scripts\python.exe -m diversification.iuvo_diversification                # Iuvo
 # .\.venv\Scripts\python.exe -m diversification.afranga_diversification             # Afranga
 # .\.venv\Scripts\python.exe -m diversification.bienpreter_diversification          # Bienpreter
 # .\.venv\Scripts\python.exe -m diversification.lendermarket_diversification        # Lendermarket
@@ -75,6 +75,16 @@ function Invoke-Platforms {
     Write-Host "`n=== Twino ===" -ForegroundColor Cyan
     .\.venv\Scripts\python.exe -m diversification.twino_get_session
     $script:twinoExit = $LASTEXITCODE
+
+    Write-Host "`n=== Iuvo ===" -ForegroundColor Cyan
+    # No REPORT_DATE_MONTHS handling: one run per month (the session is reused while still valid).
+    $script:iuvoExit = 0
+    $months = if ($reportDates) { $reportDates } else { @($null) }
+    foreach ($date in $months) {
+        if ($date) { $env:REPORT_DATE = $date }
+        .\.venv\Scripts\python.exe -m diversification.iuvo_diversification
+        if ($LASTEXITCODE -ne 0) { $script:iuvoExit = $LASTEXITCODE }
+    }
 }
 
 if (-not $StartMonth -and -not $EndMonth) {
@@ -85,6 +95,7 @@ if (-not $StartMonth -and -not $EndMonth) {
     Write-Host ("Mintos: {0}" -f $(if ($mintosExit -eq 0) { "OK" } else { "FAILED (exit $mintosExit)" }))
     Write-Host ("Lande:  {0}" -f $(if ($landeExit -eq 0) { "OK" } else { "FAILED (exit $landeExit)" }))
     Write-Host ("Twino:  {0}" -f $(if ($twinoExit -eq 0) { "OK" } else { "FAILED (exit $twinoExit)" }))
+    Write-Host ("Iuvo:   {0}" -f $(if ($iuvoExit -eq 0) { "OK" } else { "FAILED (exit $iuvoExit)" }))
     exit 0
 }
 
@@ -129,3 +140,4 @@ Write-Host "`n=== Summary ===" -ForegroundColor Cyan
 Write-Host ("Mintos: {0}" -f $(if ($mintosExit -eq 0) { "OK" } else { "FAILED (exit $mintosExit)" }))
 Write-Host ("Lande:  {0}" -f $(if ($landeExit -eq 0) { "OK" } else { "FAILED (exit $landeExit)" }))
 Write-Host ("Twino:  {0}" -f $(if ($twinoExit -eq 0) { "OK" } else { "FAILED (exit $twinoExit)" }))
+Write-Host ("Iuvo:   {0}" -f $(if ($iuvoExit -eq 0) { "OK" } else { "FAILED (exit $iuvoExit)" }))

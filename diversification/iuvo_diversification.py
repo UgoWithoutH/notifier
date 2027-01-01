@@ -1,35 +1,24 @@
 """Iuvo (iuvo-group.com) portfolio balance + loan-originator diversification
 fetcher.
 
-REWRITTEN 2026-07-27 to use plain `requests` instead of Playwright (no
-browser at all) - same technique as bricks_diversification.py/
-monefit_diversification.py/goandgrow_diversification.py. The original
-Playwright-based version (verified working end-to-end the same day, prior
-to this rewrite) was replaced after network-capturing a real login: despite
-Cloudflare fronting tbp2p.iuvo-group.com (`cf-ray`/`server: cloudflare`
-response headers, and a passive `cdn-cgi/challenge-platform` JS beacon
-observed during normal page loads), a direct non-browser `requests` POST to
-the login endpoint is NOT blocked - confirmed 2026-07-27 end-to-end against
-the real account (login + balance/originator breakdown + date-filtered
-account statement all succeeded with a plain `requests.Session()`). No
-storage_state/cookie persistence across runs is implemented either, same
-as bricks/monefit/goandgrow - logging in fresh every run is cheap.
+The data is read with plain `requests`; only the login goes through the real
+Chrome (persistent profile), because since 2027-01-01 the server asks for a
+reCAPTCHA v2 ("FO303 Invalid captcha!" on a plain HTTP login, also from a
+residential IP). On a GitHub runner the script ticks its box (xdotool, under
+xvfb-run), locally the user does. An image puzzle is never solved by the
+script: such a run has to be done locally (run_manual_platform.ps1).
 
 Underlying architecture: legacy "TeleBid/TB p2p" white-label engine (the
 same backend engine also runs Swaper - see swaper_diversification.py -
 but that's a separate deployment; don't assume this pure-HTTP technique
 transfers there without re-testing).
 
-Auth mechanism: `POST https://tbp2p.iuvo-group.com/p2p-ui/?p0=login;=en_US;
-randn=<random 0..1>` with form-urlencoded body `login=<email>&password=
-<password>` returns `{"result": {"session_token": "<32-char hex>", ...},
-"status": {"status": "ok"}}` - this `session_token` (NOT a cookie) must be
-passed as the `p2=` query-string param on every subsequent
-tbp2p.iuvo-group.com API call. `token_expiration_seconds` is only 300 (5
-minutes), but a full run of this script takes a few seconds, well within
-that window - no refresh logic implemented. A `PHPSESSID` cookie is also
-set by the main iuvo-group.com WordPress site (harmless/unused by the API
-calls themselves; `requests.Session()` carries it automatically anyway).
+Auth mechanism: the login page's script stores the accepted login's
+`session_token` in a cookie of the same name; it must be passed as the `p2=`
+query-string param on every subsequent tbp2p.iuvo-group.com API call.
+`token_expiration_seconds` is only 300 (5 minutes); an expired token is
+answered with HTTP 200 and a JSON error (code RMA003), on which _api_get()
+logs in again.
 
 Data sources (both real endpoints, found 2026-07-27 by capturing a
 Playwright-driven browser's network traffic during exploration):
@@ -214,7 +203,12 @@ log = logging.getLogger("iuvo_diversification")
 from shared.google_sheet import country_name_key, french_country_name, with_countries
 from shared.flow_types import report_unknown_flow_types
 from shared.login_guard import exit_if_login_failed, tracked_login
-from shared.ci_chrome import capture_evidence, sync_playwright
+from playwright.sync_api import Error as PlaywrightError
+
+from monitors.lendermarket_browser_login import _viewport_origin
+from shared.browser_stealth import human_pause, human_type
+from shared.ci_chrome import IN_CI, capture_evidence, click_screen, goto, real_chrome, sync_playwright
+from shared.session_cache import save_session_state
 
 ORIGINATORS_PAGE_URL = "https://iuvo-group.com/en/originators/"
 _ORIGINATOR_ROW_RE = re.compile(
@@ -311,8 +305,12 @@ XIRR_CASHFLOWS_STATE_FILE = Path(__file__).parent / "iuvo_xirr_cashflows_state.j
 XIRR_CASHFLOWS_STATE_DEFAULT = {"monthly_summaries": {}, "last_fetched_month": None}
 # One statement query per calendar day (real deposit dates, true daily balances) - see shared/daily_balances.py.
 DAILY_STATE_FILE = Path(__file__).parent / "iuvo_daily_state.json"
-# The statement session token lives ~300s: log in again after this many seconds of daily fetching.
-SESSION_TOKEN_MAX_AGE_SECONDS = 200
+CHROME_PROFILE_DIR = os.path.join(os.path.expanduser("~"), ".iuvo_chrome_profile")
+CHROME_DEBUG_PORT = 9337
+LOGIN_WAIT_SECONDS = 30
+CAPTCHA_WAIT_SECONDS = 300  # time left to the user to tick the reCAPTCHA
+# From the left edge of the reCAPTCHA widget to the centre of its box.
+CHECKBOX_OFFSET_X = 28
 # Conservative floor for the one-time yearly scan used to find the
 # account's real inception year (see _find_first_active_year()) - well
 # before Iuvo existed, just a safety bound on the scan length.
@@ -335,63 +333,108 @@ def _parse_amount(text):
         return None
 
 
+def _session_token_cookie(context) -> str | None:
+    """Set by the login page's own script once the login is accepted."""
+    return next((c["value"] for c in context.cookies() if c["name"] == "session_token" and c["value"]), None)
+
+
+def _captcha_answer(page) -> str:
+    """Non-empty once the reCAPTCHA box has been ticked."""
+    try:
+        return page.evaluate("() => window.grecaptcha?.getResponse?.() || ''")
+    except PlaywrightError:  # the page is navigating
+        return ""
+
+
+def _tick_captcha_box(page, origin: tuple) -> bool:
+    """Clicks the reCAPTCHA box with real X events, `origin` being the screen position of the page's top left corner.
+    False while the box is not displayed."""
+    try:
+        for frame in page.frames:
+            if "/recaptcha/" not in frame.url or "/anchor" not in frame.url:
+                continue
+            widget = frame.frame_element()
+            if not widget.is_visible():
+                continue
+            widget.scroll_into_view_if_needed()
+            human_pause()
+            box = widget.bounding_box()
+            click_screen(round(origin[0] + box["x"] + CHECKBOX_OFFSET_X), round(origin[1] + box["y"] + box["height"] / 2))
+            log.info("Clicked the reCAPTCHA box.")
+            return True
+    except PlaywrightError as exc:  # the widget is still loading
+        log.warning("Could not click the reCAPTCHA box yet: %s", exc)
+    return False
+
+
+def _submit_login_form(page, context) -> str:
+    human_type(page.locator("#p2p_login_form_login"), IUVO_EMAIL)
+    human_pause()
+    human_type(page.locator("#p2p_login_form_password"), IUVO_PASSWORD)
+    human_pause()
+    button = page.locator("#p2p_login_form_login_btn")
+    # Measured before the reCAPTCHA shows up: its frame would hide the pointer from the page.
+    origin = _viewport_origin(page) if IN_CI else None
+    button.click()
+    if not IN_CI:
+        log.warning("If Chrome shows the reCAPTCHA box, tick it: the form is then submitted for you.")
+    deadline = time.monotonic() + (LOGIN_WAIT_SECONDS if IN_CI else CAPTCHA_WAIT_SECONDS)
+    submitted = ""
+    clicked = False
+    while not (token := _session_token_cookie(context)) and time.monotonic() < deadline:
+        answer = _captcha_answer(page)
+        if answer and answer != submitted:  # the box has been ticked
+            button.click()
+            submitted = answer
+        elif origin and not answer and not clicked:
+            clicked = _tick_captcha_box(page, origin)
+        page.wait_for_timeout(500)
+    if not token:
+        capture_evidence("iuvo_login_challenge.png", page=page)
+        raise RuntimeError(f"Iuvo login failed: {page.locator('#p2p_login_form_err').inner_text().strip() or 'no session token'}")
+    return token
+
+
 @tracked_login()
 def login(session: requests.Session) -> str:
-    """Log in to Iuvo via a direct POST to its legacy TeleBid backend (no
-    browser - see module docstring). Returns the `session_token` ("p2")
-    that must be passed on every subsequent API call."""
+    """Logs in to Iuvo in the real Chrome: its server asks for a reCAPTCHA ("FO303 Invalid captcha!" on a plain HTTP
+    login), ticked by the script on a runner and by the user locally. Returns the `session_token` ("p2") that must be passed on every subsequent
+    API call."""
     log.info("Logging in to Iuvo as %s...", IUVO_EMAIL)
-    # Cheap warm-up GET of the login page - not strictly required (the
-    # login POST works fine without it too), but mirrors a real browser's
-    # navigation and picks up the WordPress PHPSESSID cookie.
-    session.get(LOGIN_PAGE_URL, timeout=30)
-
-    resp = session.post(
-        f"{API_BASE}/p2p-ui/?p0=login;=en_US;randn={random.random()}",
-        data={"login": IUVO_EMAIL, "password": IUVO_PASSWORD},
-        headers={"Referer": LOGIN_PAGE_URL, "Origin": "https://iuvo-group.com"},
-        timeout=30,
-    )
-    if resp.status_code != 200:
-        raise RuntimeError(f"Iuvo login failed: HTTP {resp.status_code} - {resp.text[:300]}")
-
-    data = resp.json()
-    if (data.get("status") or {}).get("status") != "ok":
-        raise RuntimeError(f"Iuvo login failed: {data!r}")
-
-    session_token = (data.get("result") or {}).get("session_token")
-    if not session_token:
-        raise RuntimeError(f"Iuvo login did not return a session_token: {data!r}")
+    with sync_playwright() as p, real_chrome(p, CHROME_PROFILE_DIR, CHROME_DEBUG_PORT) as context:
+        page = context.new_page()
+        goto(page, LOGIN_PAGE_URL)
+        # Forget the previous login kept by the profile. The page's own failure counter must be reset too: from 3 on,
+        # its script silently ignores "Login" until the reCAPTCHA, which it does not show on load, is ticked.
+        page.evaluate("() => { localStorage.removeItem('session'); localStorage.setItem('invalid_login_attempts', 0); }")
+        context.clear_cookies(name="session_token")
+        goto(page, LOGIN_PAGE_URL)
+        try:
+            # The cookie banner hides the form.
+            page.get_by_role("button", name="Use necessary cookies only").click(timeout=5_000)
+        except Exception:
+            log.info("No cookie banner to close.")
+        session_token = _submit_login_form(page, context)
+        session.headers["User-Agent"] = page.evaluate("navigator.userAgent")
 
     log.info("Logged in successfully.")
+    session.iuvo_token = session_token
     return session_token
 
 
-def capture_login_page() -> None:
-    """Screenshot of the public login page (nothing filled in) and log of its form, to see what was added to it.
-    The site hides its reCAPTCHA from a new visitor until the server answers FO303 ("Invalid captcha!"). Best
-    effort: never raises."""
-    try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(channel="chrome")
-            page = browser.new_page(viewport={"width": 1280, "height": 900})
-            page.goto(LOGIN_PAGE_URL, wait_until="load", timeout=60_000)
-            try:
-                # The cookie banner hides the form.
-                page.get_by_role("button", name="Use necessary cookies only").click(timeout=10_000)
-            except Exception:
-                log.info("No cookie banner to close.")
-            page.wait_for_timeout(3000)  # the site's scripts show/hide parts of the form
-            captcha = page.locator(".g-recaptcha")
-            log.info(
-                "Login form fields: %s - reCAPTCHA %s.",
-                page.locator("#p2p_login_form input").evaluate_all("els => els.map(e => e.id || e.name || e.type)"),
-                "visible" if captcha.is_visible() else "hidden" if captcha.count() else "absent",
-            )
-            capture_evidence("iuvo_login_challenge.png", page=page)
-            browser.close()
-    except Exception:
-        log.exception("Could not capture the Iuvo login page.")
+def _api_get(session: requests.Session, path: str, session_token: str, params: dict, headers: dict) -> requests.Response:
+    """Authenticated GET. The token only lives a few minutes and an expired one is answered with HTTP 200 and a JSON
+    error, which would read as an empty page: log in again (once), and raise on any such error."""
+    for may_log_in in (True, False):
+        token = getattr(session, "iuvo_token", session_token)  # a later login() replaces the caller's token
+        resp = session.get(f"{API_BASE}{path}", params={**params, "p2": token}, headers=headers, timeout=30)
+        if may_log_in and '"RMA003"' in resp.text[:200]:
+            log.info("Iuvo session expired - logging in again.")
+            save_session_state(session, SESSION_STATE_FILE, extra={"session_token": login(session)})
+            continue
+        if '"ui_error"' in resp.text[:200]:
+            raise RuntimeError(f"Iuvo {params.get('p0')} failed: {resp.text[:200]}")
+        return resp
 
 
 def fetch_balance_and_originators(session: requests.Session, session_token: str) -> dict:
@@ -399,14 +442,13 @@ def fetch_balance_and_originators(session: requests.Session, session_token: str)
     originator breakdown from the overview_page's embedded
     `var investors = [...]` JS literal. See module docstring."""
     log.info("Fetching Iuvo overview page (balance + loan-originator breakdown)...")
-    resp = session.get(
-        f"{API_BASE}/p2p-ui/v2/app",
+    resp = _api_get(
+        session, "/p2p-ui/v2/app", session_token,
         params={
-            "p0": "overview_page", "p2": session_token, "lang": "en_US",
+            "p0": "overview_page", "lang": "en_US",
             "screen_width": 1280, "screen_height": 720,
         },
         headers={"Referer": "https://iuvo-group.com/en/dashboard/"},
-        timeout=30,
     )
     if resp.status_code != 200:
         raise RuntimeError(f"Iuvo overview_page returned HTTP {resp.status_code}")
@@ -453,15 +495,14 @@ def fetch_investment_statuses(session: requests.Session, session_token: str) -> 
     total_pages = 1
     page_num = 0
     while page_num < total_pages:
-        resp = session.get(
-            f"{API_BASE}/p2p-ui/v2/app",
+        resp = _api_get(
+            session, "/p2p-ui/v2/app", session_token,
             params={
-                "p0": "my_investments_page", "p2": session_token, "lang": "en_US",
+                "p0": "my_investments_page", "lang": "en_US",
                 "page_loans_count": 100, "page_num": page_num,
                 "screen_width": 1280, "screen_height": 720,
             },
             headers={"Referer": "https://iuvo-group.com/en/dashboard/"},
-            timeout=30,
         )
         resp.raise_for_status()
         total_pages_match = re.search(r"var totalPages = Number\('(\d+)'\)", resp.text)
@@ -512,11 +553,10 @@ def fetch_loan_details(session: requests.Session, session_token: str, loan_id: s
     ("3-15"/"16-30"/"31-60"/"60+ days delay", the first three seen live
     2026-10-16) or "In recovery" (not seen, inferred from the table's
     filter)."""
-    resp = session.get(
-        f"{API_BASE}/p2p-ui/app",
-        params={"p0": "loan_information", "p2": session_token, "lang": "en_US", "loan_id": loan_id},
+    resp = _api_get(
+        session, "/p2p-ui/app", session_token,
+        params={"p0": "loan_information", "lang": "en_US", "loan_id": loan_id},
         headers={"Referer": "https://iuvo-group.com/en/dashboard/", "X-Requested-With": "XMLHttpRequest"},
-        timeout=30,
     )
     resp.raise_for_status()
     text = re.sub(r"<script.*?</script>|<style.*?</style>", " ", resp.text, flags=re.S)
@@ -622,21 +662,19 @@ def fetch_statement_summary(session: requests.Session, session_token: str, inves
         log_level, "Fetching Iuvo account-statement transactions (investor_account_id=%s, date range %s to %s)...",
         investor_account_id, date_from, date_to,
     )
-    resp = session.get(
-        f"{API_BASE}/p2p-ui/v2/app",
+    resp = _api_get(
+        session, "/p2p-ui/v2/app", session_token,
         params={
             "p0": "account_statement_grouped_page",
             "investor_account_id": investor_account_id,
             "trans_category": "all",
             "date_from": date_from,
             "date_to": date_to,
-            "p2": session_token,
             "lang": "en_US",
             "screen_width": 1280,
             "screen_height": 720,
         },
         headers={"Referer": "https://iuvo-group.com/en/account-statement/"},
-        timeout=30,
     )
     if resp.status_code != 200:
         raise RuntimeError(f"Iuvo filtered account_statement_grouped_page returned HTTP {resp.status_code}")
@@ -700,14 +738,13 @@ def _fetch_investor_account_id(session: requests.Session, session_token: str) ->
     """Fetch the unfiltered account_statement_grouped_page just to scrape
     `investor_account_id` out of it (see module docstring)."""
     log.info("Fetching Iuvo account-statement page (to find investor_account_id)...")
-    resp = session.get(
-        f"{API_BASE}/p2p-ui/v2/app",
+    resp = _api_get(
+        session, "/p2p-ui/v2/app", session_token,
         params={
-            "p0": "account_statement_grouped_page", "p2": session_token, "lang": "en_US",
+            "p0": "account_statement_grouped_page", "lang": "en_US",
             "screen_width": 1280, "screen_height": 720,
         },
         headers={"Referer": "https://iuvo-group.com/en/account-statement/"},
-        timeout=30,
     )
     if resp.status_code != 200:
         raise RuntimeError(f"Iuvo account_statement_grouped_page returned HTTP {resp.status_code}")
@@ -876,15 +913,10 @@ def get_daily_balances(
     first_day = first_active_day(monthly_summaries)
     if first_day is None:
         return None
-    auth = {"token": session_token, "since": time.monotonic()}
-
-    def fetch_day(day: date) -> dict:
-        if time.monotonic() - auth["since"] > SESSION_TOKEN_MAX_AGE_SECONDS:
-            auth["token"] = login(session)
-            auth["since"] = time.monotonic()
-        return fetch_daily_record(session, auth["token"], investor_account_id, day)
-
-    days = refresh_daily_cache(DAILY_STATE_FILE, fetch_day, first_day, real_today)
+    days = refresh_daily_cache(
+        DAILY_STATE_FILE, lambda day: fetch_daily_record(session, session_token, investor_account_id, day),
+        first_day, real_today,
+    )
     return build_daily_balances(days, real_today, live_total)
 
 
@@ -893,7 +925,7 @@ def run() -> None:
         log.error("IUVO_EMAIL and IUVO_PASSWORD environment variables are required.")
         sys.exit(1)
 
-    log.info("Starting Iuvo diversification run (pure-HTTP, no browser).")
+    log.info("Starting Iuvo diversification run.")
 
     session = requests.Session()
     try:
@@ -906,7 +938,6 @@ def run() -> None:
         session_token = extra["session_token"]
     except Exception:
         log.exception("Failed to log in or fetch Iuvo's balance/loan-originator breakdown.")
-        capture_login_page()
         sys.exit(1)
 
     try:

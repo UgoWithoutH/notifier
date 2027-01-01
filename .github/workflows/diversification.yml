@@ -107,16 +107,17 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements.txt
 
-      # No Playwright/Chromium install needed - Iuvo logs in via a
-      # pure-HTTP replay of its legacy TeleBid/TB p2p login API instead
-      # (see diversification/iuvo_diversification.py's module docstring) -
-      # just `requests`, already in requirements.txt (only a failed login
-      # opens the runner's preinstalled Chrome, to screenshot the login
-      # page). Session state
+      # The data is read in pure HTTP, but the login goes through the runner's
+      # preinstalled Chrome and asks for a reCAPTCHA, whose box the script
+      # ticks with xdotool (see diversification/iuvo_diversification.py). An
+      # image puzzle is not solved: the run then fails with a screenshot, run
+      # Iuvo locally (run_manual_platform.ps1). Session state
       # (cookies + the "p2" session_token) is persisted across runs
       # alongside the XIRR cashflow cache below - avoids a real login for
       # every month of a backfill, only logging in again once the
       # persisted session stops working.
+      - name: Install Xvfb (virtual display for a non-headless Chrome) and xdotool
+        run: dpkg -s xvfb xdotool >/dev/null 2>&1 || (sudo apt-get update || true; sudo apt-get install -y xvfb xdotool)
 
       - name: Restore persisted state (session + XIRR cashflow cache)
         uses: actions/cache/restore@v6
@@ -143,7 +144,7 @@ jobs:
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
-        run: bash scripts/run_diversification_for_month_range.sh diversification.iuvo_diversification "${{ github.event.inputs.start_month }}" "${{ github.event.inputs.end_month }}"
+        run: xvfb-run -a --server-args="-screen 0 1920x1080x24" bash scripts/run_diversification_for_month_range.sh diversification.iuvo_diversification "${{ github.event.inputs.start_month }}" "${{ github.event.inputs.end_month }}"
 
       - name: Upload login screenshot
         if: failure()
