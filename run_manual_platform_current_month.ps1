@@ -1,6 +1,6 @@
 <#
-Runs the manual-login helpers for Mintos, Lande and Twino, one after
-the other, for the CURRENT month, with no prompt. All three also run in the
+Runs the manual-login helpers listed in $platforms below (Mintos, Lande and
+Twino), one after the other, for the CURRENT month, with no prompt. All three also run in the
 "Diversification Reports (anti-bot)" workflow; use this script for a local run
 or if a platform fails there.
 Each platform still runs even if another one fails.
@@ -10,6 +10,16 @@ Usage: .\run_manual_platform_current_month.ps1
 
 $MinDelayMinutes = 0
 $MaxDelayMinutes = 2
+
+# ===========================================================================
+# PLATEFORMES LANCÉES, dans cet ordre : ajoutez # devant une ligne pour la
+# désactiver, retirez-le pour la réactiver.
+# ===========================================================================
+$platforms = [ordered]@{
+#    Mintos = "diversification.mintos_get_session"
+    Lande  = "diversification.lande_get_session"
+    Twino  = "diversification.twino_get_session"
+}
 
 if ($MinDelayMinutes -lt 0 -or $MaxDelayMinutes -lt $MinDelayMinutes) {
     Write-Error "Delay bounds must be non-negative and the maximum must be greater than or equal to the minimum."
@@ -65,23 +75,19 @@ try {
         Write-Host "`rStarting now.        "
     }
 
-    Write-Host "=== Mintos ===" -ForegroundColor Cyan
-    & $python -m diversification.mintos_get_session
-    $mintosExit = $LASTEXITCODE
-
-    Write-Host "`n=== Lande ===" -ForegroundColor Cyan
-    & $python -m diversification.lande_get_session
-    $landeExit = $LASTEXITCODE
-
-    Write-Host "`n=== Twino ===" -ForegroundColor Cyan
-    & $python -m diversification.twino_get_session
-    $twinoExit = $LASTEXITCODE
+    $exitCodes = @{}
+    foreach ($name in $platforms.Keys) {
+        Write-Host "`n=== $name ===" -ForegroundColor Cyan
+        & $python -m $platforms[$name]
+        $exitCodes[$name] = $LASTEXITCODE
+    }
 }
 finally {
     [void][Win32.Native]::SetThreadExecutionState($ES_CONTINUOUS)
 }
 
 Write-Host "`n=== Summary ===" -ForegroundColor Cyan
-Write-Host ("Mintos: {0}" -f $(if ($mintosExit -eq 0) { "OK" } else { "FAILED (exit $mintosExit)" }))
-Write-Host ("Lande:  {0}" -f $(if ($landeExit -eq 0) { "OK" } else { "FAILED (exit $landeExit)" }))
-Write-Host ("Twino:  {0}" -f $(if ($twinoExit -eq 0) { "OK" } else { "FAILED (exit $twinoExit)" }))
+foreach ($name in $platforms.Keys) {
+    $code = $exitCodes[$name]
+    Write-Host ("{0,-7} {1}" -f "${name}:", $(if ($code -eq 0) { "OK" } else { "FAILED (exit $code)" }))
+}
