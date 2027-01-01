@@ -17,6 +17,8 @@ Everything else is pure HTTP:
   3. Authenticated GETs (e.g. the account summary balance) need
      x-xsrf-token (refreshed again) + X-INVESTOR-ID.
 The session expires after 2 h without a call, so a run usually reuses it.
+On a GitHub runner the security check of step 1 does not pass: the session is
+then opened from the PC and sent with `python -m monitors.lendermarket_send_session`.
 
 Checking loan availability itself only needs the public, unauthenticated
 `claims/v1/public/getActiveLoans` endpoint - verified on 2026-07-08 by
@@ -33,6 +35,8 @@ Optional:
     LENDERMARKET_TOTP_SECRET                   -> base32 secret used to set up
                                                    Google Authenticator, needed
                                                    if 2FA is enabled on the account
+    LENDERMARKET_SESSION                       -> session sent from the PC, tried
+                                                   before a new login
 
 NOTE: this module used to also have a one-time "invest-structure
 exploration" capture (added 2026-07-23, Playwright-based, emailed the raw
@@ -78,7 +82,7 @@ from shared.robot_config import (
     resolve_schedule_minutes,
 )
 from shared.state import load_state, save_state
-from shared.session_cache import get_or_refresh_session, save_session_state
+from shared.session_cache import get_or_refresh_session, restore_session_state, session_state
 from shared.cron_schedule import ensure_schedule_interval, apply_startup_jitter
 
 load_dotenv()
@@ -325,6 +329,26 @@ def _xsrf_headers(session: requests.Session, investor_id: str | None = None) -> 
     return headers
 
 
+def _restore_sent_session(session: requests.Session) -> str | None:
+    """`investorId` of the session sent from the PC, None if there is none or it expired."""
+    sent = os.environ.get("LENDERMARKET_SESSION")
+    if not sent:
+        return None
+    session.cookies.clear()
+    investor_id = restore_session_state(session, json.loads(sent))["investor_id"]
+    try:
+        _fetch_balance_payload(session, investor_id)
+    except requests.HTTPError as exc:
+        log.warning(
+            "The session sent from the PC is no longer valid (%s): run "
+            "`python -m monitors.lendermarket_send_session` again.", exc,
+        )
+        session.cookies.clear()
+        return None
+    log.info("Reusing the session sent from the PC.")
+    return investor_id
+
+
 def login(session: requests.Session) -> str:
     """Log into Lendermarket (email/password in a real Chrome, then TOTP 2FA
     over pure HTTP if enabled) and return the authenticated `investorId`,
@@ -332,6 +356,9 @@ def login(session: requests.Session) -> str:
 
     See the module docstring for the full flow.
     """
+    investor_id = _restore_sent_session(session)
+    if investor_id:
+        return investor_id
     if not LENDERMARKET_EMAIL or not LENDERMARKET_PASSWORD:
         raise RuntimeError("LENDERMARKET_EMAIL/LENDERMARKET_PASSWORD environment variables are required.")
 
@@ -405,12 +432,17 @@ def login(session: requests.Session) -> str:
     return investor_id
 
 
-def save_lendermarket_session(session: requests.Session, path: Path, investor_id: str) -> None:
-    """To call after each use: the server pushes the 2 h expiry forward on every call, so the cookies' original
-    expiry must not be kept, or `requests` would stop sending them while the session is still alive."""
+def lendermarket_session_state(session: requests.Session, investor_id: str) -> dict:
+    """The server pushes the 2 h expiry forward on every call, so the cookies' original expiry must not be kept, or
+    `requests` would stop sending them while the session is still alive."""
     for cookie in session.cookies:
         cookie.expires = None
-    save_session_state(session, path, extra={"investor_id": investor_id})
+    return session_state(session, {"investor_id": investor_id})
+
+
+def save_lendermarket_session(session: requests.Session, path: Path, investor_id: str) -> None:
+    """To call after each use."""
+    path.write_text(json.dumps(lendermarket_session_state(session, investor_id)), encoding="utf-8")
 
 
 def _fetch_balance_payload(session: requests.Session, investor_id: str) -> dict:

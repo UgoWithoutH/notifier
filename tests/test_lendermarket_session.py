@@ -1,5 +1,6 @@
 """Lendermarket session reuse: the re-saved cookies."""
 
+import json
 import tempfile
 import time
 import unittest
@@ -26,6 +27,25 @@ class LendermarketSessionTest(unittest.TestCase):
             self.assertEqual(load_session_state(restored, path), {"investor_id": "investor-1"})
         request = restored.prepare_request(requests.Request("GET", "https://api.lendermarket.com/x"))
         self.assertEqual(request.headers.get("Cookie"), "users_session=abc")
+
+    def test_the_session_sent_from_the_pc_replaces_the_browser_login_until_it_expires(self):
+        opened = requests.Session()
+        opened.cookies.set("users_session", "abc", domain=".lendermarket.com", expires=int(time.time()) - 60)
+        sent = json.dumps(bot.lendermarket_session_state(opened, "investor-1"))
+        browser_login = "monitors.lendermarket_browser_login.browser_password_login"
+        with mock.patch.dict("os.environ", {"LENDERMARKET_SESSION": sent}), \
+                mock.patch.object(bot, "LENDERMARKET_EMAIL", "a"), mock.patch.object(bot, "LENDERMARKET_PASSWORD", "b"), \
+                mock.patch(browser_login, side_effect=RuntimeError("browser")) as browser, \
+                mock.patch.object(bot, "_fetch_balance_payload") as balance:
+            session = requests.Session()
+            self.assertEqual(bot.login(session), "investor-1")
+            self.assertEqual(session.cookies.get("users_session"), "abc")
+            browser.assert_not_called()
+
+            balance.side_effect = requests.HTTPError("401")
+            with self.assertRaisesRegex(RuntimeError, "browser"):
+                bot.login(session)
+            self.assertIsNone(session.cookies.get("users_session"))
 
     def test_a_login_without_security_token_is_not_sent(self):
         for body, sent in (({"email": "a", "password": "b"}, False), ({"turnstileToken": "t"}, True)):

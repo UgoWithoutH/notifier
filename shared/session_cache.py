@@ -37,12 +37,12 @@ import requests
 log = logging.getLogger(__name__)
 
 
-def save_session_state(session: requests.Session, path: Path, extra: dict | None = None) -> None:
-    """Persist `session`'s cookies (name/value/domain/path/secure/expires),
+def session_state(session: requests.Session, extra: dict | None = None) -> dict:
+    """`session`'s cookies (name/value/domain/path/secure/expires),
     headers (e.g. a bearer `Authorization` token set after login), and any
     caller-provided `extra` metadata (e.g. a token/id not stored on the
-    session itself) to `path` as JSON."""
-    data = {
+    session itself), as a JSON-serializable dict."""
+    return {
         "cookies": [
             {
                 "name": cookie.name,
@@ -57,7 +57,11 @@ def save_session_state(session: requests.Session, path: Path, extra: dict | None
         "headers": dict(session.headers),
         "extra": extra or {},
     }
-    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def save_session_state(session: requests.Session, path: Path, extra: dict | None = None) -> None:
+    """Persist `session_state()` to `path` as JSON."""
+    path.write_text(json.dumps(session_state(session, extra)), encoding="utf-8")
 
 
 def load_session_state(session: requests.Session, path: Path) -> dict | None:
@@ -74,7 +78,11 @@ def load_session_state(session: requests.Session, path: Path) -> dict | None:
     except Exception:
         log.warning("Could not parse persisted session state at %s - ignoring.", path)
         return None
+    return restore_session_state(session, data)
 
+
+def restore_session_state(session: requests.Session, data: dict) -> dict:
+    """Puts a `session_state()` dict back into `session`, returns its `extra`."""
     for cookie in data.get("cookies", []):
         session.cookies.set(
             cookie["name"],

@@ -41,26 +41,20 @@ jobs:
         run: |
           dpkg -s xvfb xdotool >/dev/null 2>&1 || (sudo apt-get update || true; sudo apt-get install -y xvfb xdotool)
 
-      # Cloudflare's check does not pass from plain runner IPs. Trying Cloudflare WARP here, the Proton VPN server
-      # being suspected (see diversification.yml for the Proton tunnel).
-      - name: Install and connect Cloudflare WARP
+      # Cloudflare's check does not pass from plain runner IPs. The tunnel is only installed here:
+      # monitors/lendermarket_browser_login.py brings it up for the login alone (Proton Free: one connection at a time).
+      - name: Install the Proton VPN tunnel (login of an expired session)
+        env:
+          WG_CONFIG: ${{ secrets.PROTON_WG_CONFIG }}
         run: |
-          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
-          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ jammy main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
-          sudo apt-get update || true
-          sudo apt-get install -y cloudflare-warp
-          sleep 3
-          warp-cli --accept-tos registration new
-          warp-cli --accept-tos connect
-          for i in $(seq 1 20); do
-            warp-cli --accept-tos status | grep -q Connected && break
-            sleep 2
-          done
-          warp-cli --accept-tos status
-          # Fails the run if the traffic does not go through WARP: the login would say nothing about it.
-          trace=$(curl -sS --max-time 30 --retry 5 --retry-delay 3 --retry-all-errors https://www.cloudflare.com/cdn-cgi/trace)
-          grep -E '^(loc|colo|warp)=' <<<"$trace"
-          grep -Eq '^warp=(on|plus)$' <<<"$trace"
+          if [[ -z "$WG_CONFIG" ]]; then
+            echo "::warning::The PROTON_WG_CONFIG secret is missing, the login will use the runner's IP."
+            exit 0
+          fi
+          dpkg -s wireguard-tools >/dev/null 2>&1 || (sudo apt-get update || true; sudo apt-get install -y wireguard-tools)
+          # DNS line dropped: wg-quick would need resolvconf, the runner's DNS works through the tunnel.
+          printf '%s\n' "$WG_CONFIG" | tr -d '\r' | sed '/^DNS/d' | sudo install -D -m 600 /dev/stdin /etc/wireguard/wg0.conf
+          echo "LOGIN_VPN_INTERFACE=wg0" >> "$GITHUB_ENV"
 
       - name: Restore persisted state (already-notified loan IDs + cron schedule + session)
         uses: actions/cache/restore@v6
@@ -93,6 +87,8 @@ jobs:
           LENDERMARKET_EMAIL: ${{ secrets.LENDERMARKET_EMAIL }}
           LENDERMARKET_PASSWORD: ${{ secrets.LENDERMARKET_PASSWORD }}
           LENDERMARKET_TOTP_SECRET: ${{ secrets.LENDERMARKET_TOTP_SECRET }}
+          # Session opened on the PC (monitors/lendermarket_send_session.py): the login does not pass on a runner.
+          LENDERMARKET_SESSION: ${{ secrets.LENDERMARKET_SESSION }}
           LENDERMARKET_BOT_MODE: ${{ github.event.inputs.mode || 'live' }}
           CRON_JOB_API_KEY: ${{ secrets.CRON_JOB_API_KEY }}
           LENDERMARKET_CRON_JOB_ID: ${{ secrets.LENDERMARKET_CRON_JOB_ID }}
