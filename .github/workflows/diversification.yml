@@ -399,7 +399,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: lendermarket-challenge
-          path: diversification/lendermarket_challenge.png
+          path: diversification/lendermarket_challenge*.png
           if-no-files-found: ignore
 
       - name: Save persisted state (session + XIRR cashflow cache) for the next run
