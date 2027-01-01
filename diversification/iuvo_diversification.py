@@ -214,6 +214,7 @@ log = logging.getLogger("iuvo_diversification")
 from shared.google_sheet import country_name_key, french_country_name, with_countries
 from shared.flow_types import report_unknown_flow_types
 from shared.login_guard import exit_if_login_failed, tracked_login
+from shared.ci_chrome import capture_evidence, sync_playwright
 
 ORIGINATORS_PAGE_URL = "https://iuvo-group.com/en/originators/"
 _ORIGINATOR_ROW_RE = re.compile(
@@ -364,6 +365,33 @@ def login(session: requests.Session) -> str:
 
     log.info("Logged in successfully.")
     return session_token
+
+
+def capture_login_page() -> None:
+    """Screenshot of the public login page (nothing filled in) and log of its form, to see what was added to it.
+    The site hides its reCAPTCHA from a new visitor until the server answers FO303 ("Invalid captcha!"). Best
+    effort: never raises."""
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(channel="chrome")
+            page = browser.new_page(viewport={"width": 1280, "height": 900})
+            page.goto(LOGIN_PAGE_URL, wait_until="load", timeout=60_000)
+            try:
+                # The cookie banner hides the form.
+                page.get_by_role("button", name="Use necessary cookies only").click(timeout=10_000)
+            except Exception:
+                log.info("No cookie banner to close.")
+            page.wait_for_timeout(3000)  # the site's scripts show/hide parts of the form
+            captcha = page.locator(".g-recaptcha")
+            log.info(
+                "Login form fields: %s - reCAPTCHA %s.",
+                page.locator("#p2p_login_form input").evaluate_all("els => els.map(e => e.id || e.name || e.type)"),
+                "visible" if captcha.is_visible() else "hidden" if captcha.count() else "absent",
+            )
+            capture_evidence("iuvo_login_challenge.png", page=page)
+            browser.close()
+    except Exception:
+        log.exception("Could not capture the Iuvo login page.")
 
 
 def fetch_balance_and_originators(session: requests.Session, session_token: str) -> dict:
@@ -878,6 +906,7 @@ def run() -> None:
         session_token = extra["session_token"]
     except Exception:
         log.exception("Failed to log in or fetch Iuvo's balance/loan-originator breakdown.")
+        capture_login_page()
         sys.exit(1)
 
     try:

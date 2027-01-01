@@ -110,7 +110,9 @@ jobs:
       # No Playwright/Chromium install needed - Iuvo logs in via a
       # pure-HTTP replay of its legacy TeleBid/TB p2p login API instead
       # (see diversification/iuvo_diversification.py's module docstring) -
-      # just `requests`, already in requirements.txt. Session state
+      # just `requests`, already in requirements.txt (only a failed login
+      # opens the runner's preinstalled Chrome, to screenshot the login
+      # page). Session state
       # (cookies + the "p2" session_token) is persisted across runs
       # alongside the XIRR cashflow cache below - avoids a real login for
       # every month of a backfill, only logging in again once the
@@ -142,6 +144,14 @@ jobs:
           EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
         run: bash scripts/run_diversification_for_month_range.sh diversification.iuvo_diversification "${{ github.event.inputs.start_month }}" "${{ github.event.inputs.end_month }}"
+
+      - name: Upload login screenshot
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iuvo-challenge
+          path: diversification/iuvo_login_challenge.png
+          if-no-files-found: ignore
 
       - name: Save persisted state (session + XIRR cashflow cache) for the next run
         if: always()
