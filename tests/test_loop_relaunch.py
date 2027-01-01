@@ -22,9 +22,9 @@ def _run(run_id, conclusion, created="2027-01-01T06:40:00Z"):
 
 
 class LoopRelaunchTest(unittest.TestCase):
-    def _relaunched(self, previous=(), failed=True, time_limit="", in_window=True, **settings):
+    def _relaunched(self, previous=(), failed=True, time_limit="", in_window=True, probe=True, **settings):
         config = PlatformConfig(platform="Peerberry", country_max_pct=None,
-                                **{"probe_loop": True, "probe_window": (450, 570), **settings})
+                                **{"probe_loop": True, "probe_window": (450, 570), "probe_companies": ["A"], **settings})
         runs = {"workflow_runs": [_run(9, None), *previous]}
         with mock.patch.dict(os.environ, {**ENV, "LOOP_FAILED": str(failed).lower(), "LOOP_TIME_LIMIT": time_limit}), \
                 mock.patch.object(loop_relaunch, "get_platform_config", return_value=config) as read, \
@@ -34,7 +34,7 @@ class LoopRelaunchTest(unittest.TestCase):
                 mock.patch.object(loop_relaunch.requests, "post") as post:
             clock.now.return_value = datetime(2027, 1, 1, 8, 0, tzinfo=loop_relaunch.ZoneInfo("Europe/Paris"))
             get.return_value.json.return_value = runs
-            loop_relaunch.main(["Peerberry", "--probe"])
+            loop_relaunch.main(["Peerberry", "--probe"] if probe else ["Peerberry"])
         self.read_sheet = read.called
         if post.called:
             self.assertTrue(post.call_args.args[0].endswith("/peerberry-market-probe.yml/dispatches"))
@@ -50,10 +50,12 @@ class LoopRelaunchTest(unittest.TestCase):
         yesterday = "2026-12-31T06:40:00Z"
         self.assertTrue(self._relaunched([_run(8, "failure", yesterday), _run(7, "failure", yesterday)]))
 
-    def test_no_relaunch_when_switched_off_outside_the_window_or_without_loop(self):
-        self.assertFalse(self._relaunched(probe_off=True))
+    def test_no_relaunch_outside_the_window_without_loop_or_company(self):
         self.assertFalse(self._relaunched(in_window=False))
         self.assertFalse(self._relaunched(probe_loop=False))
+        self.assertFalse(self._relaunched(probe_companies=[]))
+        # a robot with no active company
+        self.assertFalse(self._relaunched(probe=False, loop=True))
 
     def test_a_successful_run_is_relaunched_only_after_the_job_time_limit(self):
         self.assertFalse(self._relaunched(failed=False))

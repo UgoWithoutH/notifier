@@ -211,8 +211,6 @@ _OPTIONAL_COLUMN_PREFIXES = {
     "probe_loop_secondary": "sonde boucle secondaire",
     "probe_secondary_start": "sonde plage horaire secondaire debut",
     "probe_secondary_end": "sonde plage horaire secondaire fin",
-    "robot_off": "robot desactive",
-    "probe_off": "sonde desactivee",
 }
 
 
@@ -439,8 +437,6 @@ class PlatformConfig:
     probe_window: tuple | None = None
     probe_loop: bool = False
     probe_loop_pause_seconds: float | None = None
-    robot_off: bool = False
-    probe_off: bool = False
     # "loop" and "run_window" are the primary market's
     loop_secondary: bool = False
     secondary_window: tuple | None = None
@@ -657,7 +653,7 @@ def get_platform_config(platform: str) -> PlatformConfig:
     for key in ("probe_primary", "probe_secondary"):
         setattr(config, key, key not in columns or cell(grid[platform_idx], key).lower() == "x")
     config.probe_companies = _split_names(cell(grid[platform_idx], "probe_companies"))
-    for key in ("loop", "loop_secondary", "probe_loop", "probe_loop_secondary", "robot_off", "probe_off"):
+    for key in ("loop", "loop_secondary", "probe_loop", "probe_loop_secondary"):
         setattr(config, key, cell(grid[platform_idx], key).lower() == "x")
 
     keep_raw = cell(grid[platform_idx], "keep_uninvested")
