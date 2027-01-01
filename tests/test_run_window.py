@@ -3,6 +3,7 @@ from datetime import datetime
 
 from shared.cron_schedule import (
     _build_schedule,
+    _stored_window,
     in_run_window,
     parse_run_window,
     parse_time_of_day,
@@ -50,6 +51,18 @@ class RunWindowTests(unittest.TestCase):
         self.assertEqual(_build_schedule(360, (1260, 1320))["hours"], [21])
         daily = _build_schedule(1440, (1260, 1320))
         self.assertEqual((daily["hours"], daily["minutes"]), ([21], [0]))
+
+    def test_cron_covers_one_window_per_market(self):
+        windows = ((570, 600), (840, 900))
+        self.assertEqual(_build_schedule(2, windows)["hours"], [9, 14])
+        self.assertEqual(_build_schedule(2, (None, (840, 900)))["hours"], [-1])
+        # a 2 h step never falls in 9:30 - 10:00: the window keeps a launch of its own
+        self.assertEqual(_build_schedule(120, windows)["hours"], [9, 14])
+        daily = _build_schedule(1440, windows)
+        self.assertEqual((daily["hours"], daily["minutes"]), ([9, 14], [0, 30]))
+        self.assertEqual(_build_schedule(1440, (None, (840, 900)))["hours"], [8, 14])
+        self.assertEqual(_stored_window({"cron_schedule_window": [None, [840, 900]]}), (None, (840, 900)))
+        self.assertEqual(_stored_window({"cron_schedule_window": [840, 900]}), (840, 900))
 
 
 if __name__ == "__main__":

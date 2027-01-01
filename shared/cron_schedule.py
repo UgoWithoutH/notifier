@@ -182,8 +182,19 @@ def _minute_to_time(minute: int) -> datetime:
     return datetime(2000, 1, 1, minute // 60, minute % 60)
 
 
+def _window_list(window: tuple | None) -> list:
+    """`window` is one daily window (start, end), None (all day) or, for a bot serving two markets with different
+    windows, a tuple of those."""
+    if window is None or isinstance(window[0], int):
+        return [window]
+    return list(window)
+
+
 def format_run_window(window: tuple | None) -> str:
-    return "toute la journée" if window is None else f"{format_time_of_day(window[0])} - {format_time_of_day(window[1])}"
+    return " et ".join(
+        "toute la journée" if item is None else f"{format_time_of_day(item[0])} - {format_time_of_day(item[1])}"
+        for item in _window_list(window)
+    )
 
 
 def _schedulable_intervals() -> list:
@@ -215,25 +226,35 @@ def _build_schedule(interval: int, window: tuple | None = None) -> dict:
     always sent so leaving a pattern restores the others to 'every' (-1).
     With a daily run `window`, only its hours are scheduled (the run itself
     skips the minutes outside it); a daily-or-slower schedule fires at the
-    window start instead of DAILY_HOUR.
+    window start instead of DAILY_HOUR. Several windows (see _window_list())
+    give the union of their hours, or one launch per start.
     The web app redoes this computation when the window is changed there
     (ConfigRobotsCron.js): keep both identical."""
-    hours_in_window = window_hours(window) if window else []
+    windows = [None if item is None or len(window_hours(item)) == 24 else item for item in _window_list(window)]
+    if interval >= DAY_MINUTES:
+        days = interval // DAY_MINUTES
+        mdays = [-1] if days == 1 else list(range(1, 32, days))
+        starts = [DAILY_HOUR * 60 if item is None else item[0] for item in windows]
+        return {
+            "minutes": sorted({start % 60 for start in starts}),
+            "hours": sorted({start // 60 for start in starts}),
+            "mdays": mdays,
+        }
+    if None in windows:
+        windows = []
+    covered = [window_hours(item) for item in windows]
+    hours_in_window = sorted(set().union(*covered))
     if len(hours_in_window) == 24:
-        window, hours_in_window = None, []
+        windows, hours_in_window = [], []
     if interval < 60:
         return {"minutes": list(range(0, 60, interval)), "hours": hours_in_window or [-1], "mdays": [-1]}
-    if interval < DAY_MINUTES:
-        step = interval // 60
-        if not window:
-            return {"minutes": [0], "hours": [-1] if step == 1 else list(range(0, 24, step)), "mdays": [-1]}
-        hours = [hour for hour in range(0, 24, step) if hour in hours_in_window]
-        return {"minutes": [0], "hours": hours or [window[0] // 60], "mdays": [-1]}
-    days = interval // DAY_MINUTES
-    mdays = [-1] if days == 1 else list(range(1, 32, days))
-    if window:
-        return {"minutes": [window[0] % 60], "hours": [window[0] // 60], "mdays": mdays}
-    return {"minutes": [0], "hours": [DAILY_HOUR], "mdays": mdays}
+    step = interval // 60
+    if not windows:
+        return {"minutes": [0], "hours": [-1] if step == 1 else list(range(0, 24, step)), "mdays": [-1]}
+    hours = set()
+    for item, item_hours in zip(windows, covered):
+        hours.update([hour for hour in range(0, 24, step) if hour in item_hours] or [item[0] // 60])
+    return {"minutes": [0], "hours": sorted(hours), "mdays": [-1]}
 
 
 def apply_startup_jitter(state_file: Path, wait_range: tuple | None = None) -> None:
@@ -329,10 +350,16 @@ _KEEP_WINDOW = object()
 
 
 def _stored_window(state: dict) -> tuple | None:
+    def pair(item):
+        if isinstance(item, (list, tuple)) and len(item) == 2 and all(isinstance(v, int) for v in item):
+            return tuple(item)
+        return None
+
     value = state.get("cron_schedule_window")
-    if isinstance(value, (list, tuple)) and len(value) == 2 and all(isinstance(v, int) for v in value):
-        return tuple(value)
-    return None
+    single = pair(value)
+    if single or not isinstance(value, (list, tuple)):
+        return single
+    return tuple(pair(item) for item in value) or None
 
 
 def ensure_schedule_interval(

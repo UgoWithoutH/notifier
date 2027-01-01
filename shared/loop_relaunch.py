@@ -3,7 +3,8 @@
 Dernière étape des jobs de robots et de sondes : si le job a échoué (LOOP_FAILED=true), ou si la boucle s'est
 arrêtée à la limite de temps du job (LOOP_TIME_LIMIT=1), et que la plage est encore ouverte, le workflow est
 relancé sur GitHub. Après MAX_FAILURES échecs de suite depuis le début de la plage, plus rien jusqu'au
-prochain lancement du cron.
+prochain lancement du cron. Un robot dont un seul des deux marchés est en boucle n'est pas relancé : son cron
+garde sa fréquence.
 
 Usage : python -m shared.loop_relaunch <Plateforme> [--probe]
 """
@@ -49,11 +50,13 @@ def previous_failures(runs: list, since: datetime, current_run_id: str) -> int:
 def relaunch(platform: str, probe: bool, failed: bool) -> None:
     config = get_platform_config(platform)
     if probe:
-        loop, window, off = config.probe_loop, config.probe_window, config.probe_off
+        loop, windows, off = config.probe_loop, [config.probe_window], config.probe_off
     else:
-        loop, window, off = config.loop, config.run_window, config.robot_off
+        # With one market looping and not the other, the cron keeps its frequency and launches the loop again.
+        loop, off = config.cron_loop, config.robot_off
+        windows = [config.market_window(market) for market in config.served_markets()]
     now = datetime.now(ZoneInfo(CRON_JOB_TIMEZONE))
-    if not loop or off or not in_run_window(window, now):
+    if not loop or off or not any(in_run_window(window, now) for window in windows):
         log.info("%s: no relaunch (loop off, switched off or outside the time window).", platform)
         return
 
@@ -65,7 +68,8 @@ def relaunch(platform: str, probe: bool, failed: bool) -> None:
         response = requests.get(f"{url}/runs", headers=headers, params={"per_page": 30}, timeout=30)
         response.raise_for_status()
         failures = 1 + previous_failures(
-            response.json()["workflow_runs"], window_start(window, now), os.environ["GITHUB_RUN_ID"],
+            response.json()["workflow_runs"], max(window_start(window, now) for window in windows),
+            os.environ["GITHUB_RUN_ID"],
         )
         if failures >= MAX_FAILURES:
             log.error("%s: %d failed runs in a row, not relaunched before the next start.", platform, failures)

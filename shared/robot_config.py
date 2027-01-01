@@ -81,6 +81,16 @@ suivante) :
   la boucle une fois au début de la plage (8h sans plage), et
   shared/loop_relaunch.py la relance si le run échoue ou atteint la limite de
   temps d'un job GitHub. Vide = un seul passage.
+- Boucle secondaire / Plage horaire secondaire début de run / fin de run
+  (colonnes facultatives, ligne de la PLATEFORME, Afranga et Mintos
+  uniquement) : sur ces deux robots, "Boucle" et "Plage horaire" ne concernent
+  que le marché primaire, ces colonnes sont leurs équivalents pour le
+  secondaire (vides = pas de boucle / toute la journée). Un marché sans loan
+  actif ne compte pas. Chaque marché n'est lu que dans sa plage. Si tous les
+  marchés servis sont en boucle, le cron lance le robot au début de chaque
+  plage. Sinon il garde la fréquence de la feuille, sur les heures des deux
+  plages : la boucle démarre au premier lancement dans sa plage, et l'autre
+  marché y est relu à la fréquence "solde suffisant".
 - Pause de boucle (colonne facultative, ligne de la PLATEFORME, en secondes,
   ex. "0,2" ou "10") : attente entre deux passages de la boucle. Vide = 5 s.
 - Garder non investi (colonne facultative, ligne de la PLATEFORME, en €) :
@@ -139,6 +149,8 @@ DEFAULT_LOOP_PAUSE_SECONDS = 5.0
 # With "Boucle" the sheet's frequency is not used: the cron job launches the loop once a day, at the start of the
 # time window (8:00 without one), and shared/loop_relaunch.py relaunches it if it stops early.
 LOOP_CRON_MINUTES = 1440
+# Bots that also buy on the secondary market (same list in the web app, ConfigRobotsCron.js)
+SECONDARY_MARKET_PLATFORMS = ("afranga", "mintos")
 _RUN_STARTED = time.monotonic()
 
 # Lignes qui ouvrent un nouveau bloc (autres plateformes/sections) et donc
@@ -179,6 +191,9 @@ _OPTIONAL_COLUMN_PREFIXES = {
     "loop_pause": "pause de boucle",
     "run_start": "plage horaire debut",
     "run_end": "plage horaire fin",
+    "loop_secondary": "boucle secondaire",
+    "secondary_start": "plage horaire secondaire debut",
+    "secondary_end": "plage horaire secondaire fin",
     "probe_companies": "sonde societes de pret",
     "probe_primary": "sonde marche primaire",
     "probe_secondary": "sonde marche secondaire",
@@ -413,6 +428,40 @@ class PlatformConfig:
     probe_loop_pause_seconds: float | None = None
     robot_off: bool = False
     probe_off: bool = False
+    # "loop" and "run_window" are the primary market's
+    loop_secondary: bool = False
+    secondary_window: tuple | None = None
+
+    def served_markets(self) -> list:
+        """Marchés qui comptent pour la boucle, les plages et le cron : ceux qui ont un loan actif."""
+        if _norm(self.platform) not in SECONDARY_MARKET_PLATFORMS:
+            return ["primary"]
+        active = (("primary", self.active_names()), ("secondary", self.secondary_names()))
+        return [market for market, names in active if names] or ["primary"]
+
+    def market_loop(self, market: str) -> bool:
+        return self.loop_secondary if market == "secondary" else self.loop
+
+    def market_window(self, market: str) -> tuple | None:
+        return self.secondary_window if market == "secondary" else self.run_window
+
+    def open_markets(self) -> set:
+        return {market for market in self.served_markets() if in_run_window(self.market_window(market))}
+
+    @property
+    def cron_loop(self) -> bool:
+        """True si tous les marchés servis sont en boucle : un lancement par début de plage suffit."""
+        return all(self.market_loop(market) for market in self.served_markets())
+
+    @property
+    def any_loop(self) -> bool:
+        return any(self.market_loop(market) for market in self.served_markets())
+
+    @property
+    def cron_window(self) -> tuple | None:
+        """Plage(s) du cron, au format attendu par ensure_schedule_interval()."""
+        windows = list(dict.fromkeys(self.market_window(market) for market in self.served_markets()))
+        return windows[0] if len(windows) == 1 else tuple(windows)
 
     @property
     def probe_schedule_minutes(self) -> int | None:
@@ -451,8 +500,8 @@ class PlatformConfig:
     def schedule_minutes(self, sufficient: bool) -> int:
         """Intervalle (minutes) entre deux exécutions du robot selon que le
         solde est suffisant ou non ; la cellule doit être renseignée
-        (RuntimeError sinon). Avec "Boucle" : un lancement par jour."""
-        if self.loop:
+        (RuntimeError sinon). Tous les marchés servis en boucle : un lancement par jour."""
+        if self.cron_loop:
             return LOOP_CRON_MINUTES
         value = self.schedule_sufficient_minutes if sufficient else self.schedule_insufficient_minutes
         if value is None:
@@ -562,7 +611,7 @@ def get_platform_config(platform: str) -> PlatformConfig:
     for key in ("probe_primary", "probe_secondary"):
         setattr(config, key, key not in columns or cell(grid[platform_idx], key).lower() == "x")
     config.probe_companies = _split_names(cell(grid[platform_idx], "probe_companies"))
-    for key in ("loop", "probe_loop", "robot_off", "probe_off"):
+    for key in ("loop", "loop_secondary", "probe_loop", "robot_off", "probe_off"):
         setattr(config, key, cell(grid[platform_idx], key).lower() == "x")
 
     keep_raw = cell(grid[platform_idx], "keep_uninvested")
@@ -586,6 +635,11 @@ def get_platform_config(platform: str) -> PlatformConfig:
         config.run_window = parse_run_window(cell(grid[platform_idx], "run_start"), cell(grid[platform_idx], "run_end"))
     except ValueError as exc:
         log.warning("Config robot %s : %s, le robot tourne toute la journée.", platform, exc)
+    try:
+        config.secondary_window = parse_run_window(
+            cell(grid[platform_idx], "secondary_start"), cell(grid[platform_idx], "secondary_end"))
+    except ValueError as exc:
+        log.warning("Config robot %s : marché secondaire, %s, il est lu toute la journée.", platform, exc)
     try:
         config.probe_window = parse_run_window(cell(grid[platform_idx], "probe_start"), cell(grid[platform_idx], "probe_end"))
     except ValueError as exc:
@@ -656,14 +710,14 @@ def begin_run(platform: str, cron_job_id, state_file: Path) -> tuple:
     if isinstance(sufficient, bool):
         ensure_schedule_interval(
             config.schedule_minutes(sufficient),
-            cron_job_id=cron_job_id, state_file=state_file, sufficient=sufficient, window=config.run_window,
+            cron_job_id=cron_job_id, state_file=state_file, sufficient=sufficient, window=config.cron_window,
         )
-    elif config.run_window:
+    elif config.cron_window:
         # Solde du dernier run inconnu : on restreint quand même les heures du cron (intervalle "insuffisant",
         # recalculé en fin de run), sinon un run hors plage ne corrigerait jamais le cron.
         ensure_schedule_interval(
             config.schedule_minutes(False),
-            cron_job_id=cron_job_id, state_file=state_file, sufficient=False, window=config.run_window,
+            cron_job_id=cron_job_id, state_file=state_file, sufficient=False, window=config.cron_window,
         )
     else:
         log.info("%s : état du solde du dernier run inconnu, planification vérifiée après lecture du solde.", platform)
@@ -671,8 +725,8 @@ def begin_run(platform: str, cron_job_id, state_file: Path) -> tuple:
     if config.disabled:
         log.info("%s : aucune société de prêt active (primaire ou secondaire) dans 'config robots', run ignoré.", platform)
         return True, wait_range
-    if not in_run_window(config.run_window):
-        log.info("%s : hors de la plage horaire du robot (%s), run ignoré.", platform, format_run_window(config.run_window))
+    if not config.open_markets():
+        log.info("%s : hors de la plage horaire du robot (%s), run ignoré.", platform, format_run_window(config.cron_window))
         return True, wait_range
     return False, wait_range
 
@@ -682,7 +736,7 @@ def loop_passes(config: "PlatformConfig | None", sleep=time.sleep, clock=time.mo
     (sans plage : jusqu'à la limite du job GitHub), avec "Pause de boucle" entre deux. `probe` : réglages
     "Sonde ..." au lieu de ceux du robot. L'appelant sort dès qu'il n'y a plus rien à faire. Arrêtée par la
     limite du job, la boucle pose LOOP_TIME_LIMIT pour l'étape de relance (shared/loop_relaunch.py)."""
-    deadline = clock() + RUN_LIMIT_MINUTES * 60 - (time.monotonic() - _RUN_STARTED)
+    deadline = _loop_deadline(clock)
     yield 1
     if config is None:
         return
@@ -700,7 +754,47 @@ def loop_passes(config: "PlatformConfig | None", sleep=time.sleep, clock=time.mo
             return
         number += 1
         yield number
-    if in_run_window(window) and os.environ.get("GITHUB_ENV"):
+    if in_run_window(window):
+        _signal_time_limit()
+
+
+def market_passes(config: PlatformConfig, sleep=time.sleep, clock=time.monotonic, skipped=frozenset()):
+    """loop_passes() des robots à deux marchés : chaque passage est (numéro, marchés à lire). Le premier lit
+    les marchés dont la plage est ouverte ; les suivants durent tant qu'un marché en boucle est ouvert, et
+    relisent un marché sans boucle à la fréquence "solde suffisant". `skipped` : marchés que le robot
+    abandonne en cours de run (ensemble lu à chaque passage)."""
+    deadline = _loop_deadline(clock)
+
+    def looping() -> bool:
+        return any(config.market_loop(market) for market in config.open_markets() - skipped)
+
+    markets = config.open_markets() - skipped
+    read_at = dict.fromkeys(markets, clock())
+    yield 1, markets
+    pause = DEFAULT_LOOP_PAUSE_SECONDS if config.loop_pause_seconds is None else config.loop_pause_seconds
+    number = 1
+    while looping() and clock() + pause < deadline:
+        sleep(pause)
+        if not looping():
+            return
+        now = clock()
+        due = {
+            market for market in config.open_markets() - skipped
+            if config.market_loop(market) or now - read_at.get(market, -inf) >= config.schedule_minutes(True) * 60
+        }
+        read_at.update(dict.fromkeys(due, now))
+        number += 1
+        yield number, due
+    if looping():
+        _signal_time_limit()
+
+
+def _loop_deadline(clock) -> float:
+    return clock() + RUN_LIMIT_MINUTES * 60 - (time.monotonic() - _RUN_STARTED)
+
+
+def _signal_time_limit() -> None:
+    if os.environ.get("GITHUB_ENV"):
         with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
             env_file.write("LOOP_TIME_LIMIT=1\n")
 

@@ -69,7 +69,7 @@ from shared.invest_history import invest_history
 from shared.missing_loans import TRANSIENT_GRACE_SECONDS, report_missing_loans
 from shared.notifier import send_afranga_invest_summary_email
 from shared.robot_config import (
-    DAYS_PER_MONTH, Candidate, begin_run, build_tracker, get_platform_config, loop_passes, plan_allocations,
+    DAYS_PER_MONTH, Candidate, begin_run, build_tracker, get_platform_config, market_passes, plan_allocations,
 )
 from shared.session_cache import get_or_refresh_session
 from shared.state import load_state, save_state
@@ -621,6 +621,8 @@ def run() -> None:
         def build(pass_budget: float, excluded: set) -> tuple:
             markets, rows = {}, {"secondary": [], "primary": []}
             for name, page_url, filters in searches:
+                if name not in reading:
+                    continue
                 markets[name] = fetch_market(session, page_url, filters)
                 rows[name] = [row for row in markets[name].rows if _row_key(name, row) not in excluded]
             lines = plan_purchases(rows["secondary"], rows["primary"], tracker, pass_budget)
@@ -637,7 +639,7 @@ def run() -> None:
             return markets, lines
 
         excluded: set = set()
-        for loop_pass in loop_passes(config):
+        for loop_pass, reading in market_passes(config):
             keep_going = run_markets(
                 session, tracker, config, stats, investable, build,
                 check_originators if loop_pass == 1 else lambda _markets: None, excluded,

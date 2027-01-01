@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest import mock
 
 from shared import loop_relaunch
-from shared.robot_config import PlatformConfig, loop_passes
+from shared.robot_config import LoanConfig, PlatformConfig, loop_passes, market_passes
 
 ENV = {
     "GITHUB_WORKFLOW_REF": "me/notifier/.github/workflows/peerberry-market-probe.yml@refs/heads/main",
@@ -59,6 +59,35 @@ class LoopRelaunchTest(unittest.TestCase):
         self.assertFalse(self._relaunched(failed=False))
         self.assertFalse(self.read_sheet)
         self.assertTrue(self._relaunched(failed=False, time_limit="1"))
+
+
+class MarketLoopTest(unittest.TestCase):
+    def _config(self, platform="Mintos", secondary_active=True, **settings):
+        loan = LoanConfig("A", None, True, None, None, None, None, None, False, secondary_active=secondary_active)
+        return PlatformConfig(platform=platform, country_max_pct=None, loans={"A": loan}, loop_pause_seconds=60,
+                              schedule_sufficient_minutes=2, schedule_insufficient_minutes=30, **settings)
+
+    def test_the_market_without_loop_keeps_its_frequency_while_the_other_loops(self):
+        now = [0.0]
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        # the primary window (600, 660) closes after 4 minutes, the secondary market has none
+        config = self._config(loop=True, run_window=(600, 660))
+        with mock.patch("shared.robot_config.in_run_window", lambda window: window is None or now[0] < 240):
+            passes = [markets for _, markets in market_passes(config, sleep=sleep, clock=lambda: now[0])]
+        both = {"primary", "secondary"}
+        self.assertEqual(passes, [both, {"primary"}, both, {"primary"}])
+        self.assertFalse(config.cron_loop)
+        self.assertEqual(config.schedule_minutes(True), 2)
+
+    def test_only_markets_with_an_active_loan_drive_the_cron(self):
+        settings = {"loop": True, "run_window": (600, 660), "secondary_window": (840, 900)}
+        self.assertEqual(self._config(**settings).cron_window, ((600, 660), (840, 900)))
+        for config in (self._config(secondary_active=False, **settings), self._config("Peerberry", **settings)):
+            self.assertEqual(config.cron_window, (600, 660))
+            self.assertTrue(config.cron_loop)
 
 
 class TimeLimitSignalTest(unittest.TestCase):

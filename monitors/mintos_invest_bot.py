@@ -105,7 +105,7 @@ from shared.robot_config import (
     LoanConfig,
     PlatformConfig,
     _norm,
-    loop_passes,
+    market_passes,
     begin_run,
     build_tracker,
     get_platform_config,
@@ -710,11 +710,11 @@ def invest_notes(session: requests.Session, balance: float, config: PlatformConf
         log.warning("Secondary market purchases paused after a failed purchase flow, primary market only.")
         skipped_markets.add("secondary")
 
-    for loop_pass in loop_passes(config):
+    for loop_pass, markets in market_passes(config, skipped=skipped_markets):
         try:
             keep_going = _invest_pass(
                 session, config, state, stats, tracker, headers, lenders, today, excluded, skipped_markets,
-                loop_pass == 1,
+                markets, loop_pass == 1,
             )
         except Exception as exc:
             if loop_pass == 1:
@@ -732,8 +732,9 @@ def invest_notes(session: requests.Session, balance: float, config: PlatformConf
 
 
 def _invest_pass(session: requests.Session, config: PlatformConfig, state: dict, stats: dict, tracker, headers: dict,
-                 lenders: list, today: date, excluded: set, skipped_markets: set, first_reading: bool) -> bool:
-    """Reads the listings and buys what the plan allows. False: no further pass in this run."""
+                 lenders: list, today: date, excluded: set, skipped_markets: set, markets: set,
+                 first_reading: bool) -> bool:
+    """Reads the listings of `markets` and buys what the plan allows. False: no further pass in this run."""
     # The loop repeats this many times: the full listings are only kept for its first pass.
     trace = _log_invest_diagnostics if first_reading else (lambda *_args, **_fields: None)
     fatal = False
@@ -755,7 +756,7 @@ def _invest_pass(session: requests.Session, config: PlatformConfig, state: dict,
             if not ids:
                 continue
             loan = config.loans[name]
-            if loan.active and "primary" not in skipped_markets:
+            if loan.active and "primary" in markets and "primary" not in skipped_markets:
                 notes = fetch_primary_notes(session, headers, ids)
                 if notes is None:
                     stats["problems"].append(f"{name}: listing du marché primaire illisible")
@@ -786,7 +787,7 @@ def _invest_pass(session: requests.Session, config: PlatformConfig, state: dict,
                     "listing", pass_number=pass_number, lender=name, lender_ids=ids, notes=len(notes),
                     rejected=len(rejections), rejections=rejections[:MAX_DIAGNOSTICS_ROWS],
                 )
-            if loan.secondary_active and "secondary" not in skipped_markets:
+            if loan.secondary_active and "secondary" in markets and "secondary" not in skipped_markets:
                 shares = fetch_secondary_shares(session, headers, ids)
                 if shares is None:
                     stats["problems"].append(f"{name}: listing du marché secondaire illisible")
@@ -1064,7 +1065,7 @@ def run() -> None:
 
     save_state(STATE_FILE, state)
 
-    if session is None or (invest_failed and config.loop):
+    if session is None or (invest_failed and config.any_loop):
         # No session, or a loop cut short: fail the run (the workflow tries again on a new runner, then the
         # loop is relaunched).
         sys.exit(1)
