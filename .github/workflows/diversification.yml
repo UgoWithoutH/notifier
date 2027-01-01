@@ -20,7 +20,7 @@ on:
         description: "Iuvo"
         type: boolean
         required: false
-        default: true
+        default: false
       run_afranga:
         description: "Afranga"
         type: boolean
