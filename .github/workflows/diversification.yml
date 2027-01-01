@@ -35,7 +35,7 @@ on:
         description: "Lendermarket"
         type: boolean
         required: false
-        default: false
+        default: true
       run_loanch:
         description: "Loanch"
         type: boolean
